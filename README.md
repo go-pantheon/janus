@@ -74,11 +74,13 @@ graph TB
 
 ```bash
 # 1. Clone the project
-git clone https://github.com/go-pantheon/janus.git
+git clone --recurse-submodules https://github.com/go-pantheon/janus.git
 cd janus
 
-# 2. Initialize dependencies
-make init
+# 2. Install repository hooks
+python3 -B tools/quality.py install
+
+# To download and install code generators separately, run make install-generators
 
 # 3. Generate API code
 make api
@@ -235,3 +237,5 @@ This project is licensed under the terms specified in the [LICENSE](LICENSE) fil
 ## Development checks
 
 Run `python3 -B tools/check.py quick` from the repository root. See [check prerequisites and commands](docs/conventions.md) and [repository layout](docs/architecture.md).
+
+Run `python3 -B tools/quality.py licenses` with `go-licenses` v2.0.1 to check dependencies. Use `make license-report` for [local reports](.hack/LICENSE-CHECK.md).

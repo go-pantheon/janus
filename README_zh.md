@@ -76,11 +76,13 @@ graph TB
 
 ```bash
 # 1. 克隆项目
-git clone https://github.com/go-pantheon/janus.git
+git clone --recurse-submodules https://github.com/go-pantheon/janus.git
 cd janus
 
-# 2. 初始化依赖
-make init
+# 2. 安装本仓提交钩子
+python3 -B tools/quality.py install
+
+# 如需下载和安装代码生成工具，单独运行 make install-generators
 
 # 3. 生成API代码
 make api
@@ -91,6 +93,8 @@ make build
 # 5. 启动服务
 make run
 ```
+
+先按[检查说明](docs/conventions.md)准备工具。安装钩子不会下载依赖。使用 `go-licenses` v2.0.1 运行 `python3 -B tools/quality.py licenses` 检查依赖许可证。如需[手动报告](.hack/LICENSE-CHECK.md)，运行 `make license-report`。
 
 ### 配置示例
 
