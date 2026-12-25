@@ -2,8 +2,8 @@ package player
 
 import (
 	"context"
+	"log/slog"
 
-	"github.com/go-kratos/kratos/v2/log"
 	"github.com/go-pantheon/fabrica-net/xnet"
 	"github.com/go-pantheon/fabrica-util/errors"
 	"github.com/go-pantheon/janus/app/gate/internal/intra/net/tunnels"
@@ -22,7 +22,7 @@ type Tunnel struct {
 	stream intrav1.TunnelService_TunnelClient
 }
 
-func NewTunnel(ctx context.Context, cli intrav1.TunnelServiceClient, ss xnet.Session, logger log.Logger, worker xnet.Worker) (*Tunnel, error) {
+func NewTunnel(ctx context.Context, cli intrav1.TunnelServiceClient, ss xnet.Session, logger *slog.Logger, worker xnet.Worker) (*Tunnel, error) {
 	stream, err := cli.Tunnel(ctx)
 	if err != nil {
 		return nil, errors.Wrap(err, "get tunnel stream failed")

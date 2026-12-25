@@ -7,8 +7,7 @@
 package main
 
 import (
-	"github.com/go-kratos/kratos/v2"
-	"github.com/go-kratos/kratos/v2/log"
+	"github.com/go-kratos/kratos/v3"
 	"github.com/go-pantheon/fabrica-net/http/health"
 	"github.com/go-pantheon/janus/app/gate/internal/broadcast"
 	"github.com/go-pantheon/janus/app/gate/internal/client"
@@ -20,11 +19,12 @@ import (
 	"github.com/go-pantheon/janus/app/gate/internal/router"
 	"github.com/go-pantheon/janus/app/gate/internal/server"
 	"github.com/go-pantheon/janus/app/gate/internal/service/push/v1"
+	"log/slog"
 )
 
 // Injectors from wire.go:
 
-func initApp(confServer *conf.Server, label *conf.Label, registry *conf.Registry, confData *conf.Data, logger log.Logger, healthServer *health.Server) (*kratos.App, func(), error) {
+func initApp(confServer *conf.Server, label *conf.Label, registry *conf.Registry, confData *conf.Data, logger *slog.Logger, healthServer *health.Server) (*kratos.App, func(), error) {
 	dataData, cleanup, err := data.NewData(confData)
 	if err != nil {
 		return nil, nil, err
@@ -42,14 +42,13 @@ func initApp(confServer *conf.Server, label *conf.Label, registry *conf.Registry
 		return nil, nil, err
 	}
 	tunnelServiceClient := player.NewClient(conn)
-	roomRouteTable := room.NewRouteTable(dataData)
-	roomConn, err := room.NewConn(logger, roomRouteTable, discovery)
+	roomConn, err := room.NewConn(discovery)
 	if err != nil {
 		cleanup()
 		return nil, nil, err
 	}
 	intrav1TunnelServiceClient := room.NewClient(roomConn)
-	serviceService := service.NewTCPService(logger, label, routeTable, playerRouteTable, tunnelServiceClient, roomRouteTable, intrav1TunnelServiceClient)
+	serviceService := service.NewTCPService(logger, label, routeTable, playerRouteTable, tunnelServiceClient, intrav1TunnelServiceClient)
 	websocketServer, err := server.NewWebSocketServer(confServer, logger, routeTable, serviceService)
 	if err != nil {
 		cleanup()

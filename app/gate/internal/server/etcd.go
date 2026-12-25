@@ -1,8 +1,8 @@
 package server
 
 import (
-	ketcd "github.com/go-kratos/kratos/contrib/registry/etcd/v2"
-	"github.com/go-kratos/kratos/v2/registry"
+	ketcd "github.com/go-kratos/kratos/contrib/registry/etcd/v3"
+	"github.com/go-kratos/kratos/v3/registry"
 	"github.com/go-pantheon/fabrica-util/errors"
 	"github.com/go-pantheon/janus/app/gate/internal/conf"
 	etcd "go.etcd.io/etcd/client/v3"

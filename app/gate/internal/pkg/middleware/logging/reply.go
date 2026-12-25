@@ -2,11 +2,11 @@ package logging
 
 import (
 	"context"
+	"log/slog"
 	"strconv"
 
-	"github.com/go-kratos/kratos/v2/log"
-	"github.com/go-kratos/kratos/v2/metadata"
-	"github.com/go-kratos/kratos/v2/middleware"
+	"github.com/go-kratos/kratos/v3/metadata"
+	"github.com/go-kratos/kratos/v3/middleware"
 	"github.com/go-pantheon/fabrica-kit/profile"
 	"github.com/go-pantheon/fabrica-kit/xcontext"
 	"github.com/go-pantheon/fabrica-net/xnet"
@@ -34,7 +34,7 @@ func logReply(ctx context.Context, netKind xnet.NetKind, reply any) {
 	p := &clipkt.Packet{}
 
 	if err := proto.Unmarshal(reply.(xnet.Pack), p); err != nil {
-		log.Debugf("logReply: proto.Unmarshal failed: %v", err)
+		slog.DebugContext(ctx, "unmarshal reply packet", "err", err)
 		return
 	}
 
@@ -65,14 +65,10 @@ func logReply(ctx context.Context, netKind xnet.NetKind, reply any) {
 	index = strconv.FormatInt(int64(p.Index), 10)
 	size = strconv.FormatInt(int64(len(p.Data)), 10)
 
-	kv := make([]any, 0, 16)
-
-	traceID, spanID := getTrace(ctx)
+	kv := make([]any, 0, 20)
 
 	kv = append(kv, "kind", "reply",
 		"net", netKind,
-		"trace", traceID,
-		"span", spanID,
 		"uid", uid,
 		"sid", sid,
 		"obj", obj,
@@ -83,5 +79,5 @@ func logReply(ctx context.Context, netKind xnet.NetKind, reply any) {
 		"latency", 0,
 	)
 
-	log.Debugw(kv...)
+	slog.DebugContext(ctx, "packet reply", kv...)
 }

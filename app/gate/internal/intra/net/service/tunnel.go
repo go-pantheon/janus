@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"strconv"
 
-	"github.com/go-kratos/kratos/v2/log"
 	"github.com/go-pantheon/fabrica-kit/profile"
 	"github.com/go-pantheon/fabrica-kit/xcontext"
 	"github.com/go-pantheon/fabrica-net/xnet"
@@ -33,21 +32,46 @@ func (s *Service) TunnelType(mod int32) (t int32, initCapacity int, err error) {
 	}
 }
 
+func routeOID(tp int32, uid, oid int64) (int64, error) {
+	if uid <= 0 {
+		return 0, errors.Errorf("invalid session uid=%d", uid)
+	}
+	switch tunnels.TunnelType(tp) {
+	case tunnels.PlayerTunnelType:
+		return uid, nil
+	case tunnels.RoomTunnelType:
+		if oid <= 0 {
+			return 0, errors.Errorf("invalid room route=%d", oid)
+		}
+		return oid, nil
+	default:
+		return 0, errors.Errorf("unknown tunnel type=%d", tp)
+	}
+}
+
 func (s *Service) CreateAppTunnel(ctx context.Context, ss xnet.Session, tp int32, oid int64, worker xnet.Worker) (xnet.AppTunnel, error) {
-	log.Debugf("create app tunnel. tp=%d, oid=%d, ss=%s", tp, oid, ss.LogInfo())
+	oid, err := routeOID(tp, ss.UID(), oid)
+	if err != nil {
+		return nil, err
+	}
+
+	s.logger.DebugContext(ctx, "create app tunnel", "type", tp, "oid", oid, "session", ss.LogInfo())
 
 	referer := fmt.Sprintf("%s#%d", profile.GRPCEndpoint(), worker.WID())
 
-	ctx = grpcmd.AppendToOutgoingContext(ctx,
-		xcontext.CtxOID, strconv.FormatInt(oid, 10),
-		xcontext.CtxUID, strconv.FormatInt(ss.UID(), 10),
-		xcontext.CtxSID, strconv.FormatInt(ss.SID(), 10),
-		xcontext.CtxStatus, strconv.FormatInt(ss.Status(), 10),
-		xcontext.CtxColor, ss.Color(),
-		xcontext.CtxClientIP, ss.ClientIP(),
-		xcontext.CtxReferer, referer,
-		xcontext.CtxGateReferer, referer,
-	)
+	md, ok := grpcmd.FromOutgoingContext(ctx)
+	if !ok {
+		md = grpcmd.MD{}
+	}
+	md.Set(xcontext.CtxOID, strconv.FormatInt(oid, 10))
+	md.Set(xcontext.CtxUID, strconv.FormatInt(ss.UID(), 10))
+	md.Set(xcontext.CtxSID, strconv.FormatInt(ss.SID(), 10))
+	md.Set(xcontext.CtxStatus, strconv.FormatInt(ss.Status(), 10))
+	md.Set(xcontext.CtxColor, ss.Color())
+	md.Set(xcontext.CtxClientIP, ss.ClientIP())
+	md.Set(xcontext.CtxReferer, referer)
+	md.Set(xcontext.CtxGateReferer, referer)
+	ctx = grpcmd.NewOutgoingContext(ctx, md)
 
 	switch tunnels.TunnelType(tp) {
 	case tunnels.PlayerTunnelType:

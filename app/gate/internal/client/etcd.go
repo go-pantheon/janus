@@ -1,8 +1,8 @@
 package client
 
 import (
-	"github.com/go-kratos/kratos/contrib/registry/etcd/v2"
-	"github.com/go-kratos/kratos/v2/registry"
+	"github.com/go-kratos/kratos/contrib/registry/etcd/v3"
+	"github.com/go-kratos/kratos/v3/registry"
 	"github.com/go-pantheon/janus/app/gate/internal/client/player"
 	"github.com/go-pantheon/janus/app/gate/internal/client/room"
 	"github.com/go-pantheon/janus/app/gate/internal/conf"
@@ -15,7 +15,7 @@ import (
 var ProviderSet = wire.NewSet(
 	NewDiscovery,
 	player.NewRouteTable, player.NewConn, player.NewClient,
-	room.NewRouteTable, room.NewConn, room.NewClient,
+	room.NewConn, room.NewClient,
 	gate.NewRouteTable,
 )
 

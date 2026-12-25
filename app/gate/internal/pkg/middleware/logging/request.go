@@ -2,18 +2,17 @@ package logging
 
 import (
 	"context"
+	"log/slog"
 	"strconv"
 
-	"github.com/go-kratos/kratos/v2/log"
-	"github.com/go-kratos/kratos/v2/metadata"
-	"github.com/go-kratos/kratos/v2/middleware"
+	"github.com/go-kratos/kratos/v3/metadata"
+	"github.com/go-kratos/kratos/v3/middleware"
 	"github.com/go-pantheon/fabrica-kit/profile"
 	"github.com/go-pantheon/fabrica-kit/xcontext"
 	"github.com/go-pantheon/fabrica-net/xnet"
 	climod "github.com/go-pantheon/janus/gen/api/client/module"
 	clipkt "github.com/go-pantheon/janus/gen/api/client/packet"
 	cliseq "github.com/go-pantheon/janus/gen/api/client/sequence"
-	"go.opentelemetry.io/otel/trace"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -36,7 +35,7 @@ func logRequest(ctx context.Context, netKind xnet.NetKind, req any) {
 
 	if req, ok := req.(xnet.Pack); ok {
 		if err := proto.Unmarshal(req, p); err != nil {
-			log.Errorf("log request packet unmarshal failed. %s", err.Error())
+			slog.ErrorContext(ctx, "unmarshal request packet", "err", err)
 			return
 		}
 
@@ -65,14 +64,10 @@ func logRequest(ctx context.Context, netKind xnet.NetKind, req any) {
 		index = strconv.FormatInt(int64(p.Index), 10)
 		size = strconv.FormatInt(int64(len(p.Data)), 10)
 
-		kv := make([]any, 0, 16)
-
-		traceID, spanID := getTrace(ctx)
+		kv := make([]any, 0, 20)
 
 		kv = append(kv, "kind", "req",
 			"net", netKind,
-			"trace", traceID,
-			"span", spanID,
 			"uid", uid,
 			"sid", sid,
 			"obj", obj,
@@ -82,15 +77,6 @@ func logRequest(ctx context.Context, netKind xnet.NetKind, req any) {
 			"size", size,
 		)
 
-		log.Debugw(kv...)
+		slog.DebugContext(ctx, "packet request", kv...)
 	}
-}
-
-func getTrace(ctx context.Context) (string, string) {
-	span := trace.SpanFromContext(ctx)
-	if span == nil {
-		return "", ""
-	}
-
-	return span.SpanContext().TraceID().String(), span.SpanContext().SpanID().String()
 }

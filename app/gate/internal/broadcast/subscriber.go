@@ -2,9 +2,9 @@ package broadcast
 
 import (
 	"context"
+	"log/slog"
 	"time"
 
-	"github.com/go-kratos/kratos/v2/log"
 	"github.com/go-pantheon/fabrica-util/xsync"
 	v1 "github.com/go-pantheon/janus/gen/api/server/broadcaster/service/push/v1"
 	"github.com/redis/go-redis/v9"
@@ -16,7 +16,7 @@ type HandleFunc func(msg *v1.PushMessage)
 type Subscriber struct {
 	xsync.Stoppable
 
-	log    *log.Helper
+	log    *slog.Logger
 	rdb    redis.UniversalClient
 	topic  string
 	handle HandleFunc
@@ -26,7 +26,7 @@ type Subscriber struct {
 func newSubscriber(rdb redis.UniversalClient, topic string, handle HandleFunc) (*Subscriber, error) {
 	s := &Subscriber{
 		Stoppable: xsync.NewStopper(time.Second * 10),
-		log:       log.NewHelper(log.With(log.DefaultLogger, "module", "broadcaster")),
+		log:       slog.Default().With("module", "broadcaster"),
 		rdb:       rdb,
 		topic:     topic,
 		handle:    handle,
@@ -43,7 +43,7 @@ func newSubscriber(rdb redis.UniversalClient, topic string, handle HandleFunc) (
 		return s.Stop(context.Background())
 	})
 
-	s.log.Infof("subscribe topic: %s", topic)
+	s.log.Info("subscribe", "topic", topic)
 
 	return s, nil
 }
@@ -56,7 +56,7 @@ func (s *Subscriber) channel() error {
 		case carrier := <-s.sub.Channel():
 			var msg v1.PushMessage
 			if err := proto.Unmarshal([]byte(carrier.Payload), &msg); err != nil {
-				s.log.Errorf("unmarshal message: %v", err)
+				s.log.Error("unmarshal message", "err", err)
 				continue
 			}
 

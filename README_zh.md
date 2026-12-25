@@ -6,7 +6,7 @@
 <p align="center">
 <a href="https://github.com/go-pantheon/janus/actions"><img src="https://github.com/go-pantheon/janus/workflows/Go/badge.svg" alt="构建状态"></a>
 <a href="https://github.com/go-pantheon/janus/releases"><img src="https://img.shields.io/github/v/release/go-pantheon/janus" alt="最新版本"></a>
-<a href="https://github.com/go-kratos/kratos"><img src="https://img.shields.io/badge/Kratos-v2.8.4-blue" alt="Kratos"></a>
+<a href="https://github.com/go-kratos/kratos"><img src="https://img.shields.io/badge/Kratos-v3.0.0-blue" alt="Kratos"></a>
 <a href="https://pkg.go.dev/github.com/go-pantheon/janus"><img src="https://pkg.go.dev/badge/github.com/go-pantheon/janus" alt="GoDoc"></a>
 <a href="https://goreportcard.com/report/github.com/go-pantheon/janus"><img src="https://goreportcard.com/badge/github.com/go-pantheon/janus" alt="Go Report Card"></a>
 <a href="https://github.com/go-pantheon/janus/blob/main/LICENSE"><img src="https://img.shields.io/github/license/go-pantheon/janus" alt="许可证"></a>
@@ -16,6 +16,8 @@
 <p align="center">
   <a href="README.md">English</a> | <a href="README_zh.md">中文</a>
 </p>
+
+[网关路由、协议生成与验收](docs/routing.md)
 
 ## 关于 Janus
 
@@ -66,7 +68,7 @@ graph TB
 
 ### 环境要求
 
-- Go 1.24+
+- Go 1.27.5+
 - etcd 服务 (服务发现)
 - Redis 服务 (路由表)
 
@@ -143,8 +145,8 @@ sequenceDiagram
 
 | 技术              | 版本    | 用途           |
 | ----------------- | ------- | -------------- |
-| Go                | 1.24+   | 主要开发语言   |
-| Kratos            | v2.8.4  | 微服务框架     |
+| Go                | 1.27.5+   | 主要开发语言   |
+| Kratos            | v3.0.0  | 微服务框架     |
 | fabrica-net       | v0.0.35 | 多协议网络库   |
 | gRPC              | v1.73.0 | 服务通信       |
 | etcd              | v3.6.1  | 服务发现       |

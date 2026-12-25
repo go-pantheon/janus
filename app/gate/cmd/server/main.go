@@ -2,16 +2,16 @@ package main
 
 import (
 	"flag"
+	"log/slog"
 	"path/filepath"
 
-	"github.com/go-kratos/kratos/v2"
-	"github.com/go-kratos/kratos/v2/config"
-	"github.com/go-kratos/kratos/v2/config/env"
-	"github.com/go-kratos/kratos/v2/config/file"
-	"github.com/go-kratos/kratos/v2/log"
-	"github.com/go-kratos/kratos/v2/registry"
-	"github.com/go-kratos/kratos/v2/transport/grpc"
-	"github.com/go-kratos/kratos/v2/transport/http"
+	"github.com/go-kratos/kratos/v3"
+	"github.com/go-kratos/kratos/v3/config"
+	"github.com/go-kratos/kratos/v3/config/env"
+	"github.com/go-kratos/kratos/v3/config/file"
+	"github.com/go-kratos/kratos/v3/registry"
+	"github.com/go-kratos/kratos/v3/transport/grpc"
+	"github.com/go-kratos/kratos/v3/transport/http"
 	"github.com/go-pantheon/fabrica-kit/metrics"
 	"github.com/go-pantheon/fabrica-kit/profile"
 	"github.com/go-pantheon/fabrica-kit/trace"
@@ -35,7 +35,7 @@ func init() {
 	flag.StringVar(&flagConf, "conf", "app/gate/configs", "config path, eg: -conf config.yaml")
 }
 
-func newApp(logger log.Logger, b *broadcast.Broadcaster,
+func newApp(logger *slog.Logger, b *broadcast.Broadcaster,
 	ts *tcp.Server, ws *ws.Server, ks *kcp.Server, hs *http.Server, gs *grpc.Server, health *health.Server,
 	label *conf.Label, rr registry.Registrar,
 ) *kratos.App {
@@ -81,6 +81,12 @@ func main() {
 			file.NewSource(flagConf),
 		),
 	)
+	defer func() {
+		if err := c.Close(); err != nil {
+			slog.Error("close config", "err", err)
+		}
+	}()
+
 	if err := c.Load(); err != nil {
 		panic(err)
 	}
@@ -128,7 +134,7 @@ func main() {
 	}
 	defer cleanup()
 
-	log.Infof("[%s] is running", bc.Label.Service)
+	logger.Info("service is running")
 
 	if err = app.Run(); err != nil {
 		panic(err)

@@ -2,8 +2,8 @@ package v1
 
 import (
 	"context"
+	"log/slog"
 
-	"github.com/go-kratos/kratos/v2/log"
 	tcp "github.com/go-pantheon/fabrica-net/tcp/server"
 	servicev1 "github.com/go-pantheon/janus/gen/api/server/gate/service/push/v1"
 )
@@ -13,14 +13,14 @@ var _ servicev1.PushServiceServer = (*PushService)(nil)
 type PushService struct {
 	servicev1.UnimplementedPushServiceServer
 
-	log    *log.Helper
+	log    *slog.Logger
 	server *tcp.Server
 }
 
-func NewPushService(logger log.Logger, ts *tcp.Server) servicev1.PushServiceServer {
+func NewPushService(logger *slog.Logger, ts *tcp.Server) servicev1.PushServiceServer {
 	return &PushService{
 		UnimplementedPushServiceServer: servicev1.UnimplementedPushServiceServer{},
-		log:                            log.NewHelper(log.With(logger, "module", "gate/service/push")),
+		log:                            logger.With("module", "gate/service/push"),
 		server:                         ts,
 	}
 }

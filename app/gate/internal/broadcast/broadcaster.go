@@ -2,10 +2,10 @@ package broadcast
 
 import (
 	"context"
+	"log/slog"
 	"sync"
 	"time"
 
-	"github.com/go-kratos/kratos/v2/log"
 	"github.com/go-pantheon/fabrica-kit/profile"
 	tcp "github.com/go-pantheon/fabrica-net/tcp/server"
 	ws "github.com/go-pantheon/fabrica-net/websocket/server"
@@ -28,7 +28,7 @@ var ProviderSet = wire.NewSet(NewBroadcaster)
 type Broadcaster struct {
 	xsync.Stoppable
 
-	log *log.Helper
+	log *slog.Logger
 	d   *data.Data
 	svr []xnet.Server
 
@@ -39,7 +39,7 @@ type Broadcaster struct {
 func NewBroadcaster(ws *ws.Server, tcp *tcp.Server, d *data.Data) (b *Broadcaster, cleanup func()) {
 	b = &Broadcaster{
 		Stoppable: xsync.NewStopper(time.Second * 10),
-		log:       log.NewHelper(log.With(log.DefaultLogger, "module", "broadcast")),
+		log:       slog.Default().With("module", "broadcast"),
 		d:         d,
 		svr:       make([]xnet.Server, 0, 3),
 	}
@@ -48,7 +48,7 @@ func NewBroadcaster(ws *ws.Server, tcp *tcp.Server, d *data.Data) (b *Broadcaste
 
 	cleanup = func() {
 		if err := b.Stop(context.Background()); err != nil {
-			b.log.Errorf("stop broadcast: %v", err)
+			b.log.Error("stop broadcast", "err", err)
 		}
 	}
 
@@ -92,7 +92,7 @@ func (b *Broadcaster) run() error {
 			return xsync.ErrStopByTrigger
 		case msg := <-b.msgChan:
 			if err := b.send(msg); err != nil {
-				b.log.Errorf("push message: %v", err)
+				b.log.Error("push message", "err", err)
 			}
 		}
 	}
@@ -126,7 +126,7 @@ func (b *Broadcaster) send(msg *v1.PushMessage) (err error) {
 		}
 
 		if len(msg.Uids) == 0 {
-			log.Warnf("broadcast message has no uids: %d-%d", body.Mod, body.Seq)
+			b.log.WarnContext(ctx, "broadcast message has no uids", "mod", body.Mod, "seq", body.Seq)
 			continue
 		}
 
