@@ -14,6 +14,7 @@ import (
 	"github.com/go-pantheon/fabrica-kit/xcontext"
 	intrav1 "github.com/go-pantheon/janus/gen/api/server/room/intra/v1"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/connectivity"
 	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/test/bufconn"
 )
@@ -112,7 +113,11 @@ func testDiscovery(t *testing.T) roomDiscovery {
 
 func dialGateway(t *testing.T, d roomDiscovery) intrav1.TunnelServiceClient {
 	t.Helper()
-	var opts []grpc.DialOption
+	return NewClient(dialGatewayConn(t, d))
+}
+
+func dialGatewayConn(t *testing.T, d roomDiscovery, opts ...grpc.DialOption) *Conn {
+	t.Helper()
 	if d.listeners != nil {
 		opts = append(opts, grpc.WithContextDialer(func(ctx context.Context, addr string) (net.Conn, error) {
 			l, ok := d.listeners[addr]
@@ -131,7 +136,7 @@ func dialGateway(t *testing.T, d roomDiscovery) intrav1.TunnelServiceClient {
 			t.Error(err)
 		}
 	})
-	return NewClient(conn)
+	return conn
 }
 
 func reachNode(t *testing.T, client intrav1.TunnelServiceClient, color, oid, uid string, want int64) intrav1.TunnelService_TunnelClient {
@@ -253,4 +258,75 @@ func TestRoomRejectsOtherEnvironment(t *testing.T) {
 	client := dialGateway(t, d)
 	reachNode(t, client, "blue", "43", "17", 2)
 	rejectRoute(t, client, xcontext.CtxColor, "blue", xcontext.CtxOID, "42")
+}
+
+func TestRoomResumesDiscoveryAfterIdle(t *testing.T) {
+	t.Setenv("PANTHEON_SHARDS", "2")
+	d := testDiscovery(t)
+	updates := make(chan []*registry.ServiceInstance, 1)
+	updates <- d.instances
+	next := *d.instances[1]
+	next.Metadata = d.instances[0].Metadata
+	d.instances, d.updates = nil, updates
+	conn := dialGatewayConn(t, d, grpc.WithIdleTimeout(100*time.Millisecond))
+	cc := conn.ClientConnInterface.(*grpc.ClientConn)
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancel()
+	for _, want := range []connectivity.State{connectivity.Ready, connectivity.Idle} {
+		for state := cc.GetState(); state != want; state = cc.GetState() {
+			if !cc.WaitForStateChange(ctx, state) {
+				t.Fatalf("waiting for %v, got %v", want, state)
+			}
+		}
+	}
+
+	client := NewClient(conn)
+	rejectRoute(t, client, xcontext.CtxColor, "blue", xcontext.CtxOID, "42")
+	if !cc.WaitForStateChange(ctx, connectivity.Idle) {
+		t.Fatal("room request left discovery idle")
+	}
+	updates <- []*registry.ServiceInstance{&next}
+	reachNode(t, client, "blue", "42", "17", 2)
+}
+
+func TestStoppedRoomWatcherCannotChangeOwners(t *testing.T) {
+	t.Parallel()
+	d := roomDiscovery{instances: []*registry.ServiceInstance{{
+		Name: serviceName, Endpoints: []string{"grpc://127.0.0.1:21000"},
+		Metadata: map[string]string{profile.ProfileKey: "dev", profile.ColorKey: "blue", "pantheon.shard": "0", "pantheon.shards": "2"},
+	}}}
+	routes := &shardDiscovery{Discovery: d, total: 2, env: "dev"}
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	old, err := routes.Watch(ctx, serviceName)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := old.Stop(); err != nil {
+		t.Fatal(err)
+	}
+	// Simulate a snapshot and then an error returning after resolver shutdown.
+	if _, err := old.Next(); err != nil {
+		t.Fatal(err)
+	}
+	if len(routes.owners) != 0 {
+		t.Fatal("late snapshot restored stale owners")
+	}
+	current, err := routes.Watch(t.Context(), serviceName)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := current.Next(); err != nil {
+		t.Fatal(err)
+	}
+	cancel()
+	if _, err := old.Next(); err == nil || len(routes.owners) != len(d.instances) {
+		t.Fatal("late error removed current owners")
+	}
+	if err := current.Stop(); err != nil {
+		t.Fatal(err)
+	}
+	if len(routes.owners) != 0 {
+		t.Fatal("stopped watcher retained owners")
+	}
 }

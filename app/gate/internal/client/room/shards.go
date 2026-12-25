@@ -5,6 +5,7 @@ import (
 	"net/url"
 	"strconv"
 	"sync"
+	"sync/atomic"
 
 	"github.com/go-kratos/kratos/v3/registry"
 	"github.com/go-kratos/kratos/v3/selector"
@@ -12,6 +13,7 @@ import (
 	"github.com/go-pantheon/fabrica-kit/xcontext"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/connectivity"
 	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
 )
@@ -35,6 +37,7 @@ type shardDiscovery struct {
 	total  uint64
 	mu     sync.RWMutex
 	owners map[shardKey]*owner
+	waking atomic.Bool
 }
 
 func (d *shardDiscovery) Watch(ctx context.Context, name string) (registry.Watcher, error) {
@@ -47,13 +50,28 @@ func (d *shardDiscovery) Watch(ctx context.Context, name string) (registry.Watch
 
 type shardWatcher struct {
 	registry.Watcher
-	routes *shardDiscovery
+	routes  *shardDiscovery
+	stopped bool // protected by routes.mu
+}
+
+// Resolver shutdown can race a final Next result. Revoke ownership before
+// gRPC starts a new resolver and ignore late results from this watcher.
+func (w *shardWatcher) Stop() error {
+	d := w.routes
+	d.mu.Lock()
+	w.stopped = true
+	for _, prev := range d.owners {
+		prev.cancel()
+	}
+	d.owners = nil
+	d.mu.Unlock()
+	return w.Watcher.Stop()
 }
 
 func (w *shardWatcher) Next() ([]*registry.ServiceInstance, error) {
 	instances, err := w.Watcher.Next()
 	if err != nil {
-		w.routes.update(nil)
+		w.update(nil)
 		return nil, err
 	}
 	local := make([]*registry.ServiceInstance, 0, len(instances))
@@ -62,7 +80,7 @@ func (w *shardWatcher) Next() ([]*registry.ServiceInstance, error) {
 			local = append(local, instance)
 		}
 	}
-	w.routes.update(local)
+	w.update(local)
 	return local, nil
 }
 
@@ -88,7 +106,8 @@ func grpcAddress(instance *registry.ServiceInstance) string {
 	return ""
 }
 
-func (d *shardDiscovery) update(instances []*registry.ServiceInstance) {
+func (w *shardWatcher) update(instances []*registry.ServiceInstance) {
+	d := w.routes
 	next := make(map[shardKey]*owner, len(instances))
 	invalid := make(map[string]bool)
 	addresses := make(map[string]shardKey)
@@ -115,6 +134,9 @@ func (d *shardDiscovery) update(instances []*registry.ServiceInstance) {
 
 	d.mu.Lock()
 	defer d.mu.Unlock()
+	if w.stopped {
+		return
+	}
 	for key, o := range next {
 		if invalid[key.color] || o == nil {
 			delete(next, key)
@@ -152,6 +174,17 @@ func (d *shardDiscovery) bind(ctx context.Context, desc *grpc.StreamDesc, cc *gr
 	oid, err := strconv.ParseUint(ids[0], 10, 63)
 	if err != nil || oid == 0 {
 		return nil, status.Error(codes.InvalidArgument, "room requires positive OID")
+	}
+	// Rejected calls never reach gRPC's idle exit. Wake discovery once in
+	// the background so resolver creation cannot delay a rejection.
+	if cc.GetState() == connectivity.Idle {
+		if d.waking.CompareAndSwap(false, true) {
+			go func() {
+				defer d.waking.Store(false)
+				cc.Connect()
+			}()
+		}
+		return nil, status.Error(codes.Unavailable, "room discovery idle")
 	}
 	key := shardKey{colors[0], oid % d.total}
 	d.mu.RLock()
