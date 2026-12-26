@@ -86,3 +86,37 @@ func TestBootEligibility(t *testing.T) {
 		require.Empty(t, reportBatch(t.Context(), batch, accept))
 	})
 }
+
+func TestPublishedDeadline(t *testing.T) {
+	t.Parallel()
+	for _, multiple := range []bool{false, true} {
+		synctest.Test(t, func(t *testing.T) {
+			g := admission.New()
+			k := scopeKey{g, room}
+			defer k.publish(admission.Room, nil)
+			now := time.Now()
+			boots := map[string]time.Time{"last": now.Add(admission.Freshness), "expired": now}
+			if multiple {
+				boots["first"] = now.Add(2 * time.Second)
+			}
+			time.Sleep(400 * time.Millisecond)
+			g.Report(admission.Player, true)
+			g.Report(admission.Registration, true)
+			k.publish(admission.Room, boots)
+			time.Sleep(1600 * time.Millisecond)
+			require.False(t, Eligible(g, room, "first"))
+			require.True(t, g.Ready())
+			time.Sleep(time.Second - time.Nanosecond)
+			require.True(t, g.Ready())
+			time.Sleep(time.Nanosecond)
+			require.False(t, Eligible(g, room, "last"))
+			require.False(t, g.Ready())
+			require.False(t, g.Connection(t.Context()))
+			require.ErrorIs(t, g.Commit(func() error { return nil }), admission.ErrClosed)
+			k.publish(admission.Room, map[string]time.Time{"late": time.Now()})
+			require.False(t, g.Ready())
+			_, ok := grants.Load(k)
+			require.False(t, ok)
+		})
+	}
+}

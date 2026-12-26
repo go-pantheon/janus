@@ -32,14 +32,15 @@ type Status struct {
 }
 
 type Gate struct {
-	mu       sync.Mutex
-	status   Status
-	until    [checks]time.Time
-	deadline time.Time
-	done     chan struct{}
-	timer    *time.Timer
-	err      error
-	stop     sync.Once
+	mu        sync.Mutex
+	status    Status
+	until     [checks]time.Time
+	deadline  time.Time
+	done      chan struct{}
+	timer     *time.Timer
+	err       error
+	holdDrain bool
+	stop      sync.Once
 }
 
 func New() *Gate {
@@ -49,16 +50,26 @@ func New() *Gate {
 func (g *Gate) ID() string { return g.status.ID }
 
 func (g *Gate) Report(check Check, ok bool) {
+	var until time.Time
+	if ok {
+		until = time.Now().Add(Freshness)
+	}
+	g.ReportUntil(check, until, nil)
+}
+
+// Publish the immutable boot snapshot and its deadline under the same
+// lock as handshake and binding commits. The callback must not reenter Gate.
+func (g *Gate) ReportUntil(check Check, until time.Time, publish func()) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
+	if publish != nil {
+		publish()
+	}
 	if !g.deadline.IsZero() || g.err != nil {
 		return
 	}
-	g.until[check] = time.Time{}
-	if ok {
-		g.until[check] = time.Now().Add(Freshness)
-	}
-	if !ok || check == Registration {
+	g.until[check] = until
+	if until.IsZero() || check == Registration {
 		g.status.State = "unavailable"
 	}
 	g.refresh()
@@ -72,7 +83,7 @@ func (g *Gate) refresh() {
 	now := time.Now()
 	if !g.deadline.IsZero() {
 		if !now.Before(g.deadline) {
-			g.fail(context.DeadlineExceeded)
+			g.failDrain(context.DeadlineExceeded)
 		} else if g.status.Inflight == 0 && g.status.Connections == 0 {
 			g.status.State = "drained"
 			g.timer.Stop()
@@ -182,6 +193,24 @@ func (g *Gate) BeforeStop(ctx context.Context) error {
 // Kratos drops a server error if any of its causes is context.Canceled.
 func (g *Gate) AfterStop(context.Context) error { return g.Err() }
 
+// A failed pre-drain keeps the control socket and registration monitor
+// alive. A subsequent fatal error must still terminate this generation.
+func (g *Gate) failDrain(err error) {
+	if g.err == nil {
+		g.fail(err)
+		g.holdDrain = true
+	}
+}
+
+func (g *Gate) MonitorError() error {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.holdDrain {
+		return nil
+	}
+	return g.err
+}
+
 func (g *Gate) fail(err error) {
 	if g.err != nil || err == nil {
 		return
@@ -199,6 +228,11 @@ func (g *Gate) fail(err error) {
 func (g *Gate) Fail(err error) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
+	if err != nil && g.holdDrain {
+		g.holdDrain = false
+		g.err = errors.Join(g.err, err)
+		return
+	}
 	g.fail(err)
 }
 
@@ -209,6 +243,7 @@ func (g *Gate) RecordExit(err error) {
 	}
 	g.mu.Lock()
 	defer g.mu.Unlock()
+	g.holdDrain = false
 	if g.err == nil {
 		g.fail(err)
 	} else if !errors.Is(g.err, err) {
@@ -228,6 +263,6 @@ func (g *Gate) Abandon(n int) {
 	defer g.mu.Unlock()
 	g.status.Inflight -= n
 	if !g.deadline.IsZero() {
-		g.fail(errors.New("gateway lost pending replies during drain"))
+		g.failDrain(errors.New("gateway lost pending replies during drain"))
 	}
 }

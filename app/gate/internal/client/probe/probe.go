@@ -58,12 +58,22 @@ func Eligible(g *admission.Gate, service, boot string) bool {
 }
 
 func (k scopeKey) publish(check admission.Check, boots map[string]time.Time) {
-	if len(boots) == 0 {
-		grants.Delete(k)
-	} else {
-		grants.Store(k, boots)
+	now := time.Now()
+	var latest time.Time
+	for boot, until := range boots {
+		if !now.Before(until) {
+			delete(boots, boot)
+		} else if latest.Before(until) {
+			latest = until
+		}
 	}
-	k.gate.Report(check, len(boots) != 0)
+	k.gate.ReportUntil(check, latest, func() {
+		if len(boots) == 0 {
+			grants.Delete(k)
+		} else {
+			grants.Store(k, boots)
+		}
+	})
 }
 
 // Start uses the deployment's stable NODE identity. Processes without NODE on

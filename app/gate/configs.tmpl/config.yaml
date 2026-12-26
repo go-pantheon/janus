@@ -3,10 +3,12 @@ label:
   profile: "${PROFILE:DEV}"
   color: "${COLOR:local}"
   node: "${NODE}"
+  version: "v0.0.1"
+  zone: 1
   encrypted: true
   language: "${LANGUAGE:en}"
 trace:
-  endpoint: http://localhost:14268/api/traces
+  endpoint: localhost:4318
 log:
   type: zap
   level: debug
@@ -14,20 +16,21 @@ compress:
   weak: 10240 # 10KB
   strong: 1024000 # 1MB
 server:
+  health: "0.0.0.0:8000"
   tcp:
-    addr: 0.0.0.0:7001
+    addr: "${POD_IP}:7001"
   ws:
-    addr: 0.0.0.0:7002
+    addr: "${POD_IP}:7002"
     path: /ws
     allow_origins:
       - "http://localhost:7002"
   kcp:
-    addr: 0.0.0.0:7003
+    addr: "${POD_IP}:7003"
   http:
-    addr: 0.0.0.0:8100
+    addr: "${POD_IP}:8100"
     timeout: 0.5s
   grpc:
-    addr: 0.0.0.0:9100
+    addr: "${POD_IP}:9100"
     timeout: 0.5s
 data:
   gateway_route_table_alive_duration: 600s

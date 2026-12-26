@@ -84,35 +84,29 @@ python3 -B tools/quality.py install
 
 # 如需下载和安装代码生成工具，单独运行 make install-generators
 
-# 3. 生成API代码
-make api
-
-# 4. 构建服务
-make build
-
-# 5. 启动服务
-make run
+go build -o ./bin/gate ./app/gate/cmd/server
 ```
 
 先按[检查说明](docs/conventions.md)准备工具。安装钩子不会下载依赖。使用 `go-licenses` v2.0.1 运行 `python3 -B tools/quality.py licenses` 检查依赖许可证。如需[手动报告](.hack/LICENSE-CHECK.md)，运行 `make license-report`。
 
-### 配置示例
+### Linux 本机隔离启动
 
-```yaml
-# app/gate/configs/config.yaml
-server:
-  tcp:
-    addr: ":17001"
-    timeout: 30s
+在独立容器或 Linux 测试机上运行。由管理员为运行 UID 提供独占、可写的真实目录 `/run/pantheon`（0700，不能是符号链接）。进程在其中创建私有 control 子目录和套接字。以下命令只在目录不存在时创建它。
 
-data:
-  redis:
-    addr: "127.0.0.1:6379"
-
-registry:
-  etcd:
-    endpoints: ["127.0.0.1:2379"]
+```bash
+test -e /run/pantheon || sudo install -d -m 0700 -o "$(id -u)" -g "$(id -g)" /run/pantheon
+cfg=$(mktemp -d) && cp app/gate/configs.tmpl/*.yaml "$cfg/"
+vi "$cfg/config.yaml" "$cfg/registry.yaml" "$cfg/secret.yaml"
 ```
+
+配置独立的 Redis、唯一 etcd 端点和本地 OTLP HTTP 收集器。使用测试专用凭据，填入与 Lares 匹配的账号 AES 密钥、服务端私钥和有效客户端证书。不要复用业务配置。保持 `janus.gate.interface`、`DEV/local/v0.0.1` 和加密设置。选择空闲稳定槽位 `gate-a` 至 `gate-d`，将示例 IP 替换成本机网卡上的非回环单播 IPv4。
+
+```bash
+export PANTHEON_POD_IP=192.0.2.10 PANTHEON_NODE=gate-a PANTHEON_SCHEMA_MODE=verify
+./bin/gate -conf "$cfg"
+```
+
+仅健康端口监听 `0.0.0.0:8000`，请限制访问范围。注册的六个端点均使用同一 IP，端口为健康 8000、HTTP 8100、gRPC 9100、TCP 7001、WS 7002（`/ws`）、KCP 7003。Redis 和注册有效且 Roma Player、Room 各有至少一个挑战及业务资格有效的实例后才会就绪。排空失败时保留原进程查询，停止替换。退出后由控制器核对并回收 pending，未完成前禁止复用槽位。
 
 ## 🎮 支持的游戏模块
 
@@ -188,22 +182,6 @@ Janus 利用强大的 [fabrica-net](https://github.com/go-pantheon/fabrica-net) 
 
 ## 🔧 开发指南
 
-### 自定义配置
-
-```bash
-# 复制配置模板
-cp -r app/gate/configs.tmpl/ app/gate/configs/
-
-# 修改服务配置
-vim app/gate/configs/config.yaml
-
-# 修改安全配置
-vim app/gate/configs/secret.yaml
-
-# 修改注册中心配置
-vim app/gate/configs/registry.yaml
-```
-
 ### 集成测试
 
 配合 [Roma 游戏服务](https://github.com/go-pantheon/roma) 进行完整测试：
@@ -217,14 +195,9 @@ cd roma && make mercury
 ### 监控调试
 
 ```bash
-# 健康检查
-curl http://localhost:18100/health
-
-# 连接统计
-curl http://localhost:18100/stats/connections
-
-# 查看日志
-make log
+curl http://127.0.0.1:8000/health
+curl -i http://127.0.0.1:8000/readyz
+./bin/gate -drain-status
 ```
 
 ## 📄 许可证

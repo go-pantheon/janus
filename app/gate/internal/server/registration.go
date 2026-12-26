@@ -241,7 +241,7 @@ func (r *Registration) Start(ctx context.Context) (err error) {
 		ok := r.valid(probe, instance) && r.ping(probe) && probe.Err() == nil
 		stop()
 		r.gate.Report(admission.Registration, ok)
-		if err := r.gate.Err(); err != nil {
+		if err := r.gate.MonitorError(); err != nil {
 			return err
 		}
 		select {

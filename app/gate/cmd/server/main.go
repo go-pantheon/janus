@@ -4,6 +4,9 @@ import (
 	"errors"
 	"flag"
 	"log/slog"
+	"net"
+	"net/netip"
+	"net/url"
 	"os"
 	"path/filepath"
 	"time"
@@ -70,6 +73,25 @@ func newApp(logger *slog.Logger,
 		kratos.AfterStop(g.AfterStop),
 		kratos.StopTimeout(30*time.Second),
 	), nil
+}
+
+func gatewayHealth(bind, business, pod string, formal bool) (*health.Server, error) {
+	if !formal && pod == "" && bind != "0.0.0.0:8000" {
+		return health.NewServer(bind), nil
+	}
+	ip, err := netip.ParseAddr(pod)
+	if err != nil || !ip.IsGlobalUnicast() || ip.Zone() != "" || ip.Is4In6() || ip.String() != pod {
+		return nil, errors.New("invalid gateway pod IP")
+	}
+	host := net.JoinHostPort(pod, "8000")
+	wildcard := ip.Is4() && bind == "0.0.0.0:8000"
+	if business != net.JoinHostPort(pod, "8100") || bind != host && !wildcard {
+		return nil, errors.New("invalid gateway health or business address")
+	}
+	h := health.NewServer(bind)
+	// Kratos Endpoint still binds the listener first. Only skip its NIC lookup.
+	http.Endpoint(&url.URL{Scheme: "http", Host: host})(h.Server)
+	return h, nil
 }
 
 func main() {
@@ -155,7 +177,11 @@ func run() (err error) {
 
 	logger := xlog.Init(bc.Log.Type, bc.Log.Level, bc.Label.Profile, bc.Label.Color, bc.Label.Service, bc.Label.Version, bc.Label.Node)
 
-	app, cleanup, err := initApp(bc.Server, bc.Label, &rc, bc.Data, logger, health.NewServer(bc.Server.Health), g)
+	h, err := gatewayHealth(bc.Server.GetHealth(), bc.Server.GetHttp().GetAddr(), os.Getenv("PANTHEON_POD_IP"), os.Getenv("PANTHEON_SCHEMA_MODE") == "verify")
+	if err != nil {
+		return err
+	}
+	app, cleanup, err := initApp(bc.Server, bc.Label, &rc, bc.Data, logger, h, g)
 	if err != nil {
 		return err
 	}

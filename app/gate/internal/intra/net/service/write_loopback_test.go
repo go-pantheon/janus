@@ -157,7 +157,7 @@ func (s *loopSession) handshake(t *testing.T) {
 	require.Positive(t, s.index)
 }
 
-func dialGateway(t *testing.T, transport string, svc xnet.Service) *loopSession {
+func dialGateway(t *testing.T, transport string, svc xnet.Service, wantCloseTimeout bool) *loopSession {
 	t.Helper()
 	const origin = "http://localhost:7002"
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
@@ -178,7 +178,18 @@ func dialGateway(t *testing.T, transport string, svc xnet.Service) *loopSession 
 	}
 	require.NoError(t, err)
 	require.NoError(t, srv.Start(ctx))
-	t.Cleanup(func() { require.NoError(t, srv.Stop(ctx)) })
+	t.Cleanup(func() {
+		err := srv.Stop(ctx)
+		if !wantCloseTimeout {
+			require.NoError(t, err)
+			return
+		}
+		// Gorilla reuses the injected write timeout for the close frame.
+		require.ErrorContains(t, err, "write close message failed: write tcp")
+		var timeout net.Error
+		require.ErrorAs(t, err, &timeout)
+		require.True(t, timeout.Timeout())
+	})
 	s := &loopSession{key: xnet.NewUnCryptor()}
 	if transport == "tcp" {
 		s.conn, err = (&net.Dialer{}).DialContext(ctx, "tcp4", addr)
@@ -216,7 +227,7 @@ func TestEncryptedDrainHeartbeat(t *testing.T) {
 			p := new(loopPlayer)
 			svc := testGateway(p)
 			g := svc.routes.Admission
-			s := dialGateway(t, transport, svc)
+			s := dialGateway(t, transport, svc, false)
 			login := &pkt.Packet{Mod: int32(mod.ModuleID_User), Seq: int32(seq.UserSeq_Login), RouteId: 17}
 			s.send(t, login)
 			r := s.read(t)
@@ -332,7 +343,7 @@ func TestDrainEncodeFailure(t *testing.T) {
 			t.Parallel()
 			f := &writeFailure{Service: testGateway(new(loopPlayer)), done: make(chan struct{})}
 			g := f.routes.Admission
-			s := dialGateway(t, transport, f)
+			s := dialGateway(t, transport, f, transport == "ws")
 			s.send(t, &pkt.Packet{Mod: int32(mod.ModuleID_User), Seq: int32(seq.UserSeq_Login), RouteId: 17})
 			select {
 			case <-f.done:

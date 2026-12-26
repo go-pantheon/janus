@@ -3,6 +3,7 @@ package service
 import (
 	"context"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/go-pantheon/fabrica-net/xnet"
@@ -155,4 +156,25 @@ func TestTemporaryOutageIsNotDrain(t *testing.T) {
 	var body msg.SCServerUnexpectedErr
 	require.NoError(t, proto.Unmarshal(reply.Data, &body))
 	require.Equal(t, "gateway unavailable", body.Msg)
+}
+
+func TestBootExpiresBetweenAuthAndConnect(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		s := sessionService(new(sessionClient))
+		g := qualified(s)
+		g.ReportUntil(admission.Room, time.Now().Add(time.Second), nil)
+		time.Sleep(time.Second - time.Nanosecond)
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		pending := authenticate(t, s, ctx, 17, "blue")
+		time.Sleep(time.Nanosecond)
+		require.ErrorIs(t, s.OnConnected(ctx, pending), admission.ErrClosed)
+		_, _, err := s.Auth(t.Context(), nil)
+		require.ErrorIs(t, err, admission.ErrClosed)
+		require.Equal(t, 1, g.Status().Connections)
+		cancel()
+		synctest.Wait()
+		require.Zero(t, g.Status().Connections)
+	})
 }

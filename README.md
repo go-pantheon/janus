@@ -82,33 +82,27 @@ python3 -B tools/quality.py install
 
 # To download and install code generators separately, run make install-generators
 
-# 3. Generate API code
-make api
-
-# 4. Build service
-make build
-
-# 5. Start service
-make run
+go build -o ./bin/gate ./app/gate/cmd/server
 ```
 
-### Configuration Example
+### Isolated local start on Linux
 
-```yaml
-# app/gate/configs/config.yaml
-server:
-  tcp:
-    addr: ":17001"
-    timeout: 30s
+Use a dedicated container or Linux test host. Provide a private, writable `/run/pantheon` directory owned by the runtime UID (0700, no symlink). Gate creates its control directory and socket there. The command below creates the parent only if absent.
 
-data:
-  redis:
-    addr: "127.0.0.1:6379"
-
-registry:
-  etcd:
-    endpoints: ["127.0.0.1:2379"]
+```bash
+test -e /run/pantheon || sudo install -d -m 0700 -o "$(id -u)" -g "$(id -g)" /run/pantheon
+cfg=$(mktemp -d) && cp app/gate/configs.tmpl/*.yaml "$cfg/"
+vi "$cfg/config.yaml" "$cfg/registry.yaml" "$cfg/secret.yaml"
 ```
+
+Configure isolated Redis, one etcd endpoint and a local OTLP HTTP collector. Supply test-only credentials, the account AES key matching Lares, the server private key and a valid client certificate. Keep encryption enabled and use `janus.gate.interface` with `DEV/local/v0.0.1`. Choose a free stable slot from `gate-a` through `gate-d`. Replace the example IP with a non-loopback unicast IPv4 address assigned to this host.
+
+```bash
+export PANTHEON_POD_IP=192.0.2.10 PANTHEON_NODE=gate-a PANTHEON_SCHEMA_MODE=verify
+./bin/gate -conf "$cfg"
+```
+
+Restrict access to the health listener, the only wildcard bind (`0.0.0.0:8000`). All six endpoints advertise the same IP on health 8000, HTTP 8100, gRPC 9100, TCP 7001, WS 7002 (`/ws`) and KCP 7003. Readiness needs Redis, a valid registration and at least one healthy, challenge-confirmed and admitting boot for each of Roma Player and Room. On pre-drain failure keep the process available for inspection and halt replacement. Only the controller may reconcile and clear pending after exit. Do not reuse the slot before then.
 
 ## 🎮 Supported Game Modules
 
@@ -184,22 +178,6 @@ Janus leverages the powerful [fabrica-net](https://github.com/go-pantheon/fabric
 
 ## 🔧 Development Guide
 
-### Custom Configuration
-
-```bash
-# Copy configuration template
-cp -r app/gate/configs.tmpl/ app/gate/configs/
-
-# Modify service configuration
-vim app/gate/configs/config.yaml
-
-# Modify security configuration
-vim app/gate/configs/secret.yaml
-
-# Modify registry configuration
-vim app/gate/configs/registry.yaml
-```
-
 ### Integration Testing
 
 Test with [Roma Game Service](https://github.com/go-pantheon/roma) for complete integration:
@@ -213,14 +191,9 @@ cd roma && make mercury
 ### Monitoring & Debugging
 
 ```bash
-# Health check
-curl http://localhost:18100/health
-
-# Connection statistics
-curl http://localhost:18100/stats/connections
-
-# View logs
-make log
+curl http://127.0.0.1:8000/health
+curl -i http://127.0.0.1:8000/readyz
+./bin/gate -drain-status
 ```
 
 ## 📄 许可证

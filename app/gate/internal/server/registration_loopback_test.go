@@ -38,3 +38,8 @@ func TestOccupiedListenerNeverRegisters(t *testing.T) {
 	require.Empty(t, rr.called)
 	require.Equal(t, "failed", g.Status().State)
 }
+
+func TestPreDrainTimeout(t *testing.T) {
+	t.Parallel()
+	checkPreDrainFailure(t, "timeout")
+}

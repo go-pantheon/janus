@@ -125,3 +125,28 @@ func TestDrainCannotCrossSocketReplacement(t *testing.T) {
 	require.NoError(t, json.Unmarshal(out.Bytes(), &s))
 	require.Equal(t, next.Status(), s)
 }
+
+func TestFailedDrainRemainsQueryable(t *testing.T) {
+	t.Parallel()
+	root := testDir(t)
+	g := New()
+	healthy(g)
+	c, err := listen(root, g)
+	require.NoError(t, err)
+	defer func() { require.NoError(t, c.Close()) }()
+	require.True(t, g.Enter())
+	var out bytes.Buffer
+	require.NoError(t, command(root, []string{"-drain", g.ID()}, &out))
+	g.Abandon(1)
+	first := g.Err()
+	require.Error(t, first)
+	for _, args := range [][]string{{"-drain-status"}, {"-drain", g.ID()}} {
+		out.Reset()
+		require.NoError(t, command(root, args, &out))
+		var status Status
+		require.NoError(t, json.Unmarshal(out.Bytes(), &status))
+		require.Equal(t, Status{ID: g.ID(), State: "failed"}, status)
+		require.ErrorIs(t, g.Err(), first)
+	}
+	require.ErrorIs(t, g.BeforeStop(t.Context()), first)
+}

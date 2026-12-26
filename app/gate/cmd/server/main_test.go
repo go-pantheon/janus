@@ -44,3 +44,24 @@ func TestRunAppPreservesExitErrors(t *testing.T) {
 		}
 	}
 }
+
+func TestHealthIdentity(t *testing.T) {
+	t.Parallel()
+	const pod = "192.0.2.10"
+	const business = pod + ":8100"
+	const wildcard = "0.0.0.0:8000"
+	for _, tc := range []struct{ bind, http, ip string }{
+		{wildcard, business, ""}, {wildcard, business, "not-an-ip"}, {wildcard, business, "0.0.0.0"},
+		{wildcard, "127.0.0.1:8100", "127.0.0.1"}, {wildcard, "192.0.2.11:8100", pod},
+		{wildcard, "0.0.0.0:8100", pod}, {wildcard, pod + ":8101", pod}, {"0.0.0.0:8001", business, pod},
+		{"192.0.2.11:8000", business, pod}, {"127.0.0.1:8000", business, pod},
+		{wildcard, "[::ffff:192.0.2.10]:8100", "::ffff:192.0.2.10"},
+	} {
+		_, err := gatewayHealth(tc.bind, tc.http, tc.ip, true)
+		require.Error(t, err)
+	}
+	_, err := gatewayHealth(pod+":8000", business, pod, true)
+	require.NoError(t, err)
+	_, err = gatewayHealth("127.0.0.1:0", "", "", false)
+	require.NoError(t, err)
+}

@@ -364,3 +364,65 @@ func TestKratosPeerCancellation(t *testing.T) {
 		}
 	}
 }
+
+func TestPreDrainFailure(t *testing.T) {
+	t.Parallel()
+	for _, action := range []string{"stop", "ownership loss"} {
+		t.Run(action, func(t *testing.T) {
+			t.Parallel()
+			checkPreDrainFailure(t, action)
+		})
+	}
+}
+
+func checkPreDrainFailure(t *testing.T, action string) {
+	t.Helper()
+	c, s := registryClient(t)
+	g := admission.New()
+	g.Report(admission.Player, true)
+	g.Report(admission.Room, true)
+	app := registrationApp(t, g, &gateRegistrar{client: c, gate: g}, func(context.Context) bool { return true })
+	done := make(chan error, 1)
+	go func() { done <- app.Run() }()
+	require.Eventually(t, g.Enter, 2*time.Second, time.Millisecond)
+	_, err := g.Drain(g.ID())
+	require.NoError(t, err)
+	if action == "timeout" {
+		require.Eventually(t, func() bool { return errors.Is(g.Err(), context.DeadlineExceeded) }, 33*time.Second, 50*time.Millisecond)
+		g.Leave()
+	} else {
+		g.Abandon(1)
+		require.ErrorContains(t, g.Err(), "lost pending replies")
+	}
+	first := g.Err()
+	s.mu.Lock()
+	start := s.renewals
+	s.mu.Unlock()
+	require.Eventually(t, func() bool {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		return s.renewals > start
+	}, 2*time.Second, time.Millisecond)
+	require.Empty(t, done)
+	require.Equal(t, "failed", g.Status().State)
+	require.False(t, g.Enter())
+	if action != "ownership loss" {
+		require.ErrorIs(t, app.Stop(), first)
+	} else {
+		s.mu.Lock()
+		delete(s.rows, slotKey)
+		s.mu.Unlock()
+	}
+	select {
+	case err := <-done:
+		require.ErrorIs(t, err, first)
+		if action == "ownership loss" {
+			require.ErrorIs(t, err, errRegistrationLost)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("registration did not exit")
+	}
+	require.Zero(t, s.deletes)
+	require.Zero(t, s.revokes)
+	require.Equal(t, g.ID(), string(s.rows[pendingKey].Value))
+}

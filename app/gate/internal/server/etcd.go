@@ -147,7 +147,7 @@ func (r *gateRegistrar) owns(si *registry.ServiceInstance) bool {
 }
 
 func (r *gateRegistrar) valid(ctx context.Context, si *registry.ServiceInstance) bool {
-	if r.revision == 0 || r.gate.Err() != nil {
+	if r.revision == 0 || r.gate.MonitorError() != nil {
 		return false
 	}
 	if !r.owns(si) {
