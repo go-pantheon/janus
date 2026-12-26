@@ -46,9 +46,6 @@ func (s *Service) Handle(ctx context.Context, ss xnet.Session, th xnet.TunnelMan
 		ss.IncreaseCSIndex()
 	}
 
-	if g := s.routes.Admission; g != nil && !g.Ready() && !base.Heartbeat(p) {
-		return s.unavailable(ctx, ss, th, p)
-	}
 	if p.Compress {
 		p.Data, err = compress.Decompress(p.Data)
 		if err != nil {
@@ -64,6 +61,9 @@ func (s *Service) Handle(ctx context.Context, ss xnet.Session, th xnet.TunnelMan
 	p.Obj, err = packetOID(tp, ss.UID(), p)
 	if err != nil {
 		return err
+	}
+	if g := s.routes.Admission; g != nil && !g.Ready() && !base.Heartbeat(p) {
+		return s.unavailable(ctx, ss, th, p)
 	}
 	if tunnels.TunnelType(tp) == tunnels.RoomTunnelType {
 		if partial, ok := refusedRooms.Load(ss); ok {
@@ -102,11 +102,19 @@ func (s *Service) unavailable(ctx context.Context, ss xnet.Session, th xnet.Tunn
 	if !ok {
 		return admission.ErrClosed
 	}
-	data, err := proto.Marshal(&climsg.SCServerUnexpectedErr{Mod: p.Mod, Seq: p.Seq, Msg: "gateway unavailable"})
+	reason := "gateway unavailable"
+	if g := s.routes.Admission; g != nil && g.Status().State == "draining" {
+		reason = "gateway draining"
+	}
+	data, err := proto.Marshal(&climsg.SCServerUnexpectedErr{Mod: p.Mod, Seq: p.Seq, Msg: reason})
 	if err != nil {
 		return err
 	}
-	out, err := proto.Marshal(&clipkt.Packet{Mod: int32(climod.ModuleID_System), Seq: int32(cliseq.SystemSeq_ServerUnexpectedErr), Index: p.Index, ConnId: p.ConnId, RouteId: p.RouteId, Data: data})
+	// A system response keeps the normalized tunnel OID, including list OID 1.
+	out, err := proto.Marshal(&clipkt.Packet{
+		Mod: int32(climod.ModuleID_System), Seq: int32(cliseq.SystemSeq_ServerUnexpectedErr),
+		Index: p.Index, ConnId: p.ConnId, Obj: p.Obj, RouteId: p.Obj, Data: data,
+	})
 	if err != nil {
 		return err
 	}

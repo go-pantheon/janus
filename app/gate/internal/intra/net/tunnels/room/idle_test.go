@@ -63,7 +63,9 @@ func TestOnlineSessionReleasesVisitedRooms(t *testing.T) {
 		for id := int64(1); id <= 8192; id++ {
 			l, err := NewTunnel(t.Context(), id, client, ss, slog.Default(), routes)
 			require.NoError(t, err)
-			require.True(t, roundTrip(t, l, id).BeforeWrite())
+			guard := roundTrip(t, l, id)
+			require.True(t, guard.BeforeWrite())
+			guard.AfterWrite(nil)
 			peak = max(peak, client.active.Load())
 			if id%64 == 0 {
 				time.Sleep(time.Second)
@@ -86,16 +88,19 @@ func TestRoomIdleRebindAfterWriterDrain(t *testing.T) {
 		require.False(t, l.Idle())
 		first := roundTrip(t, l, 1)
 		require.True(t, first.BeforeWrite())
+		first.AfterWrite(nil)
 		time.Sleep(10 * time.Second)
 		second := roundTrip(t, l, 1)
 		require.Equal(t, first.Retired, second.Retired)
 		time.Sleep(time.Minute)
 		require.False(t, l.Idle())
 		require.True(t, second.BeforeWrite())
+		second.AfterWrite(nil)
 		time.Sleep(10 * time.Second)
 		third := roundTrip(t, l, 1)
 		require.Equal(t, first.Retired, third.Retired)
 		require.True(t, third.BeforeWrite())
+		third.AfterWrite(nil)
 		time.Sleep(time.Minute)
 		synctest.Wait()
 		select {
@@ -108,6 +113,7 @@ func TestRoomIdleRebindAfterWriterDrain(t *testing.T) {
 		require.False(t, l.Idle())
 		require.NotEqual(t, first.Retired, next.Retired)
 		require.True(t, next.BeforeWrite())
+		next.AfterWrite(nil)
 	})
 }
 
@@ -117,6 +123,7 @@ func BenchmarkWarmRoomReply(b *testing.B) {
 	p := roomPacket(seq.RoomSeq_RoomDetail)
 	first := roundTrip(b, l, 1)
 	require.True(b, first.BeforeWrite())
+	first.AfterWrite(nil)
 	b.ReportAllocs()
 	for b.Loop() {
 		if err := l.CSHandle(l.PacketToTunnelMsg(p)); err != nil {
@@ -130,13 +137,16 @@ func BenchmarkWarmRoomReply(b *testing.B) {
 		if err != nil || guard.Retired != first.Retired || !guard.BeforeWrite() {
 			b.Fatalf("warm reply lost or rebound: %v", err)
 		}
+		guard.AfterWrite(nil)
 	}
 }
 
 func TestFailedRoomStreamCanBeEvicted(t *testing.T) {
 	t.Parallel()
 	link := openRoom(t, t.Context(), new(base.Routes), 17, 1)
-	require.True(t, roundTrip(t, link, 1).BeforeWrite())
+	guard := roundTrip(t, link, 1)
+	require.True(t, guard.BeforeWrite())
+	guard.AfterWrite(nil)
 	require.False(t, link.Idle())
 	require.NoError(t, link.OnStop(t.Context(), context.Canceled))
 	require.True(t, link.Idle())

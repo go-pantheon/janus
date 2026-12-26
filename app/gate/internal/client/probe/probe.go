@@ -41,6 +41,31 @@ type observer struct {
 	env, color, source string
 }
 
+type scopeKey struct {
+	gate    *admission.Gate
+	service string
+}
+
+// One writer per Gate and service replaces the entire immutable snapshot.
+// A failed sweep or disappearing boot must not leave a previous grant behind.
+var grants sync.Map // scopeKey -> map[boot]expiry
+
+// Eligible checks only the downstream boot. New binds must also pass Gate
+// admission. Callers may hold Gate.Commit; existing streams keep their lifetime.
+func Eligible(g *admission.Gate, service, boot string) bool {
+	v, ok := grants.Load(scopeKey{g, service})
+	return ok && time.Now().Before(v.(map[string]time.Time)[boot])
+}
+
+func (k scopeKey) publish(check admission.Check, boots map[string]time.Time) {
+	if len(boots) == 0 {
+		grants.Delete(k)
+	} else {
+		grants.Store(k, boots)
+	}
+	k.gate.Report(check, len(boots) != 0)
+}
+
 // Start uses the deployment's stable NODE identity. Processes without NODE on
 // the same host share a single vote, including during rolling restarts.
 func Start(c *clientv3.Client, d registry.Discovery, g *admission.Gate) func() {
@@ -56,6 +81,8 @@ func Start(c *clientv3.Client, d registry.Discovery, g *admission.Gate) func() {
 	var wg sync.WaitGroup
 	for service, check := range map[string]admission.Check{player: admission.Player, room: admission.Room} {
 		wg.Go(func() {
+			key := scopeKey{g, service}
+			defer key.publish(check, nil)
 			ticker := time.NewTicker(time.Second)
 			defer ticker.Stop()
 			for {
@@ -63,7 +90,7 @@ func Start(c *clientv3.Client, d registry.Discovery, g *admission.Gate) func() {
 				case <-ctx.Done():
 					return
 				case <-ticker.C:
-					g.Report(check, o.sweep(ctx, service))
+					key.publish(check, o.sweep(ctx, service))
 				}
 			}
 		})
@@ -132,24 +159,25 @@ const (
 type target struct {
 	boot, addr, nonce string
 	result            outcome
+	until             time.Time
 }
 
-func (o observer) sweep(parent context.Context, service string) bool {
+func (o observer) sweep(parent context.Context, service string) map[string]time.Time {
 	ctx, cancel := context.WithTimeout(parent, time.Second)
 	defer cancel()
 	list, err := o.discovery.GetService(ctx, service)
 	if err != nil {
-		return false
+		return nil
 	}
 	nodes := peers(list, o.env, o.color, service)
 	if len(nodes) == 0 {
-		return false
+		return nil
 	}
 	scope := o.env + "/" + service + "/" + o.color + "/"
 	prefix := "/pantheon/challenges/" + scope
 	challenges, err := o.client.Get(ctx, prefix, clientv3.WithPrefix())
 	if err != nil {
-		return false
+		return nil
 	}
 	batch := make([]target, 0, len(nodes))
 	for _, row := range challenges.Kvs {
@@ -159,17 +187,17 @@ func (o observer) sweep(parent context.Context, service string) bool {
 		}
 	}
 	if len(batch) == 0 || ctx.Err() != nil {
-		return false
+		return nil
 	}
 	lease, err := o.client.Grant(ctx, 5)
-	if err != nil || lease.ClusterId != challenges.Header.ClusterId {
-		return false
+	if err != nil || lease.ID == 0 || lease.ClusterId != challenges.Header.ClusterId {
+		return nil
 	}
 	// Keep the observer identity separately authorizable in etcd. The lease
 	// is shared by its votes in this sweep and never renewed.
 	identity := scope + o.source + "/" + strconv.FormatInt(int64(lease.ID), 10)
 	if _, err := o.client.Put(ctx, "/pantheon/observers/"+identity, gate, clientv3.WithLease(lease.ID)); err != nil {
-		return false
+		return nil
 	}
 	challenge(ctx, batch, service, o.color, identity)
 	return reportBatch(ctx, batch, func(t target, evidence string) bool {
@@ -177,23 +205,30 @@ func (o observer) sweep(parent context.Context, service string) bool {
 	})
 }
 
-// A negative vote can also commit. Only this observer's accepted success
-// for the current boot and nonce is evidence of a usable downstream.
-func reportBatch(ctx context.Context, batch []target, report func(target, string) bool) bool {
+// A closed boot is still a healthy witness. Commit the challenge vote
+// independently of the business admission decision.
+func reportBatch(ctx context.Context, batch []target, report func(target, string) bool) map[string]time.Time {
 	ref := witness(batch)
 	if ref == "" {
-		return false
+		return nil
 	}
-	ok := false
+	boots := make(map[string]time.Time)
 	for _, t := range batch {
 		if ctx.Err() != nil {
-			return false
+			return nil
 		}
-		if evidence := t.evidence(ref); evidence != "" && report(t, evidence) && t.result == healthy {
-			ok = true
+		evidence := t.evidence(ref)
+		if evidence == "" || !report(t, evidence) {
+			continue
+		}
+		if t.result == healthy && time.Now().Before(t.until) {
+			boots[t.boot] = t.until
 		}
 	}
-	return ok && ctx.Err() == nil
+	if ctx.Err() != nil {
+		return nil
+	}
+	return boots
 }
 
 // Workers share one sweep deadline. Never classify a local queue timeout
@@ -205,18 +240,18 @@ func challenge(ctx context.Context, batch []target, service, color, identity str
 	for i := range min(workers, len(batch)) {
 		wg.Go(func() {
 			for j := i; j < len(batch) && ctx.Err() == nil; j += workers {
-				batch[j].result = check(ctx, service, batch[j], options)
+				batch[j].result, batch[j].until = check(ctx, service, batch[j], options)
 			}
 		})
 	}
 	wg.Wait()
 }
 
-func check(parent context.Context, service string, t target, options []grpc.DialOption) outcome {
+func check(parent context.Context, service string, t target, options []grpc.DialOption) (outcome, time.Time) {
 	opts := []grpc.DialOption{grpc.WithTransportCredentials(insecure.NewCredentials())}
 	cc, err := grpc.NewClient("passthrough:///"+t.addr, append(opts, options...)...)
 	if err != nil {
-		return unknown
+		return unknown, time.Time{}
 	}
 	defer func() {
 		if err := cc.Close(); err != nil {
@@ -227,55 +262,60 @@ func check(parent context.Context, service string, t target, options []grpc.Dial
 	defer cancel()
 	data, want := []byte(t.nonce), []byte(t.boot+"/"+t.nonce)
 	var valid bool
+	var trailer metadata.MD
+	until := time.Now().Add(admission.Freshness)
 	switch service {
 	case player:
 		var reply *playerpb.TunnelResponse
-		reply, err = exchange(ctx, playerpb.NewTunnelServiceClient(cc).Tunnel, &playerpb.TunnelRequest{Data: data})
+		reply, trailer, err = exchange(ctx, playerpb.NewTunnelServiceClient(cc).Tunnel, &playerpb.TunnelRequest{Data: data})
 		valid = proto.Equal(reply, &playerpb.TunnelResponse{Data: want})
 	case room:
 		var reply *roompb.TunnelResponse
-		reply, err = exchange(ctx, roompb.NewTunnelServiceClient(cc).Tunnel, &roompb.TunnelRequest{Data: data})
+		reply, trailer, err = exchange(ctx, roompb.NewTunnelServiceClient(cc).Tunnel, &roompb.TunnelRequest{Data: data})
 		valid = proto.Equal(reply, &roompb.TunnelResponse{Data: want})
 	}
 	if parent.Err() != nil {
-		return unknown
+		return unknown, time.Time{}
 	}
 	if err == nil && valid {
-		return healthy
+		if values := trailer.Get("pantheon-admission"); len(values) == 1 && values[0] != "closed" && values[0] == t.boot {
+			return healthy, until
+		}
+		return healthy, time.Time{}
 	}
 	// An expired nonce or inconclusive registry check is not a tunnel outage.
 	switch status.Code(err) {
 	case codes.Unavailable, codes.DeadlineExceeded, codes.Unimplemented, codes.PermissionDenied, codes.ResourceExhausted, codes.Internal:
-		return failed
+		return failed, time.Time{}
 	default:
-		return unknown
+		return unknown, time.Time{}
 	}
 }
 
 // Require one response and a clean final status. gRPC can report a rejected
 // stream on Recv even when the initial Send has already returned EOF.
-func exchange[Req, Resp any](ctx context.Context, open func(context.Context, ...grpc.CallOption) (grpc.BidiStreamingClient[Req, Resp], error), req *Req) (*Resp, error) {
+func exchange[Req, Resp any](ctx context.Context, open func(context.Context, ...grpc.CallOption) (grpc.BidiStreamingClient[Req, Resp], error), req *Req) (*Resp, metadata.MD, error) {
 	stream, err := open(ctx)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	if err = stream.Send(req); err != nil && !errors.Is(err, io.EOF) {
-		return nil, err
+		return nil, nil, err
 	}
 	if err = stream.CloseSend(); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	out, err := stream.Recv()
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	if _, err = stream.Recv(); !errors.Is(err, io.EOF) {
 		if err == nil {
-			return nil, status.Error(codes.Internal, "multiple probe replies")
+			return nil, nil, status.Error(codes.Internal, "multiple probe replies")
 		}
-		return nil, err
+		return nil, nil, err
 	}
-	return out, nil
+	return out, stream.Trailer(), nil
 }
 
 func witness(batch []target) string {
@@ -304,6 +344,7 @@ func (o observer) report(ctx context.Context, scope string, t target, evidence s
 	observerKey := "/pantheon/observers/" + scope + o.source + "/" + strconv.FormatInt(int64(lease), 10)
 	guards := []clientv3.Cmp{
 		clientv3.Compare(clientv3.LeaseValue(observerKey), "=", lease),
+		clientv3.Compare(clientv3.Value(observerKey), "=", gate),
 		clientv3.Compare(clientv3.LeaseValue("/pantheon/challenges/"+scope+t.boot), "!=", int64(0)),
 		clientv3.Compare(clientv3.LeaseValue("/pantheon/boots/"+scope+evidence), "!=", int64(0)),
 		clientv3.Compare(clientv3.Value("/pantheon/challenges/"+scope+t.boot), "=", t.nonce),

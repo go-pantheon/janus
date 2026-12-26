@@ -26,7 +26,7 @@ var ProviderSet = wire.NewSet(
 
 // Wire closes the downstream connections before their discovery client.
 func OpenPlayer(logger *slog.Logger, rt *player.RouteTable, d registry.Discovery, g *admission.Gate) (*player.Conn, func(), error) {
-	c, err := player.NewConn(logger, rt, d)
+	c, err := player.NewConn(logger, rt, d, g)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -34,7 +34,7 @@ func OpenPlayer(logger *slog.Logger, rt *player.RouteTable, d registry.Discovery
 }
 
 func OpenRoom(d registry.Discovery, g *admission.Gate) (*room.Conn, func(), error) {
-	c, err := room.NewConn(d)
+	c, err := room.Dial(d, g)
 	if err != nil {
 		return nil, nil, err
 	}

@@ -88,10 +88,14 @@ func TestQueuedReplyKeepsOriginalBinding(t *testing.T) {
 	peer := queue(82, 1)
 	second := queue(17, 1)
 	require.False(t, first.BeforeWrite())
+	first.AfterWrite(context.Canceled)
 	require.True(t, peer.BeforeWrite())
+	peer.AfterWrite(nil)
 	next := queue(82, 2)
 	require.False(t, second.BeforeWrite())
+	second.AfterWrite(context.Canceled)
 	require.True(t, next.BeforeWrite())
+	next.AfterWrite(nil)
 
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
@@ -99,6 +103,7 @@ func TestQueuedReplyKeepsOriginalBinding(t *testing.T) {
 	pending := queueReply(t, list, list.PacketToTunnelMsg(roomPacket(seq.RoomSeq_RoomList)))
 	cancel()
 	require.False(t, pending.BeforeWrite())
+	pending.AfterWrite(context.Canceled)
 }
 
 func TestQueuedRepliesDrainOnSwitchAndEOF(t *testing.T) {
@@ -113,9 +118,13 @@ func TestQueuedRepliesDrainOnSwitchAndEOF(t *testing.T) {
 			go func() { next <- l.PacketToTunnelMsg(roomPacket(op)) }()
 			synctest.Wait()
 			require.True(t, first.BeforeWrite())
+			first.AfterWrite(nil)
 			synctest.Wait()
 			require.Empty(t, next)
 			require.True(t, last.BeforeWrite())
+			synctest.Wait()
+			require.Empty(t, next)
+			last.AfterWrite(nil)
 			msg = <-next
 		}
 		final := queueReply(t, l, msg)
@@ -127,6 +136,9 @@ func TestQueuedRepliesDrainOnSwitchAndEOF(t *testing.T) {
 		synctest.Wait()
 		require.Empty(t, done)
 		require.True(t, final.BeforeWrite())
+		synctest.Wait()
+		require.Empty(t, done)
+		final.AfterWrite(nil)
 		require.ErrorIs(t, <-done, io.EOF)
 	})
 }

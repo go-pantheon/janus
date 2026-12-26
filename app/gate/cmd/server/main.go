@@ -65,8 +65,9 @@ func newApp(logger *slog.Logger,
 		kratos.Version(label.Version),
 		kratos.Metadata(md),
 		kratos.Logger(logger),
-		kratos.Server(health, rr.Listener(ts), rr.Listener(ws), rr.Listener(ks), hs, gs, rr),
+		kratos.Server(rr.Peer(health), rr.Listener(ts), rr.Listener(ws), rr.Listener(ks), rr.Peer(hs), rr.Peer(gs), rr),
 		kratos.BeforeStop(g.BeforeStop),
+		kratos.AfterStop(g.AfterStop),
 		kratos.StopTimeout(30*time.Second),
 	), nil
 }
@@ -95,8 +96,9 @@ func run() (err error) {
 		return err
 	}
 	defer func() {
-		closeErr := control.Close()
-		err = errors.Join(g.Err(), err, closeErr)
+		g.RecordExit(err)
+		g.RecordExit(control.Close())
+		err = g.Err()
 	}()
 
 	flagConf, err = filepath.Abs(flagConf)
@@ -110,7 +112,7 @@ func run() (err error) {
 			file.NewSource(flagConf),
 		),
 	)
-	defer func() { err = errors.Join(err, c.Close()) }()
+	defer func() { g.RecordExit(c.Close()) }()
 
 	if err := c.Load(); err != nil {
 		return err
@@ -157,8 +159,12 @@ func run() (err error) {
 	if err != nil {
 		return err
 	}
-	defer cleanup()
-
 	logger.Info("starting gateway")
-	return app.Run()
+	return runApp(app, g, cleanup)
+}
+
+func runApp(app *kratos.App, g *admission.Gate, cleanup func()) error {
+	g.RecordExit(app.Run())
+	cleanup()
+	return g.Err()
 }

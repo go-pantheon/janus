@@ -50,7 +50,7 @@ type Link struct {
 	flushed          chan struct{}
 	received         Frame
 	pending          map[string]command
-	outstanding      int
+	outstanding      int // admitted commands not yet transferred to a write guard
 	stopped          bool
 	receivedBusiness bool
 }
@@ -122,16 +122,26 @@ func (l *Link) ensure(mod, seq int32, list bool) (*binding, error) {
 	if err != nil {
 		return nil, err
 	}
+	return l.install(b)
+}
+
+func (l *Link) install(b *binding) (*binding, error) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	// List binds have no route-table publication. Fence installation here too.
-	if g := l.routes.Admission; g != nil && !g.Ready() {
+	// List binds have no route-table publication. Recheck after both locks.
+	err := l.commitBinding(b, func() error {
+		if !b.live() {
+			return errors.New("retired tunnel")
+		}
+		l.current = b
+		l.pushIndex = 0
+		close(l.ready)
+		return nil
+	})
+	if err != nil {
 		b.cancel()
-		return nil, admission.ErrClosed
+		return nil, err
 	}
-	l.current = b
-	l.pushIndex = 0
-	close(l.ready)
 	return b, nil
 }
 
@@ -195,7 +205,10 @@ func (l *Link) expire(b *binding) {
 	l.idle = nil
 	if l.incomplete() {
 		delete(l.pending, l.partial)
-		l.finishBusiness(false)
+		if l.routes.Admission != nil {
+			l.outstanding--
+			l.routes.Admission.Abandon(1)
+		}
 	}
 	if l.empty() {
 		l.unbind()
@@ -446,14 +459,21 @@ func (l *Link) accept(out Frame) bool {
 	return true
 }
 
-// Synchronous callers consume the same guard immediately.
+// A synchronous consumer cannot report transport completion. The gateway
+// must use the guarded path for admitted traffic.
 func (l *Link) TunnelMsgToPack(ctx context.Context, msg xnet.TunnelMessage) (xnet.Pack, error) {
 	pack, guard, err := l.TunnelMsgToGuardedPack(ctx, msg)
 	if err != nil {
 		return nil, err
 	}
 	if !guard.BeforeWrite() {
-		return nil, errors.New("retired tunnel reply")
+		err = errors.New("retired tunnel reply")
+	} else if l.routes.Admission != nil {
+		err = errors.New("gateway requires a guarded writer")
+	}
+	guard.AfterWrite(err)
+	if err != nil {
+		return nil, err
 	}
 	return pack, nil
 }
@@ -463,29 +483,52 @@ func (l *Link) TunnelMsgToGuardedPack(ctx context.Context, msg xnet.TunnelMessag
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	b := l.current
-	if err != nil || ctx.Err() != nil || l.received == nil || msg != l.received || !b.matches(l.received) {
+	if err != nil || ctx.Err() != nil || l.stopped || b == nil || l.received == nil || msg != l.received || !b.matches(l.received) {
 		l.cancel()
 		return nil, xnet.WriteGuard{}, errors.Join(errors.New("response no longer deliverable"), err, ctx.Err())
 	}
+	// Transfer ownership under the same lock as OnStop. Once handed off,
+	// only this guard may settle the gate count, even after the link stops.
+	g := l.routes.Admission
+	business := l.receivedBusiness && g != nil
+	if business {
+		l.outstanding--
+	}
 	l.queued++
-	business := l.receivedBusiness
 	l.receivedBusiness = false
 	l.received = nil
-	return pack, xnet.WriteGuard{Retired: b.ctx.Done(), BeforeWrite: func() bool {
-		l.mu.Lock()
-		defer l.mu.Unlock()
-		l.queued--
-		live := l.current == b && b.live()
-		if business {
-			l.finishBusiness(live)
-		}
-		if l.queued == 0 && l.flushed != nil {
-			close(l.flushed)
-			l.flushed = nil
-		}
-		l.progress(b)
-		return live
-	}}, nil
+	done := false
+	return pack, xnet.WriteGuard{
+		Retired: b.ctx.Done(),
+		BeforeWrite: func() bool {
+			l.mu.Lock()
+			defer l.mu.Unlock()
+			return !done && !l.stopped && l.current == b && b.live()
+		},
+		AfterWrite: func(err error) {
+			l.mu.Lock()
+			defer l.mu.Unlock()
+			if done {
+				return
+			}
+			done = true
+			l.queued--
+			if business {
+				if err != nil {
+					g.Abandon(1)
+				} else {
+					g.Leave()
+				}
+			}
+			if l.queued == 0 && l.flushed != nil {
+				close(l.flushed)
+				l.flushed = nil
+			}
+			if !l.stopped {
+				l.progress(b)
+			}
+		},
+	}, nil
 }
 
 // Wait only on a voluntary stream change or EOF. Replacement and connection
@@ -527,19 +570,6 @@ func isPush(out Frame, kind tunnels.TunnelType) bool {
 		return seq == int32(cliseq.HeroSeq_PushHeroUnlock)
 	default:
 		return false
-	}
-}
-
-// The worker calls the write guard at the last boundary before encoding.
-func (l *Link) finishBusiness(deliverable bool) {
-	if l.outstanding == 0 {
-		return
-	}
-	l.outstanding--
-	if deliverable {
-		l.routes.Admission.Leave()
-	} else {
-		l.routes.Admission.Abandon(1)
 	}
 }
 

@@ -9,6 +9,7 @@ import (
 	"github.com/go-pantheon/janus/app/gate/internal/admission"
 	"github.com/go-pantheon/janus/app/gate/internal/intra/net/tunnels"
 	"github.com/go-pantheon/janus/app/gate/internal/intra/net/tunnels/base"
+	msg "github.com/go-pantheon/janus/gen/api/client/message"
 	mod "github.com/go-pantheon/janus/gen/api/client/module"
 	pkt "github.com/go-pantheon/janus/gen/api/client/packet"
 	seq "github.com/go-pantheon/janus/gen/api/client/sequence"
@@ -93,3 +94,65 @@ func TestDrainDuringNewBinding(t *testing.T) {
 }
 
 var _ xnet.TunnelManager = (*roomWorker)(nil)
+
+func TestDrainUsesValidatedTarget(t *testing.T) {
+	t.Parallel()
+	w, client := roomHarness(t)
+	g := qualified(w.svc)
+	require.True(t, g.Connection(t.Context()))
+	_, err := g.Drain(g.ID())
+	require.NoError(t, err)
+	login := &pkt.Packet{Mod: int32(mod.ModuleID_User), Seq: int32(seq.UserSeq_Login), Index: 8, ConnId: 9, Obj: 999, RouteId: 999}
+	detail := roomPacket(seq.RoomSeq_RoomDetail)
+	detail.Data = encode(t, &msg.CSRoomDetail{RoomId: 72})
+	list := roomPacket(seq.RoomSeq_RoomList)
+	list.RouteId = 0
+	for _, tc := range []struct {
+		q   *pkt.Packet
+		oid int64
+	}{{login, 42}, {detail, 72}, {list, 1}} {
+		require.NoError(t, w.svc.Handle(t.Context(), w.ss, w, encode(t, tc.q)))
+		var reply pkt.Packet
+		require.NoError(t, proto.Unmarshal(w.out[len(w.out)-1], &reply))
+		checkDrainReply(t, tc.q, &reply, tc.oid)
+	}
+	detail.RouteId = 71
+	list.RouteId = 1
+	for _, q := range []*pkt.Packet{detail, list} {
+		require.Error(t, w.svc.Handle(t.Context(), w.ss, w, encode(t, q)))
+	}
+	require.Len(t, w.out, 3)
+	require.Zero(t, client.opens)
+}
+
+func checkDrainReply(t *testing.T, q, r *pkt.Packet, oid int64) {
+	t.Helper()
+	require.Equal(t, int32(mod.ModuleID_System), r.Mod)
+	require.Equal(t, int32(seq.SystemSeq_ServerUnexpectedErr), r.Seq)
+	require.Equal(t, oid, r.Obj)
+	require.Equal(t, oid, r.RouteId)
+	require.Equal(t, q.Index, r.Index)
+	require.Equal(t, q.ConnId, r.ConnId)
+	var body msg.SCServerUnexpectedErr
+	require.NoError(t, proto.Unmarshal(r.Data, &body))
+	require.Equal(t, q.Mod, body.Mod)
+	require.Equal(t, q.Seq, body.Seq)
+	require.Equal(t, "gateway draining", body.Msg)
+}
+
+func TestTemporaryOutageIsNotDrain(t *testing.T) {
+	t.Parallel()
+	w, client := roomHarness(t)
+	g := qualified(w.svc)
+	g.Report(admission.Room, false)
+	require.NoError(t, w.svc.Handle(t.Context(), w.ss, w, encode(t, roomPacket(seq.RoomSeq_RoomDetail))))
+	require.Zero(t, client.opens)
+	require.Len(t, w.out, 1)
+	var reply pkt.Packet
+	require.NoError(t, proto.Unmarshal(w.out[0], &reply))
+	require.Equal(t, int64(72), reply.Obj)
+	require.Equal(t, int64(72), reply.RouteId)
+	var body msg.SCServerUnexpectedErr
+	require.NoError(t, proto.Unmarshal(reply.Data, &body))
+	require.Equal(t, "gateway unavailable", body.Msg)
+}

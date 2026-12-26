@@ -39,6 +39,7 @@ type Gate struct {
 	done     chan struct{}
 	timer    *time.Timer
 	err      error
+	stop     sync.Once
 }
 
 func New() *Gate {
@@ -163,16 +164,23 @@ func (g *Gate) Drain(id string) (Status, error) {
 }
 
 func (g *Gate) BeforeStop(ctx context.Context) error {
-	if _, err := g.Drain(g.ID()); err != nil {
-		return err
-	}
-	select {
-	case <-g.done:
-	case <-ctx.Done():
-		g.Fail(ctx.Err())
-	}
+	// A second Kratos Stop receives the already canceled app context.
+	g.stop.Do(func() {
+		if _, err := g.Drain(g.ID()); err != nil {
+			g.Fail(err)
+			return
+		}
+		select {
+		case <-g.done:
+		case <-ctx.Done():
+			g.Fail(ctx.Err())
+		}
+	})
 	return g.Err()
 }
+
+// Kratos drops a server error if any of its causes is context.Canceled.
+func (g *Gate) AfterStop(context.Context) error { return g.Err() }
 
 func (g *Gate) fail(err error) {
 	if g.err != nil || err == nil {
@@ -192,6 +200,20 @@ func (g *Gate) Fail(err error) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	g.fail(err)
+}
+
+// RecordExit preserves the first failure and independent cleanup failures.
+func (g *Gate) RecordExit(err error) {
+	if err == nil {
+		return
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.err == nil {
+		g.fail(err)
+	} else if !errors.Is(g.err, err) {
+		g.err = errors.Join(g.err, err)
+	}
 }
 
 func (g *Gate) Err() error {

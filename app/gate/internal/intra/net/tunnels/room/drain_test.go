@@ -40,6 +40,9 @@ func TestDrainKeepsPendingReplyAndRejectsCachedLink(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, 1, g.Status().Inflight)
 	require.True(t, guard.BeforeWrite())
+	require.Equal(t, 1, g.Status().Inflight)
+	require.Equal(t, "draining", g.Status().State)
+	guard.AfterWrite(nil)
 	require.Equal(t, "drained", g.Status().State)
 	require.NoError(t, l.OnStop(t.Context(), nil))
 }

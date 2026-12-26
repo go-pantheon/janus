@@ -88,6 +88,10 @@ func (r *Routes) publish(v *route, b *binding) error {
 	if t.epoch < v.token.epoch || (t.epoch == v.token.epoch && t != v.token) {
 		return errors.New("stale or conflicting binding")
 	}
+	// Gate.Commit already holds the gate. Only recheck the boot after waiting for mu.
+	if !b.eligible() {
+		return admission.ErrClosed
+	}
 	if t != v.token {
 		for _, old := range v.sessions {
 			old.cancel()

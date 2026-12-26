@@ -3,8 +3,11 @@ package server
 import (
 	"context"
 	"errors"
+	"maps"
 	"net"
+	"net/netip"
 	"net/url"
+	"regexp"
 	"strconv"
 	"sync/atomic"
 	"time"
@@ -33,36 +36,86 @@ func newRegistration(g *admission.Gate, rr registry.Registrar, ping func(context
 	return &Registration{gate: g, registrar: rr, ping: ping, valid: valid, ctx: ctx, cancel: cancel}
 }
 
-type network interface {
+type endpointServer interface {
 	transport.Server
 	transport.Endpointer
+}
+
+// Kratos keeps only the first server error, and suppresses it if it
+// contains cancellation. Capture peer failures before that reduction.
+type peer struct {
+	endpointServer
+	gate *admission.Gate
+}
+
+func (r *Registration) Peer(s endpointServer) transport.Server {
+	return &peer{endpointServer: s, gate: r.gate}
+}
+
+func (p *peer) Start(ctx context.Context) error {
+	err := p.endpointServer.Start(ctx)
+	if onlyCanceled(err) && p.gate.Status().State == "drained" {
+		return nil
+	}
+	p.gate.RecordExit(err)
+	return err
+}
+
+func (p *peer) Stop(ctx context.Context) error {
+	err := p.endpointServer.Stop(ctx)
+	if onlyCanceled(err) {
+		err = nil
+	}
+	p.gate.RecordExit(err)
+	if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+		p.gate.RecordExit(ctx.Err())
+	}
+	return err
+}
+
+func onlyCanceled(err error) bool {
+	if !errors.Is(err, context.Canceled) {
+		return false
+	}
+	if list, ok := err.(interface{ Unwrap() []error }); ok {
+		for _, cause := range list.Unwrap() {
+			if !onlyCanceled(cause) {
+				return false
+			}
+		}
+		return true
+	}
+	if cause := errors.Unwrap(err); cause != nil {
+		return onlyCanceled(cause)
+	}
+	return true
+}
+
+type network interface {
+	endpointServer
 	StopTriggered() <-chan struct{}
 }
 
 type listener struct {
 	network
-	gate    *admission.Gate
 	bound   chan struct{}
 	closing atomic.Bool
 }
 
 func (r *Registration) Listener(s network) transport.Server {
-	l := &listener{network: s, gate: r.gate, bound: make(chan struct{})}
+	l := &listener{network: s, bound: make(chan struct{})}
 	r.listeners = append(r.listeners, l)
-	return l
+	return r.Peer(l)
 }
 
 func (l *listener) Start(ctx context.Context) error {
 	if err := l.network.Start(ctx); err != nil {
-		l.gate.Fail(err)
 		return err
 	}
 	close(l.bound)
 	<-l.StopTriggered()
 	if !l.closing.Load() {
-		err := errors.New("gateway listener stopped unexpectedly")
-		l.gate.Fail(err)
-		return err
+		return errors.New("gateway listener stopped unexpectedly")
 	}
 	return nil
 }
@@ -84,6 +137,49 @@ func validEndpoints(endpoints []string) bool {
 		if n, err := strconv.ParseUint(u.Port(), 10, 16); err != nil || n == 0 {
 			return false
 		}
+	}
+	return true
+}
+
+var (
+	gateBoot = regexp.MustCompile(`^[A-Z2-7]{26}$`)
+	gateSlot = regexp.MustCompile(`^gate-[a-d]$`)
+)
+
+// Match the local deployment's complete Gate record before claiming its slot.
+func validGateInstance(si *registry.ServiceInstance) bool {
+	if si == nil || !gateBoot.MatchString(si.ID) || si.Name != "janus.gate.interface" || si.Version != "v0.0.1" {
+		return false
+	}
+	node := si.Metadata["node"]
+	if !gateSlot.MatchString(node) || !maps.Equal(si.Metadata, map[string]string{
+		"svc": si.Name, "ver": si.Version, "profile": "DEV", "color": "local",
+		"node": node, "pantheon.boot": si.ID,
+	}) || len(si.Endpoints) != 6 {
+		return false
+	}
+	first, err := url.Parse(si.Endpoints[0])
+	if err != nil {
+		return false
+	}
+	ip, err := netip.ParseAddr(first.Hostname())
+	if err != nil || !ip.IsGlobalUnicast() || ip.Zone() != "" || ip.Is4In6() {
+		return false
+	}
+	host := ip.String()
+	if ip.Is6() {
+		host = "[" + host + "]"
+	}
+	expected := map[string]bool{
+		"http://" + host + ":8000": true, "http://" + host + ":8100": true,
+		"grpc://" + host + ":9100": true, "tcp://" + host + ":7001": true,
+		"ws://" + host + ":7002/ws": true, "kcp://" + host + ":7003": true,
+	}
+	for _, ep := range si.Endpoints {
+		if !expected[ep] {
+			return false
+		}
+		delete(expected, ep)
 	}
 	return true
 }
@@ -110,24 +206,29 @@ func (r *Registration) wait(ctx context.Context) error {
 }
 
 func (r *Registration) Start(ctx context.Context) (err error) {
-	defer func() { r.gate.Fail(err) }()
+	var instance *registry.ServiceInstance
+	// The monitor runs inline. Only Start can withdraw, after the last
+	// probe returns, even if Kratos has already canceled all its peers.
+	defer func() {
+		r.gate.RecordExit(err)
+		if instance != nil {
+			r.gate.Report(admission.Registration, false)
+			cleanup, stop := context.WithTimeout(context.Background(), 5*time.Second)
+			defer stop()
+			r.gate.RecordExit(r.registrar.Deregister(cleanup, instance))
+		}
+		err = r.gate.Err()
+	}()
 	info, ok := kratos.FromContext(ctx)
 	if !ok || info.ID() != r.gate.ID() || !validEndpoints(info.Endpoint()) {
 		return errors.New("invalid gateway registration")
 	}
-	instance := &registry.ServiceInstance{ID: info.ID(), Name: info.Name(), Version: info.Version(), Metadata: info.Metadata(), Endpoints: info.Endpoint()}
 	startup, cancel := context.WithTimeout(r.ctx, 10*time.Second)
 	defer cancel()
 	if err = r.wait(startup); err != nil {
 		return err
 	}
-	// A lost register response can still leave our unique key in etcd.
-	defer func() {
-		r.gate.Report(admission.Registration, false)
-		cleanup, stop := context.WithTimeout(context.Background(), 5*time.Second)
-		defer stop()
-		err = errors.Join(err, r.registrar.Deregister(cleanup, instance))
-	}()
+	instance = &registry.ServiceInstance{ID: info.ID(), Name: info.Name(), Version: info.Version(), Metadata: info.Metadata(), Endpoints: info.Endpoint()}
 	if err = r.registrar.Register(startup, instance); err != nil {
 		return err
 	}
@@ -136,9 +237,13 @@ func (r *Registration) Start(ctx context.Context) (err error) {
 	defer ticker.Stop()
 	for {
 		probe, stop := context.WithTimeout(r.ctx, time.Second)
-		ok := r.ping(probe) && r.valid(probe, instance) && probe.Err() == nil
+		// Redis outages pause admission but must not starve our lease renewal.
+		ok := r.valid(probe, instance) && r.ping(probe) && probe.Err() == nil
 		stop()
 		r.gate.Report(admission.Registration, ok)
+		if err := r.gate.Err(); err != nil {
+			return err
+		}
 		select {
 		case <-r.ctx.Done():
 			return nil

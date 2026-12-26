@@ -34,18 +34,43 @@ type Protocol struct {
 }
 
 type binding struct {
-	ctx      context.Context
-	cancel   context.CancelFunc
-	alive    context.Context
-	stream   grpc.ClientStream
-	envelope *bindingv1.Envelope
-	list     bool
+	ctx       context.Context
+	cancel    context.CancelFunc
+	alive     context.Context
+	stream    grpc.ClientStream
+	envelope  *bindingv1.Envelope
+	list      bool
+	checkBoot func() bool
 
 	detailOrdinal uint64 // last issued on this Session, protected by Link.prepare
 }
 
 func (b *binding) live() bool {
 	return b.ctx.Err() == nil && (b.alive == nil || b.alive.Err() == nil)
+}
+
+// Only for new bindings. A list reply has no owner token, so check the
+// actual boot picked by the stream interceptor, never the reply's BootId.
+func (b *binding) eligible() bool {
+	return b.checkBoot == nil || b.checkBoot()
+}
+
+func (l *Link) canBind(b *binding) bool {
+	g := l.routes.Admission
+	return (g == nil || g.Ready()) && b.eligible()
+}
+
+func (l *Link) commitBinding(b *binding, publish func() error) error {
+	commit := func() error {
+		if !b.eligible() {
+			return admission.ErrClosed
+		}
+		return publish()
+	}
+	if g := l.routes.Admission; g != nil {
+		return g.Commit(commit)
+	}
+	return commit()
 }
 
 func (b *binding) matches(f Frame) bool {
@@ -67,11 +92,7 @@ func (l *Link) bind(mod, seq int32, list bool) (*binding, error) {
 	defer func() { <-v.gate }()
 	b, err := l.connect(mod, seq, false, v.token.boot)
 	if err == nil {
-		if g := l.routes.Admission; g != nil {
-			err = g.Commit(func() error { return l.routes.publish(v, b) })
-		} else {
-			err = l.routes.publish(v, b)
-		}
+		err = l.commitBinding(b, func() error { return l.routes.publish(v, b) })
 	}
 	if err != nil {
 		if b != nil {
@@ -89,7 +110,7 @@ func (l *Link) connect(mod, seq int32, list bool, preferred string) (*binding, e
 	var redirect string
 	var last error
 	for attempt := 0; attempt < 3; attempt++ {
-		a := &routing.Attempt{Preferred: preferred, Redirect: redirect, Tried: tried}
+		a := &routing.Attempt{Gate: l.routes.Admission, Preferred: preferred, Redirect: redirect, Tried: tried}
 		b, err := l.handshake(a, mod, seq, list)
 		if err != nil {
 			if errors.Is(err, admission.ErrClosed) {
@@ -143,7 +164,7 @@ func (l *Link) open(ctx context.Context) (grpc.ClientStream, error) {
 			return nil, admission.ErrClosed
 		}
 		stream, err := l.protocol.Open(ctx)
-		if err == nil || i == 5 || status.Code(err) == codes.InvalidArgument {
+		if err == nil || errors.Is(err, admission.ErrClosed) || i == 5 || status.Code(err) == codes.InvalidArgument {
 			return stream, err
 		}
 		select {
@@ -161,8 +182,9 @@ func (l *Link) handshake(a *routing.Attempt, mod, seq int32, list bool) (*bindin
 	session := rand.Text()
 	hello := l.protocol.Hello(mod, seq, &bindingv1.Envelope{Bind: true, Uid: l.UID(), Session: session})
 	stream, err := l.open(ctx)
+	b := &binding{ctx: ctx, cancel: cancel, stream: stream, list: list, alive: a.Alive, checkBoot: a.Eligible}
 	// Discovery or a retry may have held Open across the drain boundary.
-	if g := l.routes.Admission; g != nil && !g.Ready() {
+	if !l.canBind(b) {
 		err = admission.ErrClosed
 	}
 	if err == nil {
@@ -182,7 +204,7 @@ func (l *Link) handshake(a *routing.Attempt, mod, seq int32, list bool) (*bindin
 		}
 	}
 	stopped := timer.Stop()
-	if g := l.routes.Admission; g != nil && !g.Ready() {
+	if !l.canBind(b) {
 		cancel()
 		return nil, admission.ErrClosed
 	}
@@ -200,7 +222,8 @@ func (l *Link) handshake(a *routing.Attempt, mod, seq int32, list bool) (*bindin
 		cancel()
 		return nil, status.Error(codes.FailedPrecondition, "invalid bind reply")
 	}
-	return &binding{ctx: ctx, cancel: cancel, stream: stream, envelope: e, list: list, alive: a.Alive}, nil
+	b.envelope = e
+	return b, nil
 }
 
 func checkBind(b *binding, selected string) error {

@@ -16,6 +16,8 @@ import (
 	"github.com/go-pantheon/fabrica-kit/profile"
 	"github.com/go-pantheon/fabrica-kit/router/conn"
 	"github.com/go-pantheon/fabrica-kit/xcontext"
+	"github.com/go-pantheon/janus/app/gate/internal/admission"
+	"github.com/go-pantheon/janus/app/gate/internal/client/probe"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/connectivity"
@@ -25,12 +27,12 @@ import (
 
 const bootKey = "pantheon.boot"
 
-func Dial(r registry.Discovery, service string, total uint64, opts ...grpc.DialOption) (*conn.Conn, error) {
+func Dial(r registry.Discovery, service string, total uint64, g *admission.Gate, opts ...grpc.DialOption) (*conn.Conn, error) {
 	env := profile.Profile()
 	if env == "" {
 		return nil, fmt.Errorf("%s routing requires a profile", service)
 	}
-	d := &discovery{Discovery: r, service: service, env: env, total: total}
+	d := &discovery{Discovery: r, service: service, env: env, total: total, gate: g}
 	cc, err := kgrpc.NewClient(context.Background(),
 		kgrpc.WithEndpoint("discovery:///"+service),
 		kgrpc.WithDiscovery(d), kgrpc.WithSubset(0),
@@ -54,6 +56,7 @@ type node struct {
 // deduplicates endpoints before the picker sees them.
 type discovery struct {
 	registry.Discovery
+	gate         *admission.Gate
 	env, service string
 	total        uint64
 	mu           sync.RWMutex
@@ -188,18 +191,26 @@ func (d *discovery) replace(next map[string]*node) {
 	}
 }
 
-// Attempt belongs to one synchronous stream open. Only the interceptor
-// supplies Selected, before the first frame can be sent.
+// Attempt belongs to one synchronous stream open. The interceptor supplies
+// Selected, Alive and the boot-only check safe to call under Gate.Commit.
 type Attempt struct {
+	Gate                          *admission.Gate
 	Preferred, Redirect, Selected string
 	Tried                         map[string]bool
 	Alive                         context.Context
+	Eligible                      func() bool
 }
 
 type attemptKey struct{}
 
 func (a *Attempt) Context(ctx context.Context) context.Context {
 	return context.WithValue(ctx, attemptKey{}, a)
+}
+
+// Expiring admission prevents new streams without retiring the discovery
+// context used by established streams.
+func (d *discovery) eligible(boot string) bool {
+	return d.gate == nil || probe.Eligible(d.gate, d.service, boot)
 }
 
 func (d *discovery) choose(color string, oid uint64, a *Attempt) *node {
@@ -211,7 +222,7 @@ func (d *discovery) choose(color string, oid uint64, a *Attempt) *node {
 	// neither depend on watch order nor send every cold player to one boot.
 	for i := range nodes {
 		n := nodes[(oid+uint64(i))%uint64(len(nodes))]
-		if a.Tried[n.boot] {
+		if a.Tried[n.boot] || !d.eligible(n.boot) {
 			continue
 		}
 		if a.Redirect != "" {
@@ -231,8 +242,9 @@ func (d *discovery) choose(color string, oid uint64, a *Attempt) *node {
 }
 
 type selection struct {
-	env  string
-	node *node
+	env      string
+	node     *node
+	eligible func() bool
 }
 
 type selectionKey struct{}
@@ -257,12 +269,23 @@ func (d *discovery) bind(ctx context.Context, desc *grpc.StreamDesc, cc *grpc.Cl
 	if a == nil {
 		a = &Attempt{}
 	}
+	// A managed link must not borrow a standalone client or another generation.
+	if a.Gate != nil && a.Gate != d.gate {
+		return nil, admission.ErrClosed
+	}
+	if d.gate != nil && !d.gate.Ready() {
+		return nil, admission.ErrClosed
+	}
 	n := d.choose(colors[0], oid, a)
 	if n == nil {
+		if d.gate != nil {
+			return nil, admission.ErrClosed
+		}
 		return nil, status.Error(codes.Unavailable, "no eligible boot")
 	}
 	a.Selected, a.Alive = n.boot, n.ctx
-	ctx, cancel := context.WithCancel(context.WithValue(ctx, selectionKey{}, selection{d.env, n}))
+	a.Eligible = func() bool { return d.eligible(n.boot) }
+	ctx, cancel := context.WithCancel(context.WithValue(ctx, selectionKey{}, selection{d.env, n, a.Eligible}))
 	stop := context.AfterFunc(n.ctx, cancel)
 	cleanup := func(error) { stop(); cancel() }
 	stream, err := streamer(ctx, desc, cc, method, append(opts, grpc.OnFinish(cleanup))...)
@@ -274,7 +297,7 @@ func (d *discovery) bind(ctx context.Context, desc *grpc.StreamDesc, cc *grpc.Cl
 
 func pickNode(ctx context.Context, nodes []selector.Node) []selector.Node {
 	b, ok := ctx.Value(selectionKey{}).(selection)
-	if !ok || b.node.ctx.Err() != nil {
+	if !ok || b.node.ctx.Err() != nil || !b.eligible() {
 		return nil
 	}
 	for i, n := range nodes {

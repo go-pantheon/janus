@@ -27,7 +27,8 @@ type Worker struct {
 	written chan xnet.Pack
 }
 
-func (w *Worker) push(ctx context.Context, p xnet.Pack, g xnet.WriteGuard) error {
+func (w *Worker) push(ctx context.Context, p xnet.Pack, g xnet.WriteGuard) (err error) {
+	defer func() { g.AfterWrite(err) }()
 	if !g.BeforeWrite() {
 		return errors.New("retired reply")
 	}
