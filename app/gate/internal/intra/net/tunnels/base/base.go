@@ -48,6 +48,9 @@ func (t *BaseTunnel) TunnelMsgToPack(ctx context.Context, msg xnet.TunnelMessage
 		p.RouteId = 0
 	}
 	p.Index = msg.GetIndex()
+	if frame, ok := msg.(Frame); ok && frame.GetEnvelope().GetCommandId() == "" {
+		p.Index = 0
+	}
 
 	if smuxMsg, ok := msg.(xnet.SmuxParam); ok {
 		p.ConnId = smuxMsg.GetConnId()

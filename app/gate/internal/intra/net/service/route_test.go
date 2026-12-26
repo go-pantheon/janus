@@ -71,6 +71,15 @@ func encode(t *testing.T, p proto.Message) []byte {
 	return data
 }
 
+func connectedRoute(t *testing.T, s *Service, uid int64) xnet.Session {
+	t.Helper()
+	ss := s.routes.Authenticated(t.Context(), xnet.NewSession(uid, "blue", 0))
+	if err := s.routes.Connect(ss); err != nil {
+		t.Fatal(err)
+	}
+	return ss
+}
+
 func TestHandleRoutesBeforeTunnelLookup(t *testing.T) {
 	t.Parallel()
 	const room = mod.ModuleID_Room
@@ -99,7 +108,8 @@ func TestHandleRoutesBeforeTunnelLookup(t *testing.T) {
 	} {
 		p := &pkt.Packet{Mod: int32(tc.module), Seq: int32(tc.op), Obj: 45, RouteId: tc.route, Data: encode(t, tc.body)}
 		c := &captureTunnel{}
-		err := new(Service).Handle(t.Context(), xnet.NewSession(42, "blue", 0), captureManager{c: c}, encode(t, p))
+		s := new(Service)
+		err := s.Handle(t.Context(), connectedRoute(t, s, 42), captureManager{c: c}, encode(t, p))
 		if (err != nil) != (tc.want == 0) || c.oid != tc.want || c.obj != tc.want {
 			t.Errorf("%+v: oid=%d obj=%d err=%v", tc, c.oid, c.obj, err)
 		}
@@ -143,7 +153,7 @@ func TestTunnelMetadataIsolation(t *testing.T) {
 			t.Parallel()
 			client := new(captureClient)
 			s := &Service{roomClient: client, logger: slog.Default()}
-			ss := xnet.NewSession(id, "blue", 0)
+			ss := connectedRoute(t, s, id)
 			tunnel, err := s.CreateAppTunnel(ctx, ss, int32(tunnels.RoomTunnelType), 77, routeWorker{})
 			if err != nil {
 				t.Fatal(err)
@@ -199,7 +209,8 @@ func (b *boundTunnel) Type() int32 { return b.BaseTunnel.Type() }
 
 func TestRejectStaleTunnel(t *testing.T) {
 	t.Parallel()
-	ss := xnet.NewSession(42, "blue", 0)
+	s := new(Service)
+	ss := connectedRoute(t, s, 42)
 	in := encode(t, &pkt.Packet{Mod: int32(mod.ModuleID_Room), Seq: int32(seq.RoomSeq_CreateRoom), RouteId: 77})
 	for _, bound := range []*base.BaseTunnel{
 		base.New(tunnels.RoomTunnelType, 78, ss, slog.Default()),
@@ -208,7 +219,7 @@ func TestRejectStaleTunnel(t *testing.T) {
 		base.New(tunnels.PlayerTunnelType, 77, ss, slog.Default()),
 	} {
 		c := &captureTunnel{}
-		if err := new(Service).Handle(t.Context(), ss, captureManager{c, bound}, in); err == nil || c.obj != 0 {
+		if err := s.Handle(t.Context(), ss, captureManager{c, bound}, in); err == nil || c.obj != 0 {
 			t.Fatal("reused mismatched tunnel")
 		}
 	}

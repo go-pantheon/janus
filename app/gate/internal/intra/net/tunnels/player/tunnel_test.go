@@ -98,10 +98,19 @@ func TestPlayerBindingAndPush(t *testing.T) {
 	reply := c.stream.reply
 	c.stream.reply = proto.CloneOf(reply)
 	c.stream.reply.Envelope.CommandId = ""
-	c.stream.reply.Index = 0
+	c.stream.reply.Index = 1
 	c.stream.reply.Seq = int32(seq.UserSeq_PushSyncUser)
-	if _, err := l.SCHandle(); err != nil {
+	push, err := l.SCHandle()
+	if err != nil {
 		t.Fatal(err)
+	}
+	pack, err := l.TunnelMsgToPack(t.Context(), push)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var packet pkt.Packet
+	if err := proto.Unmarshal(pack, &packet); err != nil || packet.Index != 0 {
+		t.Fatal("internal push index leaked", err)
 	}
 	c.stream.reply = reply
 	if _, err := l.SCHandle(); err != nil {
@@ -208,5 +217,23 @@ func TestRetirementBetweenReceiveAndPack(t *testing.T) {
 	}
 	if pack, err := current.TunnelMsgToPack(t.Context(), next); err != nil || len(pack) == 0 {
 		t.Fatalf("new reply lost: %v", err)
+	}
+}
+
+func TestPlayerPushOrder(t *testing.T) {
+	t.Parallel()
+	for _, invalid := range []int32{-1, 0, 1, 3} {
+		c := &playerClient{epoch: 1}
+		l := openPlayer(t, c, new(base.Routes))
+		push := c.stream.reply
+		push.Envelope.Bind = false
+		push.Mod, push.Seq, push.Index = int32(mod.ModuleID_User), int32(seq.UserSeq_PushSyncUser), 1
+		if _, err := l.SCHandle(); err != nil {
+			t.Fatal(err)
+		}
+		push.Index = invalid
+		if _, err := l.SCHandle(); err == nil {
+			t.Fatalf("accepted out-of-order push %d", invalid)
+		}
 	}
 }

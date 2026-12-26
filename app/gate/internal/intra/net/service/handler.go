@@ -2,6 +2,7 @@ package service
 
 import (
 	"context"
+	"sync"
 	"time"
 
 	"github.com/go-pantheon/fabrica-kit/profile"
@@ -18,6 +19,9 @@ import (
 )
 
 func (s *Service) Handle(ctx context.Context, ss xnet.Session, th xnet.TunnelManager, in xnet.Pack) (err error) {
+	if err := s.checkSession(ss); err != nil {
+		return err
+	}
 	p := pool.GetPacket()
 	defer pool.PutPacket(p)
 
@@ -56,6 +60,11 @@ func (s *Service) Handle(ctx context.Context, ss xnet.Session, th xnet.TunnelMan
 	if err != nil {
 		return err
 	}
+	if tunnels.TunnelType(tp) == tunnels.RoomTunnelType {
+		if partial, ok := refusedRooms.Load(ss); ok {
+			return s.finishRefusal(ctx, ss, partial.(*refusedRoom), p)
+		}
+	}
 
 	t, err := th.Tunnel(ctx, p.Mod, p.Obj)
 	if err != nil {
@@ -67,9 +76,130 @@ func (s *Service) Handle(ctx context.Context, ss xnet.Session, th xnet.TunnelMan
 	}
 	msg := t.PacketToTunnelMsg(p)
 	if rejected, ok := msg.(*base.Rejected); ok {
+		if tunnels.TunnelType(tp) == tunnels.RoomTunnelType && errors.Is(rejected.Err, base.ErrRoomBindRejected) {
+			return s.rejectRoom(ctx, ss, th, t, p)
+		}
 		return rejected.Err
 	}
 	return t.Forward(ctx, msg)
+}
+
+type roomResponder interface {
+	ForgetTunnel(xnet.Tunnel)
+	PushGuarded(context.Context, xnet.Pack, xnet.WriteGuard) error
+}
+
+// The worker reads serially. Once the first fragment is refused, the rest
+// belong to that request even if a later bind would now succeed.
+var refusedRooms sync.Map // authenticated session -> *refusedRoom
+
+type refusedRoom struct {
+	first  *clipkt.Packet
+	worker roomResponder
+	stop   func() bool
+}
+
+const maxRoomRequestBytes = 4 << 20
+
+func (s *Service) rejectRoom(ctx context.Context, ss xnet.Session, th xnet.TunnelManager, t xnet.Tunnel, p *clipkt.Packet) error {
+	w, ok := th.(roomResponder)
+	if !ok {
+		return errors.New("worker cannot deliver room refusal")
+	}
+	// PacketToTunnelMsg already canceled this link. Evict it before a retry
+	// can race the receive loop's asynchronous shutdown.
+	w.ForgetTunnel(t)
+	if err := s.checkSession(ss); err != nil {
+		return err
+	}
+	if p.FragIndex != 0 || len(p.Data) > maxRoomRequestBytes || p.FragId == 0 && p.FragCount != 0 {
+		return errors.New("invalid initial room packet")
+	}
+	if p.FragId != 0 {
+		if p.FragCount < 2 || p.FragCount > 256 || len(p.Data) == 0 {
+			return errors.New("invalid first room fragment")
+		}
+		partial := &refusedRoom{first: proto.CloneOf(p), worker: w}
+		refusedRooms.Store(ss, partial)
+		partial.stop = context.AfterFunc(ctx, func() { refusedRooms.CompareAndDelete(ss, partial) })
+		return nil
+	}
+	return s.replyRoomRefusal(ctx, ss, w, p)
+}
+
+func (s *Service) finishRefusal(ctx context.Context, ss xnet.Session, partial *refusedRoom, p *clipkt.Packet) error {
+	first := partial.first
+	if p.FragIndex != first.FragIndex+1 || p.Index != first.Index+p.FragIndex ||
+		p.FragId != first.FragId || p.FragCount != first.FragCount || p.ConnId != first.ConnId ||
+		p.Seq != first.Seq || p.RouteId != first.RouteId || p.DataVersion != first.DataVersion ||
+		len(p.Data) == 0 || len(p.Data) > maxRoomRequestBytes-len(first.Data) {
+		partial.stop()
+		refusedRooms.Delete(ss)
+		return errors.New("unexpected room fragment")
+	}
+	first.FragIndex++
+	first.Data = append(first.Data, p.Data...)
+	if first.FragIndex+1 < first.FragCount {
+		return nil
+	}
+	partial.stop()
+	refusedRooms.Delete(ss)
+	if err := checkRoomID(cliseq.RoomSeq(first.Seq), first.Data, first.RouteId); err != nil {
+		return err
+	}
+	return s.replyRoomRefusal(ctx, ss, partial.worker, first)
+}
+
+func (s *Service) replyRoomRefusal(ctx context.Context, ss xnet.Session, w roomResponder, p *clipkt.Packet) error {
+	body := roomRefusal(cliseq.RoomSeq(p.Seq))
+	if body == nil {
+		return errors.Errorf("unexpected room refusal for seq=%d", p.Seq)
+	}
+	data, err := proto.Marshal(body)
+	if err != nil {
+		return err
+	}
+	out, err := proto.Marshal(&clipkt.Packet{
+		Mod: p.Mod, Seq: p.Seq, Obj: p.Obj, RouteId: p.RouteId,
+		Index: p.Index, ConnId: p.ConnId, Data: data,
+	})
+	if err != nil {
+		return err
+	}
+	enqueue, release, err := s.routes.TunnelContext(ctx, ss)
+	if err != nil {
+		return err
+	}
+	defer release()
+	return w.PushGuarded(enqueue, out, xnet.WriteGuard{
+		BeforeWrite: func() bool { return s.checkSession(ss) == nil },
+	})
+}
+
+// Match Roma's RoomService responses for missing rooms and closed tombstones.
+func roomRefusal(op cliseq.RoomSeq) proto.Message {
+	switch op {
+	case cliseq.RoomSeq_RoomDetail:
+		return &climsg.SCRoomDetail{Code: climsg.SCRoomDetail_ErrRoomNotFound}
+	case cliseq.RoomSeq_CreateRoom:
+		return &climsg.SCCreateRoom{Code: climsg.SCCreateRoom_ErrAlreadyInRoom}
+	case cliseq.RoomSeq_InviteToJoinRoom:
+		return &climsg.SCInviteToJoinRoom{Code: climsg.SCInviteToJoinRoom_ErrNotInRoom}
+	case cliseq.RoomSeq_AgreeToInviteJoinRoom:
+		return &climsg.SCAgreeToInviteJoinRoom{Code: climsg.SCAgreeToInviteJoinRoom_ErrNotInRoom}
+	case cliseq.RoomSeq_RequestToJoinRoom:
+		return &climsg.SCRequestToJoinRoom{Code: climsg.SCRequestToJoinRoom_ErrRoomNotFound}
+	case cliseq.RoomSeq_ApproveRequestToJoinRoom:
+		return &climsg.SCApproveRequestToJoinRoom{Code: climsg.SCApproveRequestToJoinRoom_ErrNotInRoom}
+	case cliseq.RoomSeq_KickUserFromRoom:
+		return &climsg.SCKickUserFromRoom{Code: climsg.SCKickUserFromRoom_ErrNotInRoom}
+	case cliseq.RoomSeq_CloseRoom:
+		return &climsg.SCCloseRoom{Code: climsg.SCCloseRoom_ErrNotInRoom}
+	case cliseq.RoomSeq_LeaveRoom:
+		return &climsg.SCLeaveRoom{Code: climsg.SCLeaveRoom_ErrNotInRoom}
+	default:
+		return nil
+	}
 }
 
 func packetOID(tp int32, uid int64, p *clipkt.Packet) (int64, error) {
@@ -90,11 +220,16 @@ func packetOID(tp int32, uid int64, p *clipkt.Packet) (int64, error) {
 }
 
 func checkRoomID(op cliseq.RoomSeq, data []byte, route int64) error {
-	var body interface {
-		proto.Message
-		GetRoomId() int64
-	}
+	var body proto.Message
 	switch op {
+	case cliseq.RoomSeq_CreateRoom:
+		body = new(climsg.CSCreateRoom)
+	case cliseq.RoomSeq_InviteToJoinRoom:
+		body = new(climsg.CSInviteToJoinRoom)
+	case cliseq.RoomSeq_ApproveRequestToJoinRoom:
+		body = new(climsg.CSApproveRequestToJoinRoom)
+	case cliseq.RoomSeq_KickUserFromRoom:
+		body = new(climsg.CSKickUserFromRoom)
 	case cliseq.RoomSeq_RoomDetail:
 		body = new(climsg.CSRoomDetail)
 	case cliseq.RoomSeq_AgreeToInviteJoinRoom:
@@ -111,20 +246,19 @@ func checkRoomID(op cliseq.RoomSeq, data []byte, route int64) error {
 	if err := proto.Unmarshal(data, body); err != nil {
 		return errors.Wrap(err, "decode room request")
 	}
-	if id := body.GetRoomId(); id != 0 && id != route {
-		return errors.Errorf("room_id=%d does not match route=%d", id, route)
+	if target, ok := body.(interface{ GetRoomId() int64 }); ok {
+		if id := target.GetRoomId(); id != 0 && id != route {
+			return errors.Errorf("room_id=%d does not match route=%d", id, route)
+		}
 	}
 	return nil
 }
 
 func (s *Service) Tick(ctx context.Context, ss xnet.Session) (err error) {
-	if renewErr := s.renewRouteTable(ctx, ss); renewErr != nil {
-		err = errors.Join(err, renewErr)
+	if err := s.checkSession(ss); err != nil {
+		return err
 	}
-
-	// TODO: check black list
-
-	return err
+	return s.renewRouteTable(ctx, ss)
 }
 
 func (s *Service) renewRouteTable(ctx context.Context, ss xnet.Session) (err error) {
@@ -146,6 +280,9 @@ func (s *Service) renewRouteTable(ctx context.Context, ss xnet.Session) (err err
 }
 
 func (s *Service) OnConnected(ctx context.Context, ss xnet.Session) (err error) {
+	if err := s.connected(ctx, ss); err != nil {
+		return err
+	}
 	s.logger.DebugContext(ctx, "client connected", "session", ss.LogInfo())
 	return nil
 }

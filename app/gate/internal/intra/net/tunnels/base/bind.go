@@ -9,12 +9,15 @@ import (
 
 	"github.com/go-pantheon/fabrica-net/xnet"
 	"github.com/go-pantheon/janus/app/gate/internal/client/routing"
+	"github.com/go-pantheon/janus/app/gate/internal/intra/net/tunnels"
 	bindingv1 "github.com/go-pantheon/janus/gen/api/server/binding/v1"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
 )
+
+var ErrRoomBindRejected = errors.New("room bind rejected")
 
 type Frame interface {
 	xnet.TunnelMessage
@@ -151,6 +154,15 @@ func (l *Link) handshake(a *routing.Attempt, mod, seq int32, list bool) (*bindin
 	reply := l.protocol.Response()
 	if err == nil {
 		err = stream.RecvMsg(reply)
+		if err != nil && l.tunnelType == tunnels.RoomTunnelType && !list {
+			// Roma also uses FailedPrecondition for protocol failures. Only
+			// its two domain statuses on the bind receive path are recoverable.
+			s := status.Convert(err)
+			if s.Code() == codes.NotFound && s.Message() == "room not found" ||
+				s.Code() == codes.FailedPrecondition && s.Message() == "room closed" {
+				err = fmt.Errorf("%w: %w", ErrRoomBindRejected, err)
+			}
+		}
 	}
 	if !timer.Stop() || ctx.Err() != nil {
 		cancel()

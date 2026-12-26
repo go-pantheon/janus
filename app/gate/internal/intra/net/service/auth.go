@@ -71,7 +71,7 @@ func (s *Service) Auth(ctx context.Context, in xnet.Pack) (out xnet.Pack, sessio
 		return nil, nil, errors.Wrap(err, "Packet encode failed")
 	}
 
-	return out, session, nil
+	return out, s.routes.Authenticated(ctx, session), nil
 }
 
 func (s *Service) auth(inp *clipkt.Packet, cs *climsg.CSHandshake) (xnet.Session, []byte, error) {

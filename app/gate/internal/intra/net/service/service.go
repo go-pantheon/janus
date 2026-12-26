@@ -1,6 +1,7 @@
 package service
 
 import (
+	"context"
 	"log/slog"
 
 	"github.com/go-pantheon/fabrica-net/xnet"
@@ -35,6 +36,7 @@ func NewTCPService(logger *slog.Logger, label *conf.Label,
 	roomClient roomv1.TunnelServiceClient,
 ) *Service {
 	return &Service{
+		routes:       base.NewGatewayRoutes(),
 		logger:       logger,
 		encrypted:    label.Encrypted,
 		gateRT:       gateRT,
@@ -42,4 +44,16 @@ func NewTCPService(logger *slog.Logger, label *conf.Label,
 		playerRT:     playerRT,
 		roomClient:   roomClient,
 	}
+}
+
+// Fabrica calls OnConnected only after the handshake reply was written.
+func (s *Service) connected(ctx context.Context, ss xnet.Session) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	return s.routes.Connect(ss)
+}
+
+func (s *Service) checkSession(ss xnet.Session) error {
+	return s.routes.CheckSession(ss)
 }

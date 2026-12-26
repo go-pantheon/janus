@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"errors"
+	"io"
 	"sync"
 	"time"
 
@@ -19,6 +20,7 @@ import (
 const lifetime = 15 * time.Second
 
 type Link struct {
+	pushIndex int32
 	*BaseTunnel
 	ctx      context.Context
 	cancel   context.CancelFunc
@@ -32,6 +34,8 @@ type Link struct {
 	current  *binding
 	ready    chan struct{}
 	drained  chan struct{}
+	queued   int
+	flushed  chan struct{}
 	received Frame
 	pending  map[string]command
 }
@@ -79,12 +83,18 @@ func (l *Link) ensure(mod, seq int32, list bool) (*binding, error) {
 		case <-drained:
 		}
 	}
+	if prev != nil {
+		if err := l.waitQueued(prev); err != nil {
+			return nil, err
+		}
+	}
 	b, err := l.bind(mod, seq, list)
 	if err != nil {
 		return nil, err
 	}
 	l.mu.Lock()
 	l.current = b
+	l.pushIndex = 0
 	if prev == nil {
 		close(l.ready)
 	} else {
@@ -199,6 +209,12 @@ func (l *Link) SCHandle() (xnet.TunnelMessage, error) {
 		l.mu.Unlock()
 		out := l.protocol.Response()
 		err := b.stream.RecvMsg(out)
+		if errors.Is(err, io.EOF) {
+			// A clean end of stream must not retire its final queued replies.
+			if waitErr := l.waitQueued(b); waitErr != nil {
+				err = waitErr
+			}
+		}
 		l.mu.Lock()
 		if b != l.current {
 			l.mu.Unlock()
@@ -222,7 +238,11 @@ func (l *Link) SCHandle() (xnet.TunnelMessage, error) {
 func (l *Link) accept(out Frame) bool {
 	id := out.GetEnvelope().CommandId
 	if id == "" {
-		return !l.current.list && isPush(out, l.tunnelType)
+		if l.current.list || !isPush(out, l.tunnelType) || out.GetIndex() <= 0 || out.GetIndex()-1 != l.pushIndex {
+			return false
+		}
+		l.pushIndex = out.GetIndex()
+		return true
 	}
 	c, ok := l.pending[id]
 	if !ok || !c.sent {
@@ -240,28 +260,69 @@ func (l *Link) accept(out Frame) bool {
 	return true
 }
 
-// Fabrica calls this after SCHandle, before pushing the serialized packet.
-// A new binding may have retired the session during compression.
+// Synchronous callers consume the same guard immediately.
 func (l *Link) TunnelMsgToPack(ctx context.Context, msg xnet.TunnelMessage) (xnet.Pack, error) {
+	pack, guard, err := l.TunnelMsgToGuardedPack(ctx, msg)
+	if err != nil {
+		return nil, err
+	}
+	if !guard.BeforeWrite() {
+		return nil, errors.New("retired tunnel reply")
+	}
+	return pack, nil
+}
+
+func (l *Link) TunnelMsgToGuardedPack(ctx context.Context, msg xnet.TunnelMessage) (xnet.Pack, xnet.WriteGuard, error) {
 	pack, err := l.BaseTunnel.TunnelMsgToPack(ctx, msg)
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	if err != nil || ctx.Err() != nil || l.received == nil || msg != l.received || !l.current.matches(l.received) {
+	b := l.current
+	if err != nil || ctx.Err() != nil || l.received == nil || msg != l.received || !b.matches(l.received) {
 		l.cancel()
-		return nil, errors.Join(errors.New("response no longer deliverable"), err, ctx.Err())
+		return nil, xnet.WriteGuard{}, errors.Join(errors.New("response no longer deliverable"), err, ctx.Err())
 	}
+	l.queued++
 	l.received = nil
 	if l.drained != nil && len(l.pending) == 0 {
 		close(l.drained)
 		l.drained = nil
 	}
-	return pack, nil
+	return pack, xnet.WriteGuard{Retired: b.ctx.Done(), BeforeWrite: func() bool {
+		l.mu.Lock()
+		defer l.mu.Unlock()
+		l.queued--
+		if l.queued == 0 && l.flushed != nil {
+			close(l.flushed)
+			l.flushed = nil
+		}
+		return l.current == b && b.live()
+	}}, nil
+}
+
+// Wait only on a voluntary stream change or EOF. Replacement and connection
+// cancellation invalidate the captured binding without waiting for a writer.
+func (l *Link) waitQueued(b *binding) error {
+	l.mu.Lock()
+	if l.current != b || l.queued == 0 {
+		l.mu.Unlock()
+		return nil
+	}
+	if l.flushed == nil {
+		l.flushed = make(chan struct{})
+	}
+	flushed := l.flushed
+	l.mu.Unlock()
+	select {
+	case <-b.ctx.Done():
+		return b.ctx.Err()
+	case <-time.After(lifetime):
+		return errors.New("tunnel reply queue timed out")
+	case <-flushed:
+		return nil
+	}
 }
 
 func isPush(out Frame, kind tunnels.TunnelType) bool {
-	if out.GetIndex() != 0 {
-		return false
-	}
 	seq := out.GetSeq()
 	if kind == tunnels.RoomTunnelType {
 		return out.GetMod() == int32(climod.ModuleID_Room) && (seq == int32(cliseq.RoomSeq_PushJoinedRoom) || seq == int32(cliseq.RoomSeq_PushRemovedFromRoom))

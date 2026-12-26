@@ -9,6 +9,7 @@ import (
 	"github.com/go-pantheon/fabrica-kit/xcontext"
 	"github.com/go-pantheon/fabrica-net/xnet"
 	"github.com/go-pantheon/janus/app/gate/internal/intra/net/tunnels"
+	"github.com/go-pantheon/janus/app/gate/internal/intra/net/tunnels/base"
 	"github.com/go-pantheon/janus/app/gate/internal/intra/net/tunnels/player"
 	"github.com/go-pantheon/janus/app/gate/internal/intra/net/tunnels/room"
 	climod "github.com/go-pantheon/janus/gen/api/client/module"
@@ -71,14 +72,47 @@ func (s *Service) CreateAppTunnel(ctx context.Context, ss xnet.Session, tp int32
 	md.Set(xcontext.CtxClientIP, ss.ClientIP())
 	md.Set(xcontext.CtxReferer, referer)
 	md.Set(xcontext.CtxGateReferer, referer)
+	ctx, release, err := s.routes.TunnelContext(ctx, ss)
+	if err != nil {
+		return nil, err
+	}
 	ctx = grpcmd.NewOutgoingContext(ctx, md)
+	var app xnet.GuardedAppTunnel
 
 	switch tunnels.TunnelType(tp) {
 	case tunnels.PlayerTunnelType:
-		return player.NewTunnel(ctx, s.playerClient, ss, s.logger, &s.routes)
+		app, err = player.NewTunnel(ctx, s.playerClient, ss, s.logger, &s.routes)
 	case tunnels.RoomTunnelType:
-		return room.NewTunnel(ctx, oid, s.roomClient, ss, s.logger, &s.routes)
+		app, err = room.NewTunnel(ctx, oid, s.roomClient, ss, s.logger, &s.routes)
 	default:
-		return nil, errors.Errorf("unknown tunnel type. tunnel-type=%d", tp)
+		err = errors.Errorf("unknown tunnel type. tunnel-type=%d", tp)
 	}
+	if err == nil {
+		err = ctx.Err()
+	}
+	if err != nil {
+		release()
+		return nil, err
+	}
+	return &sessionTunnel{GuardedAppTunnel: app, ctx: ctx, release: release}, nil
+}
+
+type sessionTunnel struct {
+	xnet.GuardedAppTunnel
+	ctx     context.Context
+	release context.CancelFunc
+}
+
+// A cached Room link may still be waiting for its first packet (including
+// a list request, which does not pass through Routes.publish).
+func (t *sessionTunnel) PacketToTunnelMsg(p xnet.PacketMessage) xnet.TunnelMessage {
+	if err := t.ctx.Err(); err != nil {
+		return &base.Rejected{TunnelMessage: p, Err: err}
+	}
+	return t.GuardedAppTunnel.PacketToTunnelMsg(p)
+}
+
+func (t *sessionTunnel) OnStop(ctx context.Context, reason error) error {
+	t.release()
+	return t.GuardedAppTunnel.OnStop(ctx, reason)
 }

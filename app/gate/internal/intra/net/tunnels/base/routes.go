@@ -12,9 +12,10 @@ import (
 // Each gateway service owns its own table. Keep live bindings pinned and
 // retain a bounded set of last-known boots for reconnects.
 type Routes struct {
-	mu      sync.Mutex
-	entries map[routeKey]*route
-	idle    list.List
+	mu          sync.Mutex
+	entries     map[routeKey]*route
+	connections map[principal]*connections
+	idle        list.List
 }
 
 type routeKey struct {
@@ -59,6 +60,11 @@ func (r *Routes) acquire(ctx context.Context, k routeKey) (*route, error) {
 	r.mu.Unlock()
 	select {
 	case v.gate <- struct{}{}:
+		if err := ctx.Err(); err != nil {
+			<-v.gate
+			r.release(v, nil)
+			return nil, err
+		}
 		return v, nil
 	case <-ctx.Done():
 		r.release(v, nil)
@@ -71,6 +77,11 @@ func (r *Routes) acquire(ctx context.Context, k routeKey) (*route, error) {
 func (r *Routes) publish(v *route, b *binding) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	// A newer connection can retire this stream after checkBind and before
+	// publication. Never advance the route token or evict peers in that case.
+	if !b.live() {
+		return errors.New("retired connection during bind")
+	}
 	t := tokenOf(b.envelope)
 	if t.epoch < v.token.epoch || (t.epoch == v.token.epoch && t != v.token) {
 		return errors.New("stale or conflicting binding")

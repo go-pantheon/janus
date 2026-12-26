@@ -9,7 +9,6 @@ package main
 import (
 	"github.com/go-kratos/kratos/v3"
 	"github.com/go-pantheon/fabrica-net/http/health"
-	"github.com/go-pantheon/janus/app/gate/internal/broadcast"
 	"github.com/go-pantheon/janus/app/gate/internal/client"
 	"github.com/go-pantheon/janus/app/gate/internal/client/player"
 	"github.com/go-pantheon/janus/app/gate/internal/client/room"
@@ -51,22 +50,20 @@ func initApp(confServer *conf.Server, label *conf.Label, registry *conf.Registry
 	}
 	intrav1TunnelServiceClient := room.NewClient(roomConn)
 	serviceService := service.NewTCPService(logger, label, routeTable, playerRouteTable, tunnelServiceClient, intrav1TunnelServiceClient)
-	websocketServer, err := server.NewWebSocketServer(confServer, logger, routeTable, serviceService)
-	if err != nil {
-		cleanup2()
-		cleanup()
-		return nil, nil, err
-	}
 	tcpServer, err := server.NewTCPServer(confServer, logger, routeTable, serviceService)
 	if err != nil {
 		cleanup2()
 		cleanup()
 		return nil, nil, err
 	}
-	broadcaster, cleanup3 := broadcast.NewBroadcaster(websocketServer, tcpServer, dataData)
+	websocketServer, err := server.NewWebSocketServer(confServer, logger, routeTable, serviceService)
+	if err != nil {
+		cleanup2()
+		cleanup()
+		return nil, nil, err
+	}
 	serverServer, err := server.NewKCPServer(confServer, logger, routeTable, serviceService)
 	if err != nil {
-		cleanup3()
 		cleanup2()
 		cleanup()
 		return nil, nil, err
@@ -76,14 +73,12 @@ func initApp(confServer *conf.Server, label *conf.Label, registry *conf.Registry
 	grpcServer := server.NewGRPCServer(confServer, logger, pushServiceServer)
 	registrar, err := server.NewRegistrar(registry)
 	if err != nil {
-		cleanup3()
 		cleanup2()
 		cleanup()
 		return nil, nil, err
 	}
-	app := newApp(logger, broadcaster, tcpServer, websocketServer, serverServer, httpServer, grpcServer, healthServer, label, registrar)
+	app := newApp(logger, tcpServer, websocketServer, serverServer, httpServer, grpcServer, healthServer, label, registrar)
 	return app, func() {
-		cleanup3()
 		cleanup2()
 		cleanup()
 	}, nil
