@@ -1,0 +1,193 @@
+package base
+
+import (
+	"context"
+	"crypto/rand"
+	"errors"
+	"fmt"
+	"time"
+
+	"github.com/go-pantheon/fabrica-net/xnet"
+	"github.com/go-pantheon/janus/app/gate/internal/client/routing"
+	bindingv1 "github.com/go-pantheon/janus/gen/api/server/binding/v1"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/proto"
+)
+
+type Frame interface {
+	xnet.TunnelMessage
+	proto.Message
+	GetEnvelope() *bindingv1.Envelope
+}
+
+type Protocol struct {
+	Request  func(xnet.PacketMessage, *bindingv1.Envelope) Frame
+	Open     func(context.Context) (grpc.ClientStream, error)
+	Hello    func(mod, seq int32, e *bindingv1.Envelope) Frame
+	Response func() Frame
+}
+
+type binding struct {
+	ctx      context.Context
+	cancel   context.CancelFunc
+	alive    context.Context
+	stream   grpc.ClientStream
+	envelope *bindingv1.Envelope
+	list     bool
+}
+
+func (b *binding) live() bool {
+	return b.ctx.Err() == nil && (b.alive == nil || b.alive.Err() == nil)
+}
+
+func (b *binding) matches(f Frame) bool {
+	e := f.GetEnvelope()
+	return b.live() && e != nil && !e.Bind && e.RedirectBoot == "" && e.Session == b.envelope.Session &&
+		e.Uid == b.envelope.Uid && tokenOf(e) == tokenOf(b.envelope)
+}
+
+func (l *Link) bind(mod, seq int32, list bool) (*binding, error) {
+	if list {
+		return l.connect(mod, seq, true, "")
+	}
+	ctx, cancel := context.WithTimeout(l.ctx, 6*time.Second)
+	defer cancel()
+	v, err := l.routes.acquire(ctx, routeKey{l.Color(), l.Type(), l.OID()})
+	if err != nil {
+		return nil, err
+	}
+	defer func() { <-v.gate }()
+	b, err := l.connect(mod, seq, false, v.token.boot)
+	if err == nil {
+		err = l.routes.publish(v, b)
+	}
+	if err != nil {
+		if b != nil {
+			b.cancel()
+		}
+		l.routes.release(v, nil)
+		return nil, err
+	}
+	context.AfterFunc(b.ctx, func() { l.routes.release(v, b) })
+	return b, nil
+}
+
+func (l *Link) connect(mod, seq int32, list bool, preferred string) (*binding, error) {
+	tried := make(map[string]bool)
+	var redirect string
+	var last error
+	for attempt := 0; attempt < 3; attempt++ {
+		a := &routing.Attempt{Preferred: preferred, Redirect: redirect, Tried: tried}
+		b, err := l.handshake(a, mod, seq, list)
+		if err != nil {
+			if l.ctx.Err() != nil {
+				return nil, l.ctx.Err()
+			}
+			switch status.Code(err) {
+			case codes.Unavailable, codes.DeadlineExceeded, codes.Unknown, codes.Canceled:
+			default:
+				return nil, err
+			}
+			last = err
+			if a.Selected != "" {
+				tried[a.Selected] = true
+				if redirect != "" {
+					return nil, err
+				}
+			}
+			select {
+			case <-l.ctx.Done():
+				return nil, l.ctx.Err()
+			case <-time.After(20 * time.Millisecond):
+			}
+			continue
+		}
+		if err := checkBind(b, a.Selected); err != nil {
+			b.cancel()
+			return nil, err
+		}
+		if b.envelope.RedirectBoot == "" {
+			return b, nil
+		}
+		b.cancel()
+		tried[a.Selected] = true
+		redirect = b.envelope.RedirectBoot
+		if tried[redirect] {
+			return nil, errors.New("binding redirect loop")
+		}
+		last = errors.New("binding redirect limit")
+	}
+	return nil, fmt.Errorf("bind tunnel: %w", last)
+}
+
+// Discovery can arrive before the selected subchannel becomes ready.
+// Retry opening this candidate briefly without sending a single frame.
+func (l *Link) open(ctx context.Context) (grpc.ClientStream, error) {
+	for i := 0; ; i++ {
+		stream, err := l.protocol.Open(ctx)
+		if err == nil || i == 5 || status.Code(err) == codes.InvalidArgument {
+			return stream, err
+		}
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-time.After(20 * time.Millisecond):
+		}
+	}
+}
+
+// Limit the handshake, not the lifetime of an established stream.
+func (l *Link) handshake(a *routing.Attempt, mod, seq int32, list bool) (*binding, error) {
+	ctx, cancel := context.WithCancel(a.Context(l.ctx))
+	timer := time.AfterFunc(2*time.Second, cancel)
+	session := rand.Text()
+	hello := l.protocol.Hello(mod, seq, &bindingv1.Envelope{Bind: true, Uid: l.UID(), Session: session})
+	stream, err := l.open(ctx)
+	if err == nil {
+		err = stream.SendMsg(hello)
+	}
+	reply := l.protocol.Response()
+	if err == nil {
+		err = stream.RecvMsg(reply)
+	}
+	if !timer.Stop() || ctx.Err() != nil {
+		cancel()
+		return nil, context.DeadlineExceeded
+	}
+	if err != nil {
+		cancel()
+		return nil, err
+	}
+	e := reply.GetEnvelope()
+	if e == nil || !e.Bind || e.Session != session || e.Uid != l.UID() || reply.GetObj() != l.OID() ||
+		len(reply.GetData()) != 0 || e.CommandId != "" || e.DeadlineMs != 0 || len(e.Digest) != 0 {
+		cancel()
+		return nil, status.Error(codes.FailedPrecondition, "invalid bind reply")
+	}
+	return &binding{ctx: ctx, cancel: cancel, stream: stream, envelope: e, list: list, alive: a.Alive}, nil
+}
+
+func checkBind(b *binding, selected string) error {
+	e := b.envelope
+	if !b.live() {
+		return errors.New("boot retired during bind")
+	}
+	if e.RedirectBoot != "" {
+		if b.list {
+			return errors.New("unexpected list redirect")
+		}
+		return nil
+	}
+	if b.list {
+		if tokenOf(e) != (token{}) {
+			return errors.New("room list acquired ownership")
+		}
+		return nil
+	}
+	if e.Epoch <= 0 || e.BootId == "" || e.ActivationId == "" || (selected != "" && selected != e.BootId) {
+		return errors.New("invalid ownership token")
+	}
+	return nil
+}

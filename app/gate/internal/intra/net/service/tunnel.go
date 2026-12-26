@@ -75,9 +75,9 @@ func (s *Service) CreateAppTunnel(ctx context.Context, ss xnet.Session, tp int32
 
 	switch tunnels.TunnelType(tp) {
 	case tunnels.PlayerTunnelType:
-		return player.NewTunnel(ctx, s.playerClient, ss, s.logger, worker)
+		return player.NewTunnel(ctx, s.playerClient, ss, s.logger, &s.routes)
 	case tunnels.RoomTunnelType:
-		return room.NewTunnel(ctx, oid, s.roomClient, ss, s.logger)
+		return room.NewTunnel(ctx, oid, s.roomClient, ss, s.logger, &s.routes)
 	default:
 		return nil, errors.Errorf("unknown tunnel type. tunnel-type=%d", tp)
 	}

@@ -1,14 +1,44 @@
 # 网关路由
 
-网关维护 TCP、WS 和会话。业务模块决定目标类型。玩家业务取会话 UID。房间业务从客户端 Packet.route_id 取正 int64，列表固定为 0。创建与重试必须复用同一房间 ID。Obj 不参与客户端选路。内部隧道使用 OID 和 Obj 传递规范化后的目标。
+Janus 维护 TCP、WS 连接和认证会话。客户端只提供业务目标，不提供写权、boot 或命令身份。
 
-例如两个玩家经不同网关加入 72 号房。两边都发送 route_id=72，UID 由各自会话产生。批准申请时 UserId 是被批准的用户。两个网关使用同一个 PANTHEON_SHARDS，总数为 2 时都定位到分片 0。服务发现先隔离 profile，再按颜色和分片选择唯一实例。失去唯一归属时撤销旧流，客户端重连后读取权威详情。禁止随机回退或使用 UID 替代缺失的房间 ID。
+| 请求 | 客户端目标 | 内部 OID 和 Obj |
+| --- | --- | --- |
+| Player | 忽略客户端 Obj 和 route_id | 会话 UID |
+| Room 列表 | route_id 必须为 0 | 1，回包还原为 0 |
+| Room 创建和其他操作 | 正 int64 的 route_id，创建重试沿用同一 ID | route_id |
 
-在工作区根目录执行 `python3 -B roma/tools/packet.py --check` 比较两个服务的生成物。协议源为 api/api-client/packet/packet.proto。完整客户端生成使用 `python3 -B roma/tools/packet.py --client janus`，它在临时目录叠加封包定义，保留应用固定的其他协议。需要同一工作区内的 api、janus 和 roma。避免直接使用旧子模块的封包生成。
+例如玩家 17 和 82 经两个网关访问 72 号房，都传 route_id=72。申请和审批各用自己的会话 UID。审批体内的 UserId 指被审批者。带 room_id 的完整请求体若给出非零值，必须与目标一致。分片由 Roma 校验每片后合并并核对业务体。
 
-常规测试使用内存连接跑 gRPC，CI 另跑 TCP。进入 Janus 后执行以下命令。
+## 选路与恢复
+
+服务发现先按服务名、profile 和颜色隔离，实例必须提供唯一的 `pantheon.boot` 和 gRPC 地址。相同地址换 boot 时旧流失效。发现快照为空或观察失败时停止使用旧节点。发现结果只用于定位，写权由 Roma 裁决。
+
+同一网关对同域同键串行绑定。优先尝试上次绑定的 boot。冷启动按业务 ID 轮转排序后的候选，Room 优先匹配 `route_id % PANTHEON_SHARDS` 的分片。分片总数默认为 1，显式配置必须为正整数。分片缺失或不匹配时仍可尝试同域其他实例。Player 选路无需查询 Redis 主节点表。
+
+1. Player 建立隧道时立即发 Bind。Room 到第一包才发 Bind，并带上首包的 Mod 和 Seq。握手只传目标和身份，不含业务数据。列表使用零写权，列表与 1 号房互切时等旧回复处理完毕，再建新流绑定。
+2. 每条流使用独立的随机 Session。绑定回复必须匹配 UID、Session 和 Obj。实体写权 T 包含 epoch、bootID 和 activationID，bootID 必须匹配所选实例。仅在业务发送前允许重选，最多尝试三轮绑定，每轮最多两秒。RedirectBoot 只能指向同域内未尝试的候选，禁止循环。
+3. Janus 在异步入队前签发命令。每包、每片各有独立的随机 CommandId 和 15 秒期限。Digest 是清空 Digest 后将内部请求按确定性 protobuf 格式编码所得字节的 SHA-256。原命令只发给签发时的绑定。
+4. 回包核对 T、UID、Session、Obj、命令 ID、请求序号和连接标识。分片用首片身份关联回复。独立推送只允许已知推送类型，命令 ID 为空。同一键同一 UID 重新绑定会取消旧流，换代会取消该键全部旧代流。迟到的关闭事件只能清理自己的绑定。
+
+发送后断流或回复丢失时，结果可能未知。网关不自动重发或给旧命令更换绑定。后续请求重新选路，客户端重连后应先读取详情，再决定是否重新发起操作。切换版本前应在隔离域内排空旧流，旧版无信封请求不能混用。
+
+## 故障探测
+
+给每个独立网关配置稳定且互异的 NODE。未设置时使用主机名。同一来源重启不能增加票数。服务间链路必须限制为可信服务访问，服务端用实际 Player 和 Room 的 Tunnel 方法处理短时挑战，不激活业务对象。负面报告必须有同域健康参照。单个网关失败、全域无健康参照或观测中断均不能授权换主。
+
+部署时按环境、服务和颜色划分 etcd 权限。Janus 需读取发现信息、/pantheon/boots/ 和 /pantheon/challenges/，只允许写入自身的 /pantheon/observers/ 登记及对应 /pantheon/probes/ 反馈。Roma 管理自身的 boot 和挑战。反馈路径以挑战和来源区分，使用共享注册表时应由部署层确保各 Janus 仅代表自己的身份，客户端不能直接访问。
+
+## 验证
+
+在 Janus 根目录运行以下命令。第一条使用内存连接，第二条使用本机回环 TCP。最后一条测量已绑定 Player 的签发和回包校验，不含真实网络。
 
 ```sh
-go test -race ./app/gate/internal/client/room ./app/gate/internal/intra/net/service
+go test -race ./app/gate/internal/client/room ./app/gate/internal/client/routing ./app/gate/internal/intra/net/...
 JANUS_TEST_TCP=1 go test -race -count=3 ./app/gate/internal/client/room
+go test -run '^$' -bench BenchmarkBoundPlayerCommand -benchmem ./app/gate/internal/intra/net/tunnels/player
 ```
+
+在工作区根目录运行 `python3 -B verification/ownership/pair/run.py`，通过本机 TCP 和 WS 网关验证重定向、延迟回包、重放和换代。默认使用内存后端，不能证明真实存储故障恢复。
+
+客户端封包源为 `api/api-client/packet/packet.proto`。在工作区根目录执行 `python3 -B roma/tools/packet.py --check` 比较两端。使用 `python3 -B roma/tools/packet.py --client janus` 生成客户端协议时，工具在临时目录叠加封包定义，保留应用固定的其他协议。需要同一工作区内的 api、janus 和 roma。避免直接使用旧子模块的封包生成。

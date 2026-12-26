@@ -1,9 +1,12 @@
 package client
 
 import (
+	"log/slog"
+
 	"github.com/go-kratos/kratos/contrib/registry/etcd/v3"
 	"github.com/go-kratos/kratos/v3/registry"
 	"github.com/go-pantheon/janus/app/gate/internal/client/player"
+	"github.com/go-pantheon/janus/app/gate/internal/client/probe"
 	"github.com/go-pantheon/janus/app/gate/internal/client/room"
 	"github.com/go-pantheon/janus/app/gate/internal/conf"
 	gate "github.com/go-pantheon/janus/app/gate/internal/router"
@@ -19,15 +22,22 @@ var ProviderSet = wire.NewSet(
 	gate.NewRouteTable,
 )
 
-func NewDiscovery(conf *conf.Registry) (registry.Discovery, error) {
+func NewDiscovery(conf *conf.Registry) (registry.Discovery, func(), error) {
 	client, err := etcdclient.New(etcdclient.Config{
 		Endpoints: conf.Etcd.Endpoints,
 		Username:  conf.Etcd.Username,
 		Password:  conf.Etcd.Password,
 	})
 	if err != nil {
-		return nil, errors.Wrapf(err, "new etcdclient failed")
+		return nil, nil, errors.Wrapf(err, "new etcdclient failed")
 	}
 
-	return etcd.New(client), nil
+	d := etcd.New(client)
+	stop := probe.Start(client, d)
+	return d, func() {
+		stop()
+		if err := client.Close(); err != nil {
+			slog.Warn("closing gateway discovery failed")
+		}
+	}, nil
 }

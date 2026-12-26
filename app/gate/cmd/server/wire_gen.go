@@ -31,19 +31,21 @@ func initApp(confServer *conf.Server, label *conf.Label, registry *conf.Registry
 	}
 	routeTable := router.NewRouteTable(dataData)
 	playerRouteTable := player.NewRouteTable(dataData)
-	discovery, err := client.NewDiscovery(registry)
+	discovery, cleanup2, err := client.NewDiscovery(registry)
 	if err != nil {
 		cleanup()
 		return nil, nil, err
 	}
 	conn, err := player.NewConn(logger, playerRouteTable, discovery)
 	if err != nil {
+		cleanup2()
 		cleanup()
 		return nil, nil, err
 	}
 	tunnelServiceClient := player.NewClient(conn)
 	roomConn, err := room.NewConn(discovery)
 	if err != nil {
+		cleanup2()
 		cleanup()
 		return nil, nil, err
 	}
@@ -51,17 +53,20 @@ func initApp(confServer *conf.Server, label *conf.Label, registry *conf.Registry
 	serviceService := service.NewTCPService(logger, label, routeTable, playerRouteTable, tunnelServiceClient, intrav1TunnelServiceClient)
 	websocketServer, err := server.NewWebSocketServer(confServer, logger, routeTable, serviceService)
 	if err != nil {
+		cleanup2()
 		cleanup()
 		return nil, nil, err
 	}
 	tcpServer, err := server.NewTCPServer(confServer, logger, routeTable, serviceService)
 	if err != nil {
+		cleanup2()
 		cleanup()
 		return nil, nil, err
 	}
-	broadcaster, cleanup2 := broadcast.NewBroadcaster(websocketServer, tcpServer, dataData)
+	broadcaster, cleanup3 := broadcast.NewBroadcaster(websocketServer, tcpServer, dataData)
 	serverServer, err := server.NewKCPServer(confServer, logger, routeTable, serviceService)
 	if err != nil {
+		cleanup3()
 		cleanup2()
 		cleanup()
 		return nil, nil, err
@@ -71,12 +76,14 @@ func initApp(confServer *conf.Server, label *conf.Label, registry *conf.Registry
 	grpcServer := server.NewGRPCServer(confServer, logger, pushServiceServer)
 	registrar, err := server.NewRegistrar(registry)
 	if err != nil {
+		cleanup3()
 		cleanup2()
 		cleanup()
 		return nil, nil, err
 	}
 	app := newApp(logger, broadcaster, tcpServer, websocketServer, serverServer, httpServer, grpcServer, healthServer, label, registrar)
 	return app, func() {
+		cleanup3()
 		cleanup2()
 		cleanup()
 	}, nil

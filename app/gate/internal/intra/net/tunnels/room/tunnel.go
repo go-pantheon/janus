@@ -5,78 +5,33 @@ import (
 	"log/slog"
 
 	"github.com/go-pantheon/fabrica-net/xnet"
-	"github.com/go-pantheon/fabrica-util/errors"
 	"github.com/go-pantheon/janus/app/gate/internal/intra/net/tunnels"
 	"github.com/go-pantheon/janus/app/gate/internal/intra/net/tunnels/base"
+	bindingv1 "github.com/go-pantheon/janus/gen/api/server/binding/v1"
 	intrav1 "github.com/go-pantheon/janus/gen/api/server/room/intra/v1"
+	"google.golang.org/grpc"
 )
 
 var _ xnet.AppTunnel = (*Tunnel)(nil)
 
-type Tunnel struct {
-	*base.BaseTunnel
+type Tunnel struct{ *base.Link }
 
-	stream intrav1.TunnelService_TunnelClient
-}
+func NewTunnel(ctx context.Context, oid int64, cli intrav1.TunnelServiceClient, ss xnet.Session, logger *slog.Logger, routes *base.Routes) (*Tunnel, error) {
+	t := base.New(tunnels.RoomTunnelType, oid, ss, logger)
+	link := base.NewLink(ctx, t, routes, base.Protocol{
+		Open: func(ctx context.Context) (grpc.ClientStream, error) { return cli.Tunnel(ctx) },
+		Hello: func(mod, seq int32, e *bindingv1.Envelope) base.Frame {
+			return &intrav1.TunnelRequest{Obj: oid, Mod: mod, Seq: seq, Envelope: e}
+		},
+		Response: func() base.Frame { return new(intrav1.TunnelResponse) },
+		Request: func(p xnet.PacketMessage, e *bindingv1.Envelope) base.Frame {
+			return &intrav1.TunnelRequest{
+				Mod: p.GetMod(), Seq: p.GetSeq(), Obj: oid, Index: p.GetIndex(),
+				Data: p.GetData(), DataVersion: p.GetDataVersion(), Envelope: e,
+				ConnId: p.GetConnId(), FragId: p.GetFragId(), FragCount: p.GetFragCount(), FragIndex: p.GetFragIndex(),
+			}
+		},
+	})
 
-func NewTunnel(ctx context.Context, oid int64, cli intrav1.TunnelServiceClient, ss xnet.Session, logger *slog.Logger) (*Tunnel, error) {
-	stream, err := cli.Tunnel(ctx)
-	if err != nil {
-		return nil, errors.Wrap(err, "get tunnel failed")
-	}
-
-	t := &Tunnel{
-		BaseTunnel: base.New(tunnels.RoomTunnelType, oid, ss, logger),
-		stream:     stream,
-	}
-
-	return t, nil
-}
-
-// PacketToForwardMsg transform the packet to the forward message
-// the forward message is pooled, so it should be put back to the pool after use on [xnet.CSHandle]
-func (t *Tunnel) PacketToTunnelMsg(from xnet.PacketMessage) (to xnet.TunnelMessage) {
-	msg := get()
-
-	msg.Mod = from.GetMod()
-	msg.Seq = from.GetSeq()
-	msg.Obj = from.GetObj()
-	msg.Data = from.GetData()
-	msg.DataVersion = from.GetDataVersion()
-	msg.Index = from.GetIndex()
-	msg.ConnId = from.GetConnId()
-	msg.FragId = from.GetFragId()
-	msg.FragCount = from.GetFragCount()
-	msg.FragIndex = from.GetFragIndex()
-
-	return msg
-}
-
-// CSHandle send the message to the service
-// the parameter [msg] is pooled, so it will be put back to the pool on the end of the function
-func (t *Tunnel) CSHandle(msg xnet.TunnelMessage) error {
-	defer put(msg.(*intrav1.TunnelRequest))
-
-	if err := t.stream.Send(msg.(*intrav1.TunnelRequest)); err != nil {
-		return errors.Wrap(err, "stream send failed")
-	}
-
-	return nil
-}
-
-func (t *Tunnel) SCHandle() (xnet.TunnelMessage, error) {
-	out, err := t.stream.Recv()
-	if err != nil {
-		return nil, errors.Wrap(err, "stream receive failed")
-	}
-
-	return out, nil
-}
-
-func (t *Tunnel) OnStop(ctx context.Context, erreason error) (err error) {
-	if streamErr := t.stream.CloseSend(); streamErr != nil {
-		err = errors.Join(err, streamErr)
-	}
-
-	return err
+	return &Tunnel{Link: link}, nil
 }

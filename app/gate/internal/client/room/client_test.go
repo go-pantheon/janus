@@ -2,6 +2,7 @@ package room
 
 import (
 	"context"
+	"maps"
 	"net"
 	"os"
 	"slices"
@@ -75,6 +76,11 @@ func (n roomNode) Tunnel(stream intrav1.TunnelService_TunnelServer) error {
 
 func testDiscovery(t *testing.T) roomDiscovery {
 	t.Helper()
+	return discoveryWith(t, func(id int64) intrav1.TunnelServiceServer { return roomNode{id: id} })
+}
+
+func discoveryWith(t *testing.T, server func(int64) intrav1.TunnelServiceServer) roomDiscovery {
+	t.Helper()
 	var d roomDiscovery
 	if os.Getenv("JANUS_TEST_TCP") != "1" {
 		d.listeners = make(map[string]*bufconn.Listener)
@@ -96,7 +102,7 @@ func testDiscovery(t *testing.T) roomDiscovery {
 			addr = l.Addr().String()
 		}
 		s := grpc.NewServer()
-		intrav1.RegisterTunnelServiceServer(s, roomNode{id: int64(i + 1)})
+		intrav1.RegisterTunnelServiceServer(s, server(int64(i+1)))
 		go func() {
 			if err := s.Serve(l); err != nil {
 				t.Errorf("serve: %v", err)
@@ -105,7 +111,7 @@ func testDiscovery(t *testing.T) roomDiscovery {
 		t.Cleanup(s.Stop)
 		d.instances = append(d.instances, &registry.ServiceInstance{
 			Name: serviceName, Endpoints: []string{"grpc://" + addr},
-			Metadata: map[string]string{profile.ProfileKey: "dev", profile.ColorKey: color, "pantheon.shard": strconv.Itoa(i % 2), "pantheon.shards": "2"},
+			Metadata: map[string]string{profile.ProfileKey: "dev", profile.ColorKey: color, "pantheon.boot": "node-" + strconv.Itoa(i), "pantheon.shard": strconv.Itoa(i % 2), "pantheon.shards": "2"},
 		})
 	}
 	return d
@@ -188,7 +194,7 @@ func TestRoomDiscoveryByColorWithoutMaster(t *testing.T) {
 		}
 		rejectRoute(t, client, xcontext.CtxColor, "blue", xcontext.CtxOID, "42", xcontext.CtxOID, "43")
 		rejectRoute(t, client, xcontext.CtxColor, "blue", xcontext.CtxColor, "green", xcontext.CtxOID, "42")
-		rejectRoute(t, client, xcontext.CtxColor, "green", xcontext.CtxOID, "43")
+		reachNode(t, client, "green", "43", "17", 3)
 		rejectRoute(t, client, xcontext.CtxColor, "red", xcontext.CtxOID, "42")
 	}
 }
@@ -204,10 +210,18 @@ func TestRoomRejectsAmbiguousDiscovery(t *testing.T) {
 		{profile.ColorKey: "blue"},
 	} {
 		md[profile.ProfileKey] = "dev"
-		extra := &registry.ServiceInstance{Name: serviceName, Endpoints: []string{"grpc://127.0.0.1:0"}, Metadata: md}
-		client := dialGateway(t, roomDiscovery{instances: append(slices.Clone(d.instances), extra), listeners: d.listeners})
+		extra := &registry.ServiceInstance{Name: serviceName, Endpoints: d.instances[0].Endpoints, Metadata: md}
+		client := dialGateway(t, roomDiscovery{instances: []*registry.ServiceInstance{d.instances[2], extra}, listeners: d.listeners})
 		reachNode(t, client, "green", "42", "42", 3)
 		rejectRoute(t, client, xcontext.CtxColor, "blue", xcontext.CtxOID, "42")
+
+		// Without a boot no shard hint is sufficient. With a boot, even
+		// missing or mismatched shard metadata can be used as a fallback.
+		candidate := *extra
+		candidate.Metadata = maps.Clone(md)
+		candidate.Metadata["pantheon.boot"] = "candidate"
+		fallback := dialGateway(t, roomDiscovery{instances: []*registry.ServiceInstance{d.instances[2], &candidate}, listeners: d.listeners})
+		reachNode(t, fallback, "blue", "42", "17", 1)
 	}
 }
 
@@ -221,7 +235,7 @@ func TestRoomInvalidatesOldStreams(t *testing.T) {
 	green := reachNode(t, client, "green", "42", "17", 3)
 	updates <- append(slices.Clone(d.instances), d.instances[0])
 	waitClosed(t, old)
-	rejectRoute(t, client, xcontext.CtxColor, "blue", xcontext.CtxOID, "42")
+	reachNode(t, client, "blue", "42", "17", 2)
 	if green.Context().Err() != nil {
 		t.Fatal("unrelated color was disconnected")
 	}
@@ -257,7 +271,7 @@ func TestRoomRejectsOtherEnvironment(t *testing.T) {
 	d.instances[0].Metadata[profile.ProfileKey] = "prod"
 	client := dialGateway(t, d)
 	reachNode(t, client, "blue", "43", "17", 2)
-	rejectRoute(t, client, xcontext.CtxColor, "blue", xcontext.CtxOID, "42")
+	reachNode(t, client, "blue", "42", "17", 2)
 }
 
 func TestRoomResumesDiscoveryAfterIdle(t *testing.T) {
@@ -289,44 +303,34 @@ func TestRoomResumesDiscoveryAfterIdle(t *testing.T) {
 	reachNode(t, client, "blue", "42", "17", 2)
 }
 
-func TestStoppedRoomWatcherCannotChangeOwners(t *testing.T) {
-	t.Parallel()
-	d := roomDiscovery{instances: []*registry.ServiceInstance{{
-		Name: serviceName, Endpoints: []string{"grpc://127.0.0.1:21000"},
-		Metadata: map[string]string{profile.ProfileKey: "dev", profile.ColorKey: "blue", "pantheon.shard": "0", "pantheon.shards": "2"},
-	}}}
-	routes := &shardDiscovery{Discovery: d, total: 2, env: "dev"}
-	ctx, cancel := context.WithCancel(t.Context())
-	defer cancel()
-	old, err := routes.Watch(ctx, serviceName)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := old.Stop(); err != nil {
-		t.Fatal(err)
-	}
-	// Simulate a snapshot and then an error returning after resolver shutdown.
-	if _, err := old.Next(); err != nil {
-		t.Fatal(err)
-	}
-	if len(routes.owners) != 0 {
-		t.Fatal("late snapshot restored stale owners")
-	}
-	current, err := routes.Watch(t.Context(), serviceName)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := current.Next(); err != nil {
-		t.Fatal(err)
-	}
-	cancel()
-	if _, err := old.Next(); err == nil || len(routes.owners) != len(d.instances) {
-		t.Fatal("late error removed current owners")
-	}
-	if err := current.Stop(); err != nil {
-		t.Fatal(err)
-	}
-	if len(routes.owners) != 0 {
-		t.Fatal("stopped watcher retained owners")
+func TestSameAddressNewBootRevokesOldStream(t *testing.T) {
+	t.Setenv("PANTHEON_SHARDS", "2")
+	d := testDiscovery(t)
+	updates := make(chan []*registry.ServiceInstance, 1)
+	d.updates = updates
+	client := dialGateway(t, d)
+	old := reachNode(t, client, "blue", "42", "17", 1)
+	restarted := *d.instances[0]
+	restarted.Metadata = maps.Clone(restarted.Metadata)
+	restarted.Metadata["pantheon.boot"] = "restarted"
+	updates <- []*registry.ServiceInstance{&restarted, d.instances[1]}
+	waitClosed(t, old)
+	reachNode(t, client, "blue", "42", "17", 1)
+}
+
+func TestAmbiguousBootAndEndpoint(t *testing.T) {
+	t.Setenv("PANTHEON_SHARDS", "2")
+	d := testDiscovery(t)
+	for _, duplicateBoot := range []bool{true, false} {
+		extra := *d.instances[1]
+		extra.Metadata = maps.Clone(extra.Metadata)
+		if duplicateBoot {
+			extra.Metadata["pantheon.boot"] = d.instances[0].Metadata["pantheon.boot"]
+		} else {
+			extra.Endpoints = d.instances[0].Endpoints
+		}
+		client := dialGateway(t, roomDiscovery{instances: []*registry.ServiceInstance{d.instances[0], &extra, d.instances[2]}, listeners: d.listeners})
+		reachNode(t, client, "green", "42", "17", 3)
+		rejectRoute(t, client, xcontext.CtxColor, "blue", xcontext.CtxOID, "42")
 	}
 }

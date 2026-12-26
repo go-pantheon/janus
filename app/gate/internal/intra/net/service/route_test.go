@@ -14,6 +14,7 @@ import (
 	mod "github.com/go-pantheon/janus/gen/api/client/module"
 	pkt "github.com/go-pantheon/janus/gen/api/client/packet"
 	seq "github.com/go-pantheon/janus/gen/api/client/sequence"
+	bindingv1 "github.com/go-pantheon/janus/gen/api/server/binding/v1"
 	roomv1 "github.com/go-pantheon/janus/gen/api/server/room/intra/v1"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/metadata"
@@ -109,7 +110,24 @@ type captureClient struct{ md metadata.MD }
 
 func (c *captureClient) Tunnel(ctx context.Context, _ ...grpc.CallOption) (roomv1.TunnelService_TunnelClient, error) {
 	c.md, _ = metadata.FromOutgoingContext(ctx)
-	return nil, nil
+	return &captureStream{}, nil
+}
+
+type captureStream struct {
+	roomv1.TunnelService_TunnelClient
+	hello *roomv1.TunnelRequest
+}
+
+func (s *captureStream) SendMsg(in any) error {
+	s.hello = in.(*roomv1.TunnelRequest)
+	return nil
+}
+func (s *captureStream) RecvMsg(out any) error {
+	in := s.hello
+	reply := out.(*roomv1.TunnelResponse)
+	reply.Obj = in.Obj
+	reply.Envelope = &bindingv1.Envelope{Bind: true, Uid: in.Envelope.Uid, Session: in.Envelope.Session, Epoch: 1, BootId: "A", ActivationId: "a"}
+	return nil
 }
 
 type routeWorker struct{ xnet.Worker }
@@ -128,6 +146,10 @@ func TestTunnelMetadataIsolation(t *testing.T) {
 			ss := xnet.NewSession(id, "blue", 0)
 			tunnel, err := s.CreateAppTunnel(ctx, ss, int32(tunnels.RoomTunnelType), 77, routeWorker{})
 			if err != nil {
+				t.Fatal(err)
+			}
+			first := tunnel.PacketToTunnelMsg(&pkt.Packet{Obj: 77, Mod: int32(mod.ModuleID_Room), Seq: int32(seq.RoomSeq_RoomDetail)})
+			if err := tunnel.CSHandle(first); err != nil {
 				t.Fatal(err)
 			}
 			for key, want := range map[string]string{xcontext.CtxOID: "77", xcontext.CtxUID: uid, xcontext.CtxColor: "blue"} {

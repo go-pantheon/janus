@@ -9,6 +9,7 @@ import (
 	"github.com/go-pantheon/fabrica-util/compress"
 	"github.com/go-pantheon/fabrica-util/errors"
 	"github.com/go-pantheon/janus/app/gate/internal/intra/net/tunnels"
+	"github.com/go-pantheon/janus/app/gate/internal/intra/net/tunnels/base"
 	"github.com/go-pantheon/janus/app/gate/internal/pkg/pool"
 	climsg "github.com/go-pantheon/janus/gen/api/client/message"
 	clipkt "github.com/go-pantheon/janus/gen/api/client/packet"
@@ -64,7 +65,11 @@ func (s *Service) Handle(ctx context.Context, ss xnet.Session, th xnet.TunnelMan
 	if bound, ok := t.(xnet.AppBaseTunnel); ok && (bound.Type() != tp || bound.OID() != p.Obj || bound.UID() != ss.UID() || bound.Color() != ss.Color()) {
 		return errors.New("cached tunnel does not match session and route")
 	}
-	return t.Forward(ctx, t.PacketToTunnelMsg(p))
+	msg := t.PacketToTunnelMsg(p)
+	if rejected, ok := msg.(*base.Rejected); ok {
+		return rejected.Err
+	}
+	return t.Forward(ctx, msg)
 }
 
 func packetOID(tp int32, uid int64, p *clipkt.Packet) (int64, error) {
