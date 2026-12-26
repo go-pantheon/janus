@@ -19,6 +19,8 @@ server:
   ws:
     addr: 0.0.0.0:7002
     path: /ws
+    allow_origins:
+      - "http://localhost:7002"
   kcp:
     addr: 0.0.0.0:7003
   http:

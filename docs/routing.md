@@ -10,6 +10,26 @@ Janus 维护 TCP、WS 连接和认证会话。客户端只提供业务目标，�
 
 例如玩家 17 和 82 经两个网关访问 72 号房，都传 route_id=72。申请和审批各用自己的会话 UID。审批体内的 UserId 指被审批者。带 room_id 的完整请求体若给出非零值，必须与目标一致。分片由 Roma 校验每片后合并并核对业务体。
 
+## WebSocket 来源
+
+部署前在每个网关的 `server.ws.allow_origins` 中登记受信页面的来源。保留原有监听地址和路径，修改后重启网关。模板在 `server.ws` 下只允许以下本地来源。
+
+```yaml
+allow_origins:
+  - "http://localhost:7002"
+```
+
+每项由 `http://` 或 `https://`、主机和可选端口组成。`/ws` 是连接路径，不能附在来源后面。空字符串、空白、通配符、`null`、用户信息、路径、查询或片段会使启动失败。错误只标明配置项位置。省略 `allow_origins` 或配置为 `[]` 会拒绝全部 WS 升级，TCP 配置保持不变。
+
+客户端升级时发送单个 `Origin` 请求头，值须与清单逐字匹配。上述配置下，缺头、空值、旧客户端发送的字面量 `*`、`null` 或不同协议、主机、端口均应返回 403。合法升级请求获准后返回 101，随后仍须通过网关票据和会话握手验证。
+
+在 Janus 根目录运行第一条命令，离线核对配置加载、来源校验和实例隔离。允许监听本机测试端口时，再运行第二条命令。该测试用独立配置在 `127.0.0.1` 临时端口验证 `/ws` 的 101 和 403，升级后直接断开，不进行账号登录。
+
+```sh
+go test -race -count=1 ./app/gate/internal/conf ./app/gate/internal/server
+go test -race -count=1 -tags=janus_loopback -run '^TestWebSocketOriginsLoopback$' ./app/gate/internal/server
+```
+
 ## 选路与恢复
 
 服务发现先按服务名、profile 和颜色隔离，实例必须提供唯一的 `pantheon.boot` 和 gRPC 地址。相同地址换 boot 时旧流失效。发现快照为空或观察失败时停止使用旧节点。发现结果只用于定位，写权由 Roma 裁决。

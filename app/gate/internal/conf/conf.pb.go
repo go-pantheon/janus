@@ -734,6 +734,7 @@ type Server_WebSocket struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	Addr          string                 `protobuf:"bytes,1,opt,name=addr,proto3" json:"addr,omitempty"`
 	Path          string                 `protobuf:"bytes,2,opt,name=path,proto3" json:"path,omitempty"`
+	AllowOrigins  []string               `protobuf:"bytes,3,rep,name=allow_origins,json=allowOrigins,proto3" json:"allow_origins,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -780,6 +781,13 @@ func (x *Server_WebSocket) GetPath() string {
 		return x.Path
 	}
 	return ""
+}
+
+func (x *Server_WebSocket) GetAllowOrigins() []string {
+	if x != nil {
+		return x.AllowOrigins
+	}
+	return nil
 }
 
 type Server_KCP struct {
@@ -1059,7 +1067,7 @@ const file_gate_internal_conf_conf_proto_rawDesc = "" +
 	"\x05level\x18\x02 \x01(\tR\x05level\"6\n" +
 	"\bCompress\x12\x12\n" +
 	"\x04weak\x18\x01 \x01(\x03R\x04weak\x12\x16\n" +
-	"\x06strong\x18\x02 \x01(\x03R\x06strong\"\xe5\x04\n" +
+	"\x06strong\x18\x02 \x01(\x03R\x06strong\"\x8a\x05\n" +
 	"\x06Server\x120\n" +
 	"\x03tcp\x18\x01 \x01(\v2\x1e.gate.internal.conf.Server.TCPR\x03tcp\x124\n" +
 	"\x02ws\x18\x02 \x01(\v2$.gate.internal.conf.Server.WebSocketR\x02ws\x120\n" +
@@ -1068,10 +1076,11 @@ const file_gate_internal_conf_conf_proto_rawDesc = "" +
 	"\x04grpc\x18\x05 \x01(\v2\x1f.gate.internal.conf.Server.GRPCR\x04grpc\x12\x16\n" +
 	"\x06health\x18\x06 \x01(\tR\x06health\x1a\x19\n" +
 	"\x03TCP\x12\x12\n" +
-	"\x04addr\x18\x01 \x01(\tR\x04addr\x1a3\n" +
+	"\x04addr\x18\x01 \x01(\tR\x04addr\x1aX\n" +
 	"\tWebSocket\x12\x12\n" +
 	"\x04addr\x18\x01 \x01(\tR\x04addr\x12\x12\n" +
-	"\x04path\x18\x02 \x01(\tR\x04path\x1a\x19\n" +
+	"\x04path\x18\x02 \x01(\tR\x04path\x12#\n" +
+	"\rallow_origins\x18\x03 \x03(\tR\fallowOrigins\x1a\x19\n" +
 	"\x03KCP\x12\x12\n" +
 	"\x04addr\x18\x01 \x01(\tR\x04addr\x1ai\n" +
 	"\x04HTTP\x12\x18\n" +

@@ -48,6 +48,7 @@ message Server {
   message WebSocket {
     string addr = 1;
     string path = 2;
+    repeated string allow_origins = 3;
   }
   message KCP {
     string addr = 1;
