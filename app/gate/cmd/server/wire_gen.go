@@ -9,6 +9,7 @@ package main
 import (
 	"github.com/go-kratos/kratos/v3"
 	"github.com/go-pantheon/fabrica-net/http/health"
+	"github.com/go-pantheon/janus/app/gate/internal/admission"
 	"github.com/go-pantheon/janus/app/gate/internal/client"
 	"github.com/go-pantheon/janus/app/gate/internal/client/player"
 	"github.com/go-pantheon/janus/app/gate/internal/client/room"
@@ -23,62 +24,82 @@ import (
 
 // Injectors from wire.go:
 
-func initApp(confServer *conf.Server, label *conf.Label, registry *conf.Registry, confData *conf.Data, logger *slog.Logger, healthServer *health.Server) (*kratos.App, func(), error) {
+func initApp(confServer *conf.Server, label *conf.Label, registry *conf.Registry, confData *conf.Data, logger *slog.Logger, healthServer *health.Server, gate *admission.Gate) (*kratos.App, func(), error) {
 	dataData, cleanup, err := data.NewData(confData)
 	if err != nil {
 		return nil, nil, err
 	}
 	routeTable := router.NewRouteTable(dataData)
 	playerRouteTable := player.NewRouteTable(dataData)
-	discovery, cleanup2, err := client.NewDiscovery(registry)
+	discovery, cleanup2, err := client.NewDiscovery(registry, gate)
 	if err != nil {
 		cleanup()
 		return nil, nil, err
 	}
-	conn, err := player.NewConn(logger, playerRouteTable, discovery)
+	conn, cleanup3, err := client.OpenPlayer(logger, playerRouteTable, discovery, gate)
 	if err != nil {
 		cleanup2()
 		cleanup()
 		return nil, nil, err
 	}
 	tunnelServiceClient := player.NewClient(conn)
-	roomConn, err := room.NewConn(discovery)
+	roomConn, cleanup4, err := client.OpenRoom(discovery, gate)
 	if err != nil {
+		cleanup3()
 		cleanup2()
 		cleanup()
 		return nil, nil, err
 	}
 	intrav1TunnelServiceClient := room.NewClient(roomConn)
-	serviceService := service.NewTCPService(logger, label, routeTable, playerRouteTable, tunnelServiceClient, intrav1TunnelServiceClient)
+	serviceService := service.NewGatewayService(logger, label, routeTable, playerRouteTable, tunnelServiceClient, intrav1TunnelServiceClient, gate)
 	tcpServer, err := server.NewTCPServer(confServer, logger, routeTable, serviceService)
 	if err != nil {
+		cleanup4()
+		cleanup3()
 		cleanup2()
 		cleanup()
 		return nil, nil, err
 	}
 	websocketServer, err := server.NewWebSocketServer(confServer, logger, routeTable, serviceService)
 	if err != nil {
+		cleanup4()
+		cleanup3()
 		cleanup2()
 		cleanup()
 		return nil, nil, err
 	}
 	serverServer, err := server.NewKCPServer(confServer, logger, routeTable, serviceService)
 	if err != nil {
+		cleanup4()
+		cleanup3()
 		cleanup2()
 		cleanup()
 		return nil, nil, err
 	}
 	pushServiceServer := v1.NewPushService(logger, tcpServer)
-	httpServer := server.NewHTTPServer(confServer, logger, pushServiceServer)
-	grpcServer := server.NewGRPCServer(confServer, logger, pushServiceServer)
-	registrar, err := server.NewRegistrar(registry)
+	httpServer := server.NewHTTPServer(confServer, logger, pushServiceServer, gate)
+	grpcServer := server.NewGRPCServer(confServer, logger, pushServiceServer, gate)
+	registration, cleanup5, err := server.NewRegistrar(registry, dataData, gate)
 	if err != nil {
+		cleanup4()
+		cleanup3()
 		cleanup2()
 		cleanup()
 		return nil, nil, err
 	}
-	app := newApp(logger, tcpServer, websocketServer, serverServer, httpServer, grpcServer, healthServer, label, registrar)
+	app, err := newApp(logger, tcpServer, websocketServer, serverServer, httpServer, grpcServer, healthServer, label, registration, gate)
+	if err != nil {
+		cleanup5()
+		cleanup4()
+		cleanup3()
+		cleanup2()
+		cleanup()
+		return nil, nil, err
+	}
 	return app, func() {
+		cleanup5()
+		cleanup4()
+		cleanup3()
 		cleanup2()
 		cleanup()
 	}, nil

@@ -10,13 +10,15 @@ import (
 	"github.com/go-kratos/kratos/v3/middleware/recovery"
 	"github.com/go-kratos/kratos/v3/transport/grpc"
 	"github.com/go-pantheon/fabrica-kit/metrics"
+	"github.com/go-pantheon/janus/app/gate/internal/admission"
 	"github.com/go-pantheon/janus/app/gate/internal/conf"
 	pushv1 "github.com/go-pantheon/janus/gen/api/server/gate/service/push/v1"
 	grpcgo "google.golang.org/grpc"
 )
 
-func NewGRPCServer(c *conf.Server, logger *slog.Logger, ps pushv1.PushServiceServer) *grpc.Server {
+func NewGRPCServer(c *conf.Server, logger *slog.Logger, ps pushv1.PushServiceServer, g *admission.Gate) *grpc.Server {
 	var opts = []grpc.ServerOption{
+		grpc.UnaryInterceptor(unary(g)),
 		grpc.Middleware(
 			recovery.Recovery(recovery.WithLogger(logger)),
 			metadata.Server(),

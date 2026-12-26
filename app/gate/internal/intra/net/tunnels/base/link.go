@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/go-pantheon/fabrica-net/xnet"
+	"github.com/go-pantheon/janus/app/gate/internal/admission"
 	"github.com/go-pantheon/janus/app/gate/internal/intra/net/tunnels"
 	climod "github.com/go-pantheon/janus/gen/api/client/module"
 	cliseq "github.com/go-pantheon/janus/gen/api/client/sequence"
@@ -35,20 +36,23 @@ type Link struct {
 
 	// The worker prepares requests before the asynchronous Fabrica queue.
 	// The send and receive loops each run on their own goroutine.
-	prepare  sync.Mutex
-	mu       sync.Mutex
-	current  *binding
-	ready    chan struct{}
-	drained  chan struct{}
-	sending  int
-	partial  string
-	detached bool
-	idle     *time.Timer
-	idleAt   time.Time
-	queued   int
-	flushed  chan struct{}
-	received Frame
-	pending  map[string]command
+	prepare          sync.Mutex
+	mu               sync.Mutex
+	current          *binding
+	ready            chan struct{}
+	drained          chan struct{}
+	sending          int
+	partial          string
+	detached         bool
+	idle             *time.Timer
+	idleAt           time.Time
+	queued           int
+	flushed          chan struct{}
+	received         Frame
+	pending          map[string]command
+	outstanding      int
+	stopped          bool
+	receivedBusiness bool
 }
 
 type command struct {
@@ -119,10 +123,15 @@ func (l *Link) ensure(mod, seq int32, list bool) (*binding, error) {
 		return nil, err
 	}
 	l.mu.Lock()
+	defer l.mu.Unlock()
+	// List binds have no route-table publication. Fence installation here too.
+	if g := l.routes.Admission; g != nil && !g.Ready() {
+		b.cancel()
+		return nil, admission.ErrClosed
+	}
 	l.current = b
 	l.pushIndex = 0
 	close(l.ready)
-	l.mu.Unlock()
 	return b, nil
 }
 
@@ -186,6 +195,7 @@ func (l *Link) expire(b *binding) {
 	l.idle = nil
 	if l.incomplete() {
 		delete(l.pending, l.partial)
+		l.finishBusiness(false)
 	}
 	if l.empty() {
 		l.unbind()
@@ -205,10 +215,20 @@ func (l *Link) PacketToTunnelMsg(p xnet.PacketMessage) xnet.TunnelMessage {
 	defer l.prepare.Unlock()
 	msg, err := l.issue(p)
 	if err != nil {
-		l.cancel()
+		if !errors.Is(err, admission.ErrClosed) {
+			l.cancel()
+		}
 		return &Rejected{TunnelMessage: p, Err: err}
 	}
 	return msg
+}
+
+func isHeartbeat(mod, seq int32) bool {
+	return mod == int32(climod.ModuleID_System) && seq == int32(cliseq.SystemSeq_Heartbeat)
+}
+
+func Heartbeat(p xnet.PacketMessage) bool {
+	return isHeartbeat(p.GetMod(), p.GetSeq()) && p.GetFragId() == 0 && p.GetFragCount() == 0 && p.GetFragIndex() == 0
 }
 
 func (l *Link) issue(p xnet.PacketMessage) (Frame, error) {
@@ -217,6 +237,11 @@ func (l *Link) issue(p xnet.PacketMessage) (Frame, error) {
 	}
 	if p.GetObj() != l.OID() {
 		return nil, errors.New("wrong tunnel object")
+	}
+	if g := l.routes.Admission; g != nil && !Heartbeat(p) {
+		if !g.Ready() || isHeartbeat(p.GetMod(), p.GetSeq()) {
+			return nil, admission.ErrClosed
+		}
 	}
 	list := l.tunnelType == tunnels.RoomTunnelType && p.GetSeq() == int32(cliseq.RoomSeq_RoomList)
 	if list && l.OID() != 1 {
@@ -254,6 +279,9 @@ func (l *Link) issue(p xnet.PacketMessage) (Frame, error) {
 	if len(l.pending) >= 1024 {
 		return nil, errors.New("tunnel response backlog full")
 	}
+	if err := l.admit(p); err != nil {
+		return nil, err
+	}
 	if l.tunnelType == tunnels.RoomTunnelType && p.GetFragCount() > 1 {
 		if p.GetFragIndex() == 0 {
 			l.partial = e.CommandId
@@ -263,6 +291,29 @@ func (l *Link) issue(p xnet.PacketMessage) (Frame, error) {
 	}
 	l.pending[e.CommandId] = identity(msg)
 	return msg, nil
+}
+
+// Count one business command through its reply, including a fragmented
+// request. Further fragments still pass the per-packet drain boundary.
+func (l *Link) admit(p xnet.PacketMessage) error {
+	if l.stopped {
+		return context.Canceled
+	}
+	g := l.routes.Admission
+	if g == nil || Heartbeat(p) {
+		return nil
+	}
+	if l.tunnelType == tunnels.RoomTunnelType && p.GetFragIndex() != 0 {
+		if !g.Ready() {
+			return admission.ErrClosed
+		}
+		return nil
+	}
+	if !g.Enter() {
+		return admission.ErrClosed
+	}
+	l.outstanding++
+	return nil
 }
 
 // Called under prepare. A frame inside a fragmented request cannot start
@@ -390,6 +441,7 @@ func (l *Link) accept(out Frame) bool {
 	if !systemError && (c.mod != got.mod || c.seq != got.seq) {
 		return false
 	}
+	l.receivedBusiness = !isHeartbeat(c.mod, c.seq)
 	delete(l.pending, id)
 	return true
 }
@@ -416,17 +468,23 @@ func (l *Link) TunnelMsgToGuardedPack(ctx context.Context, msg xnet.TunnelMessag
 		return nil, xnet.WriteGuard{}, errors.Join(errors.New("response no longer deliverable"), err, ctx.Err())
 	}
 	l.queued++
+	business := l.receivedBusiness
+	l.receivedBusiness = false
 	l.received = nil
 	return pack, xnet.WriteGuard{Retired: b.ctx.Done(), BeforeWrite: func() bool {
 		l.mu.Lock()
 		defer l.mu.Unlock()
 		l.queued--
+		live := l.current == b && b.live()
+		if business {
+			l.finishBusiness(live)
+		}
 		if l.queued == 0 && l.flushed != nil {
 			close(l.flushed)
 			l.flushed = nil
 		}
 		l.progress(b)
-		return l.current == b && b.live()
+		return live
 	}}, nil
 }
 
@@ -472,10 +530,28 @@ func isPush(out Frame, kind tunnels.TunnelType) bool {
 	}
 }
 
+// The worker calls the write guard at the last boundary before encoding.
+func (l *Link) finishBusiness(deliverable bool) {
+	if l.outstanding == 0 {
+		return
+	}
+	l.outstanding--
+	if deliverable {
+		l.routes.Admission.Leave()
+	} else {
+		l.routes.Admission.Abandon(1)
+	}
+}
+
 func (l *Link) OnStop(context.Context, error) error {
 	l.cancel()
 	l.mu.Lock()
 	defer l.mu.Unlock()
+	l.stopped = true
+	if l.outstanding > 0 {
+		l.routes.Admission.Abandon(l.outstanding)
+		l.outstanding = 0
+	}
 	if l.idle != nil {
 		l.idle.Stop()
 		l.idle = nil

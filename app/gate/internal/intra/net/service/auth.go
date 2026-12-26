@@ -8,6 +8,7 @@ import (
 	"github.com/go-pantheon/fabrica-util/errors"
 	"github.com/go-pantheon/fabrica-util/security/ecdh"
 	"github.com/go-pantheon/fabrica-util/xtime"
+	"github.com/go-pantheon/janus/app/gate/internal/admission"
 	"github.com/go-pantheon/janus/app/gate/internal/pkg/pool"
 	"github.com/go-pantheon/janus/app/gate/internal/pkg/security"
 	climsg "github.com/go-pantheon/janus/gen/api/client/message"
@@ -20,6 +21,9 @@ import (
 const HandshakeTimeLimit = 5 * time.Second
 
 func (s *Service) Auth(ctx context.Context, in xnet.Pack) (out xnet.Pack, session xnet.Session, err error) {
+	if g := s.routes.Admission; g != nil && !g.Ready() {
+		return nil, nil, admission.ErrClosed
+	}
 	if len(in) == 0 {
 		return nil, nil, errors.New("proto is empty")
 	}
@@ -71,6 +75,9 @@ func (s *Service) Auth(ctx context.Context, in xnet.Pack) (out xnet.Pack, sessio
 		return nil, nil, errors.Wrap(err, "Packet encode failed")
 	}
 
+	if g := s.routes.Admission; g != nil && !g.Connection(ctx) {
+		return nil, nil, admission.ErrClosed
+	}
 	return out, s.routes.Authenticated(ctx, session), nil
 }
 

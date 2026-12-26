@@ -8,6 +8,7 @@ import (
 	"github.com/go-pantheon/fabrica-kit/profile"
 	"github.com/go-pantheon/fabrica-kit/xcontext"
 	"github.com/go-pantheon/fabrica-net/xnet"
+	"github.com/go-pantheon/janus/app/gate/internal/admission"
 	"github.com/go-pantheon/janus/app/gate/internal/intra/net/tunnels"
 	"github.com/go-pantheon/janus/app/gate/internal/intra/net/tunnels/base"
 	"github.com/go-pantheon/janus/app/gate/internal/intra/net/tunnels/player"
@@ -51,6 +52,9 @@ func routeOID(tp int32, uid, oid int64) (int64, error) {
 }
 
 func (s *Service) CreateAppTunnel(ctx context.Context, ss xnet.Session, tp int32, oid int64, worker xnet.Worker) (xnet.AppTunnel, error) {
+	if g := s.routes.Admission; g != nil && !g.Ready() {
+		return nil, admission.ErrClosed
+	}
 	oid, err := routeOID(tp, ss.UID(), oid)
 	if err != nil {
 		return nil, err

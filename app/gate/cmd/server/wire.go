@@ -8,6 +8,7 @@ package main
 import (
 	"github.com/go-kratos/kratos/v3"
 	"github.com/go-pantheon/fabrica-net/http/health"
+	"github.com/go-pantheon/janus/app/gate/internal/admission"
 	"github.com/go-pantheon/janus/app/gate/internal/client"
 	"github.com/go-pantheon/janus/app/gate/internal/conf"
 	"github.com/go-pantheon/janus/app/gate/internal/data"
@@ -18,6 +19,6 @@ import (
 	"log/slog"
 )
 
-func initApp(*conf.Server, *conf.Label, *conf.Registry, *conf.Data, *slog.Logger, *health.Server) (*kratos.App, func(), error) {
+func initApp(*conf.Server, *conf.Label, *conf.Registry, *conf.Data, *slog.Logger, *health.Server, *admission.Gate) (*kratos.App, func(), error) {
 	panic(wire.Build(server.ProviderSet, data.ProviderSet, service.ProviderSet, push.ProviderSet, client.ProviderSet, newApp))
 }

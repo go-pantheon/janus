@@ -17,6 +17,7 @@ import (
 	"github.com/go-kratos/kratos/v3/registry"
 	"github.com/go-pantheon/fabrica-kit/profile"
 	"github.com/go-pantheon/fabrica-kit/xcontext"
+	"github.com/go-pantheon/janus/app/gate/internal/admission"
 	playerpb "github.com/go-pantheon/janus/gen/api/server/player/intra/v1"
 	roompb "github.com/go-pantheon/janus/gen/api/server/room/intra/v1"
 	clientv3 "go.etcd.io/etcd/client/v3"
@@ -42,7 +43,7 @@ type observer struct {
 
 // Start uses the deployment's stable NODE identity. Processes without NODE on
 // the same host share a single vote, including during rolling restarts.
-func Start(c *clientv3.Client, d registry.Discovery) func() {
+func Start(c *clientv3.Client, d registry.Discovery, g *admission.Gate) func() {
 	o := observer{client: c, discovery: d, env: profile.Profile(), color: profile.Color(), source: profile.NodeName()}
 	if o.source == "" {
 		o.source, _ = os.Hostname()
@@ -53,7 +54,7 @@ func Start(c *clientv3.Client, d registry.Discovery) func() {
 	}
 	ctx, cancel := context.WithCancel(c.Ctx())
 	var wg sync.WaitGroup
-	for _, service := range []string{player, room} {
+	for service, check := range map[string]admission.Check{player: admission.Player, room: admission.Room} {
 		wg.Go(func() {
 			ticker := time.NewTicker(time.Second)
 			defer ticker.Stop()
@@ -62,7 +63,7 @@ func Start(c *clientv3.Client, d registry.Discovery) func() {
 				case <-ctx.Done():
 					return
 				case <-ticker.C:
-					o.sweep(ctx, service)
+					g.Report(check, o.sweep(ctx, service))
 				}
 			}
 		})
@@ -133,22 +134,22 @@ type target struct {
 	result            outcome
 }
 
-func (o observer) sweep(parent context.Context, service string) {
+func (o observer) sweep(parent context.Context, service string) bool {
 	ctx, cancel := context.WithTimeout(parent, time.Second)
 	defer cancel()
 	list, err := o.discovery.GetService(ctx, service)
 	if err != nil {
-		return
+		return false
 	}
 	nodes := peers(list, o.env, o.color, service)
 	if len(nodes) == 0 {
-		return
+		return false
 	}
 	scope := o.env + "/" + service + "/" + o.color + "/"
 	prefix := "/pantheon/challenges/" + scope
 	challenges, err := o.client.Get(ctx, prefix, clientv3.WithPrefix())
 	if err != nil {
-		return
+		return false
 	}
 	batch := make([]target, 0, len(nodes))
 	for _, row := range challenges.Kvs {
@@ -158,28 +159,41 @@ func (o observer) sweep(parent context.Context, service string) {
 		}
 	}
 	if len(batch) == 0 || ctx.Err() != nil {
-		return
+		return false
 	}
 	lease, err := o.client.Grant(ctx, 5)
 	if err != nil || lease.ClusterId != challenges.Header.ClusterId {
-		return
+		return false
 	}
 	// Keep the observer identity separately authorizable in etcd. The lease
 	// is shared by its votes in this sweep and never renewed.
 	identity := scope + o.source + "/" + strconv.FormatInt(int64(lease.ID), 10)
 	if _, err := o.client.Put(ctx, "/pantheon/observers/"+identity, gate, clientv3.WithLease(lease.ID)); err != nil {
-		return
+		return false
 	}
 	challenge(ctx, batch, service, o.color, identity)
+	return reportBatch(ctx, batch, func(t target, evidence string) bool {
+		return o.report(ctx, scope, t, evidence, lease.ID)
+	})
+}
+
+// A negative vote can also commit. Only this observer's accepted success
+// for the current boot and nonce is evidence of a usable downstream.
+func reportBatch(ctx context.Context, batch []target, report func(target, string) bool) bool {
 	ref := witness(batch)
-	if ref == "" || ctx.Err() != nil {
-		return
+	if ref == "" {
+		return false
 	}
+	ok := false
 	for _, t := range batch {
-		if evidence := t.evidence(ref); evidence != "" && ctx.Err() == nil {
-			o.report(ctx, scope, t, evidence, lease.ID)
+		if ctx.Err() != nil {
+			return false
+		}
+		if evidence := t.evidence(ref); evidence != "" && report(t, evidence) && t.result == healthy {
+			ok = true
 		}
 	}
+	return ok && ctx.Err() == nil
 }
 
 // Workers share one sweep deadline. Never classify a local queue timeout
@@ -285,16 +299,22 @@ func (t target) evidence(ref string) string {
 
 // Only Janus may write reports. A success supersedes a failure, never the
 // reverse. A late RPC cannot write into a newer round or another boot.
-func (o observer) report(ctx context.Context, scope string, t target, evidence string, lease clientv3.LeaseID) {
+func (o observer) report(ctx context.Context, scope string, t target, evidence string, lease clientv3.LeaseID) bool {
 	key := "/pantheon/probes/" + scope + t.boot + "/" + t.nonce + "/" + o.source
+	observerKey := "/pantheon/observers/" + scope + o.source + "/" + strconv.FormatInt(int64(lease), 10)
 	guards := []clientv3.Cmp{
+		clientv3.Compare(clientv3.LeaseValue(observerKey), "=", lease),
+		clientv3.Compare(clientv3.LeaseValue("/pantheon/challenges/"+scope+t.boot), "!=", int64(0)),
+		clientv3.Compare(clientv3.LeaseValue("/pantheon/boots/"+scope+evidence), "!=", int64(0)),
 		clientv3.Compare(clientv3.Value("/pantheon/challenges/"+scope+t.boot), "=", t.nonce),
 		clientv3.Compare(clientv3.Value("/pantheon/boots/"+scope+evidence), "=", evidence),
 	}
 	if evidence != t.boot {
 		guards = append(guards, clientv3.Compare(clientv3.Version(key), "=", 0))
 	}
-	if _, err := o.client.Txn(ctx).If(guards...).Then(clientv3.OpPut(key, evidence, clientv3.WithLease(lease))).Commit(); err != nil && ctx.Err() == nil {
+	result, err := o.client.Txn(ctx).If(guards...).Then(clientv3.OpPut(key, evidence, clientv3.WithLease(lease))).Commit()
+	if err != nil && ctx.Err() == nil {
 		slog.Warn("gateway probe report unavailable", "boot", t.boot)
 	}
+	return err == nil && result.Succeeded
 }

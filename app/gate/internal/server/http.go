@@ -11,13 +11,15 @@ import (
 	"github.com/go-kratos/kratos/v3/transport/http"
 	"github.com/go-pantheon/fabrica-kit/metrics"
 	"github.com/go-pantheon/fabrica-net/http/protohttp"
+	"github.com/go-pantheon/janus/app/gate/internal/admission"
 	"github.com/go-pantheon/janus/app/gate/internal/conf"
 	pushv1 "github.com/go-pantheon/janus/gen/api/server/gate/service/push/v1"
 )
 
-func NewHTTPServer(c *conf.Server, logger *slog.Logger, ps pushv1.PushServiceServer) *http.Server {
+func NewHTTPServer(c *conf.Server, logger *slog.Logger, ps pushv1.PushServiceServer, g *admission.Gate) *http.Server {
 	var opts = []http.ServerOption{
 		protohttp.JSON,
+		http.Filter(httpFilter(g)),
 		http.Middleware(
 			middleware.Chain(
 				recovery.Recovery(recovery.WithLogger(logger)),

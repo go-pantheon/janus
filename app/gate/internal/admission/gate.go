@@ -1,0 +1,211 @@
+// Package admission owns one gateway generation's readiness and drain boundary.
+package admission
+
+import (
+	"context"
+	"crypto/rand"
+	"errors"
+	"net/http"
+	"sync"
+	"time"
+)
+
+type Check int
+
+const (
+	Registration Check = iota
+	Player
+	Room
+	checks
+	// Sweeps start once a second and each has a one-second deadline.
+	Freshness  = 3 * time.Second
+	drainLimit = 30 * time.Second
+)
+
+var ErrClosed = errors.New("gateway not accepting")
+
+type Status struct {
+	ID          string `json:"id"`
+	State       string `json:"state"`
+	Inflight    int    `json:"inflight"`
+	Connections int    `json:"connections"`
+}
+
+type Gate struct {
+	mu       sync.Mutex
+	status   Status
+	until    [checks]time.Time
+	deadline time.Time
+	done     chan struct{}
+	timer    *time.Timer
+	err      error
+}
+
+func New() *Gate {
+	return &Gate{status: Status{ID: rand.Text(), State: "starting"}, done: make(chan struct{})}
+}
+
+func (g *Gate) ID() string { return g.status.ID }
+
+func (g *Gate) Report(check Check, ok bool) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if !g.deadline.IsZero() || g.err != nil {
+		return
+	}
+	g.until[check] = time.Time{}
+	if ok {
+		g.until[check] = time.Now().Add(Freshness)
+	}
+	if !ok || check == Registration {
+		g.status.State = "unavailable"
+	}
+	g.refresh()
+}
+
+// Under mu. No refresh can reopen a draining or failed generation.
+func (g *Gate) refresh() {
+	if g.err != nil || g.status.State == "drained" {
+		return
+	}
+	now := time.Now()
+	if !g.deadline.IsZero() {
+		if !now.Before(g.deadline) {
+			g.fail(context.DeadlineExceeded)
+		} else if g.status.Inflight == 0 && g.status.Connections == 0 {
+			g.status.State = "drained"
+			g.timer.Stop()
+			close(g.done)
+		}
+		return
+	}
+	for _, until := range g.until {
+		if !now.Before(until) {
+			if g.status.State == "ready" {
+				g.status.State = "unavailable"
+			}
+			return
+		}
+	}
+	g.status.State = "ready"
+}
+
+func (g *Gate) Status() Status {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.refresh()
+	return g.status
+}
+
+func (g *Gate) Ready() bool { return g.Status().State == "ready" }
+
+func (g *Gate) Readyz(w http.ResponseWriter, _ *http.Request) {
+	if !g.Ready() {
+		w.WriteHeader(http.StatusServiceUnavailable)
+		return
+	}
+	w.WriteHeader(http.StatusOK)
+}
+
+// Commit serializes local session/binding publication with Drain. Never do I/O here.
+func (g *Gate) Commit(publish func() error) error {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.refresh()
+	if g.status.State != "ready" {
+		return ErrClosed
+	}
+	return publish()
+}
+
+// The worker context spans the handshake write and final tunnel shutdown.
+// Failed handshakes skip OnDisconnect but still cancel this context.
+func (g *Gate) Connection(ctx context.Context) bool {
+	if ctx.Err() != nil {
+		return false
+	}
+	return g.Commit(func() error {
+		g.status.Connections++
+		context.AfterFunc(ctx, func() {
+			g.mu.Lock()
+			defer g.mu.Unlock()
+			g.status.Connections--
+			g.refresh()
+		})
+		return nil
+	}) == nil
+}
+
+func (g *Gate) Enter() bool {
+	return g.Commit(func() error { g.status.Inflight++; return nil }) == nil
+}
+
+func (g *Gate) Leave() {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.status.Inflight--
+	g.refresh()
+}
+
+func (g *Gate) Drain(id string) (Status, error) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if id != g.ID() {
+		return Status{}, errors.New("gateway generation mismatch")
+	}
+	if g.deadline.IsZero() && g.err == nil {
+		g.deadline = time.Now().Add(drainLimit)
+		g.status.State = "draining"
+		g.timer = time.AfterFunc(drainLimit, func() { g.Status() })
+	}
+	g.refresh()
+	return g.status, nil
+}
+
+func (g *Gate) BeforeStop(ctx context.Context) error {
+	if _, err := g.Drain(g.ID()); err != nil {
+		return err
+	}
+	select {
+	case <-g.done:
+	case <-ctx.Done():
+		g.Fail(ctx.Err())
+	}
+	return g.Err()
+}
+
+func (g *Gate) fail(err error) {
+	if g.err != nil || err == nil {
+		return
+	}
+	g.err = err
+	if g.timer != nil {
+		g.timer.Stop()
+	}
+	if g.status.State != "drained" {
+		close(g.done)
+	}
+	g.status.State = "failed"
+}
+
+func (g *Gate) Fail(err error) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.fail(err)
+}
+
+func (g *Gate) Err() error {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.err
+}
+
+// Abandon distinguishes a disconnected client from a completed response.
+func (g *Gate) Abandon(n int) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.status.Inflight -= n
+	if !g.deadline.IsZero() {
+		g.fail(errors.New("gateway lost pending replies during drain"))
+	}
+}

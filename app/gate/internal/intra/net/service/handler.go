@@ -9,10 +9,12 @@ import (
 	"github.com/go-pantheon/fabrica-net/xnet"
 	"github.com/go-pantheon/fabrica-util/compress"
 	"github.com/go-pantheon/fabrica-util/errors"
+	"github.com/go-pantheon/janus/app/gate/internal/admission"
 	"github.com/go-pantheon/janus/app/gate/internal/intra/net/tunnels"
 	"github.com/go-pantheon/janus/app/gate/internal/intra/net/tunnels/base"
 	"github.com/go-pantheon/janus/app/gate/internal/pkg/pool"
 	climsg "github.com/go-pantheon/janus/gen/api/client/message"
+	climod "github.com/go-pantheon/janus/gen/api/client/module"
 	clipkt "github.com/go-pantheon/janus/gen/api/client/packet"
 	cliseq "github.com/go-pantheon/janus/gen/api/client/sequence"
 	"google.golang.org/protobuf/proto"
@@ -44,6 +46,9 @@ func (s *Service) Handle(ctx context.Context, ss xnet.Session, th xnet.TunnelMan
 		ss.IncreaseCSIndex()
 	}
 
+	if g := s.routes.Admission; g != nil && !g.Ready() && !base.Heartbeat(p) {
+		return s.unavailable(ctx, ss, th, p)
+	}
 	if p.Compress {
 		p.Data, err = compress.Decompress(p.Data)
 		if err != nil {
@@ -67,6 +72,9 @@ func (s *Service) Handle(ctx context.Context, ss xnet.Session, th xnet.TunnelMan
 	}
 
 	t, err := th.Tunnel(ctx, p.Mod, p.Obj)
+	if errors.Is(err, admission.ErrClosed) {
+		return s.unavailable(ctx, ss, th, p)
+	}
 	if err != nil {
 		return err
 	}
@@ -76,12 +84,33 @@ func (s *Service) Handle(ctx context.Context, ss xnet.Session, th xnet.TunnelMan
 	}
 	msg := t.PacketToTunnelMsg(p)
 	if rejected, ok := msg.(*base.Rejected); ok {
+		if errors.Is(rejected.Err, admission.ErrClosed) {
+			return s.unavailable(ctx, ss, th, p)
+		}
 		if tunnels.TunnelType(tp) == tunnels.RoomTunnelType && errors.Is(rejected.Err, base.ErrRoomBindRejected) {
 			return s.rejectRoom(ctx, ss, th, t, p)
 		}
 		return rejected.Err
 	}
 	return t.Forward(ctx, msg)
+}
+
+// A handler error tears down the entire worker, including any queued replies.
+// Refuse the packet locally without opening or evicting a tunnel.
+func (s *Service) unavailable(ctx context.Context, ss xnet.Session, th xnet.TunnelManager, p *clipkt.Packet) error {
+	w, ok := th.(roomResponder)
+	if !ok {
+		return admission.ErrClosed
+	}
+	data, err := proto.Marshal(&climsg.SCServerUnexpectedErr{Mod: p.Mod, Seq: p.Seq, Msg: "gateway unavailable"})
+	if err != nil {
+		return err
+	}
+	out, err := proto.Marshal(&clipkt.Packet{Mod: int32(climod.ModuleID_System), Seq: int32(cliseq.SystemSeq_ServerUnexpectedErr), Index: p.Index, ConnId: p.ConnId, RouteId: p.RouteId, Data: data})
+	if err != nil {
+		return err
+	}
+	return w.PushGuarded(ctx, out, xnet.WriteGuard{BeforeWrite: func() bool { return s.checkSession(ss) == nil }})
 }
 
 type roomResponder interface {

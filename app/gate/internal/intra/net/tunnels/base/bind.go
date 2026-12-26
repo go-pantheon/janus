@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/go-pantheon/fabrica-net/xnet"
+	"github.com/go-pantheon/janus/app/gate/internal/admission"
 	"github.com/go-pantheon/janus/app/gate/internal/client/routing"
 	"github.com/go-pantheon/janus/app/gate/internal/intra/net/tunnels"
 	bindingv1 "github.com/go-pantheon/janus/gen/api/server/binding/v1"
@@ -66,7 +67,11 @@ func (l *Link) bind(mod, seq int32, list bool) (*binding, error) {
 	defer func() { <-v.gate }()
 	b, err := l.connect(mod, seq, false, v.token.boot)
 	if err == nil {
-		err = l.routes.publish(v, b)
+		if g := l.routes.Admission; g != nil {
+			err = g.Commit(func() error { return l.routes.publish(v, b) })
+		} else {
+			err = l.routes.publish(v, b)
+		}
 	}
 	if err != nil {
 		if b != nil {
@@ -87,6 +92,9 @@ func (l *Link) connect(mod, seq int32, list bool, preferred string) (*binding, e
 		a := &routing.Attempt{Preferred: preferred, Redirect: redirect, Tried: tried}
 		b, err := l.handshake(a, mod, seq, list)
 		if err != nil {
+			if errors.Is(err, admission.ErrClosed) {
+				return nil, err
+			}
 			if l.ctx.Err() != nil {
 				return nil, l.ctx.Err()
 			}
@@ -131,6 +139,9 @@ func (l *Link) connect(mod, seq int32, list bool, preferred string) (*binding, e
 // Retry opening this candidate briefly without sending a single frame.
 func (l *Link) open(ctx context.Context) (grpc.ClientStream, error) {
 	for i := 0; ; i++ {
+		if g := l.routes.Admission; g != nil && !g.Ready() {
+			return nil, admission.ErrClosed
+		}
 		stream, err := l.protocol.Open(ctx)
 		if err == nil || i == 5 || status.Code(err) == codes.InvalidArgument {
 			return stream, err
@@ -150,6 +161,10 @@ func (l *Link) handshake(a *routing.Attempt, mod, seq int32, list bool) (*bindin
 	session := rand.Text()
 	hello := l.protocol.Hello(mod, seq, &bindingv1.Envelope{Bind: true, Uid: l.UID(), Session: session})
 	stream, err := l.open(ctx)
+	// Discovery or a retry may have held Open across the drain boundary.
+	if g := l.routes.Admission; g != nil && !g.Ready() {
+		err = admission.ErrClosed
+	}
 	if err == nil {
 		err = stream.SendMsg(hello)
 	}
@@ -166,7 +181,12 @@ func (l *Link) handshake(a *routing.Attempt, mod, seq int32, list bool) (*bindin
 			}
 		}
 	}
-	if !timer.Stop() || ctx.Err() != nil {
+	stopped := timer.Stop()
+	if g := l.routes.Admission; g != nil && !g.Ready() {
+		cancel()
+		return nil, admission.ErrClosed
+	}
+	if !stopped || ctx.Err() != nil {
 		cancel()
 		return nil, context.DeadlineExceeded
 	}

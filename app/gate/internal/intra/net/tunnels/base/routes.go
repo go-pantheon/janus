@@ -6,12 +6,14 @@ import (
 	"errors"
 	"sync"
 
+	"github.com/go-pantheon/janus/app/gate/internal/admission"
 	bindingv1 "github.com/go-pantheon/janus/gen/api/server/binding/v1"
 )
 
 // Each gateway service owns its own table. Keep live bindings pinned and
 // retain a bounded set of last-known boots for reconnects.
 type Routes struct {
+	Admission   *admission.Gate
 	mu          sync.Mutex
 	entries     map[routeKey]*route
 	connections map[principal]*connections

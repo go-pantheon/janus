@@ -5,6 +5,7 @@ import (
 	"log/slog"
 
 	"github.com/go-pantheon/fabrica-net/xnet"
+	"github.com/go-pantheon/janus/app/gate/internal/admission"
 	"github.com/go-pantheon/janus/app/gate/internal/client/player"
 	"github.com/go-pantheon/janus/app/gate/internal/conf"
 	"github.com/go-pantheon/janus/app/gate/internal/intra/net/tunnels/base"
@@ -14,7 +15,7 @@ import (
 	"github.com/google/wire"
 )
 
-var ProviderSet = wire.NewSet(NewTCPService)
+var ProviderSet = wire.NewSet(NewGatewayService)
 
 var _ xnet.Service = (*Service)(nil)
 
@@ -28,6 +29,15 @@ type Service struct {
 	playerRT     *player.RouteTable
 
 	roomClient roomv1.TunnelServiceClient
+}
+
+// The process graph supplies one admission boundary for all three transports.
+func NewGatewayService(logger *slog.Logger, label *conf.Label, gateRT *router.RouteTable,
+	playerRT *player.RouteTable, playerClient playerv1.TunnelServiceClient,
+	roomClient roomv1.TunnelServiceClient, g *admission.Gate) *Service {
+	s := NewTCPService(logger, label, gateRT, playerRT, playerClient, roomClient)
+	s.routes.Admission = g
+	return s
 }
 
 func NewTCPService(logger *slog.Logger, label *conf.Label,
@@ -50,6 +60,9 @@ func NewTCPService(logger *slog.Logger, label *conf.Label,
 func (s *Service) connected(ctx context.Context, ss xnet.Session) error {
 	if err := ctx.Err(); err != nil {
 		return err
+	}
+	if g := s.routes.Admission; g != nil {
+		return g.Commit(func() error { return s.routes.Connect(ss) })
 	}
 	return s.routes.Connect(ss)
 }
