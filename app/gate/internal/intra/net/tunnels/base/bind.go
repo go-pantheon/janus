@@ -39,6 +39,8 @@ type binding struct {
 	stream   grpc.ClientStream
 	envelope *bindingv1.Envelope
 	list     bool
+
+	detailOrdinal uint64 // last issued on this Session, protected by Link.prepare
 }
 
 func (b *binding) live() bool {

@@ -18,10 +18,20 @@ Janus 维护 TCP、WS 连接和认证会话。客户端只提供业务目标，�
 
 1. Player 建立隧道时立即发 Bind。Room 到第一包才发 Bind，并带上首包的 Mod 和 Seq。握手只传目标和身份，不含业务数据。列表使用零写权，列表与 1 号房互切时等旧回复处理完毕，再建新流绑定。
 2. 每条流使用独立的随机 Session。绑定回复必须匹配 UID、Session 和 Obj。实体写权 T 包含 epoch、bootID 和 activationID，bootID 必须匹配所选实例。仅在业务发送前允许重选，最多尝试三轮绑定，每轮最多两秒。RedirectBoot 只能指向同域内未尝试的候选，禁止循环。
-3. Janus 在异步入队前签发命令。每包、每片各有独立的随机 CommandId 和 15 秒期限。Digest 是清空 Digest 后将内部请求按确定性 protobuf 格式编码所得字节的 SHA-256。原命令只发给签发时的绑定。
+3. Janus 在异步入队前签发 CommandId 和 15 秒期限。普通房间详情使用下述有序 ID，其余每包、每片各用独立的随机 ID。Digest 是清空 Digest 后将内部请求按确定性 protobuf 格式编码所得字节的 SHA-256，覆盖 ID 和期限。原命令只发给签发时的绑定。
 4. 回包核对 T、UID、Session、Obj、命令 ID、请求序号和连接标识。分片用首片身份关联回复。独立推送只允许已知推送类型，命令 ID 为空。同一键同一 UID 重新绑定会取消旧流，换代会取消该键全部旧代流。迟到的关闭事件只能清理自己的绑定。
 
 发送后断流或回复丢失时，结果可能未知。网关不自动重发或给旧命令更换绑定。后续请求重新选路，客户端重连后应先读取详情，再决定是否重新发起操作。切换版本前应在隔离域内排空旧流，旧版无信封请求不能混用。
+
+## 房间详情的命令顺序
+
+只有非列表的 Room 隧道在收到 Room 模块的 RoomDetail 时才可能签发 `rd1:<Session>:<ordinal>`。请求须位于完整消息的起点，FragId、FragCount、FragIndex 必须全为 0。Player、列表、创建、成员操作和分片沿用随机 ID，不消耗读序号。已带信封的内部帧不能重新签发。
+
+每个绑定从 1 开始计数。序号是无前导零的十进制正 uint64，与客户端 Index 和 ConnId 无关。到达上限后再次签发有序读会失败并取消隧道。重新绑定时生成新 Session，读序号重新从 1 开始。列表与 1 号房共用 OID，互切仍须排空并换绑。
+
+同一 Worker 串行读包，`Handle` 在返回前完成签发和入队。`Link.prepare` 保护绑定选择和序号分配。每条隧道通过一个 FIFO 队列和一个发送循环调用 `SendMsg`。并发调用签发接口的返回顺序不能代替入队顺序。Roma 在同一激活内按 UID 和 Session 记录最高读序号，允许跳号，拒绝重复和迟到的读。网关不会把被拒的读改用随机 ID 重发。
+
+升级先部署 Roma，再部署 Janus。旧网关的详情仍占用通用命令窗口。回退先排空新版 Janus 的流，再回退 Roma，避免旧 Room 将有序读逐条计入通用窗口。
 
 ## 换连接时仍在路上的消息
 
@@ -48,6 +58,13 @@ go test -run '^$' -bench BenchmarkBoundPlayerCommand -benchmem ./app/gate/intern
 ```
 
 在工作区根目录运行 `python3 -B verification/ownership/pair/run.py`，通过本机 TCP 和 WS 网关验证重定向、延迟回包、重放和换代。默认使用内存后端，不能证明真实存储故障恢复。
+
+在 Janus 根目录用 Bash 或 Zsh 运行以下测试。Go overlay 将本仓依赖中的 Fabrica 隧道源码映射到测试包，在内存中阻塞首个发送，核对积压的读写顺序及列表切回 1 号房后的新绑定。测试不监听端口。
+
+```sh
+q=./app/gate/internal/intra/net/tunnels/base/testdata/queue
+go test -race -count=1 -overlay=<(printf '{"Replace":{"%s/tunnel.go":"deps/fabrica-net/internal/tunnel.go"}}' "$q") "$q"
+```
 
 客户端封包源为 `api/api-client/packet/packet.proto`。在工作区根目录执行 `python3 -B roma/tools/packet.py --check` 比较两端。使用 `python3 -B roma/tools/packet.py --client janus` 生成客户端协议时，工具在临时目录叠加封包定义，保留应用固定的其他协议。需要同一工作区内的 api、janus 和 roma。避免直接使用旧子模块的封包生成。
 

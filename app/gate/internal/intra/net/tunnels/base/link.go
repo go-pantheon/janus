@@ -6,6 +6,8 @@ import (
 	"crypto/sha256"
 	"errors"
 	"io"
+	"math"
+	"strconv"
 	"sync"
 	"time"
 
@@ -210,6 +212,9 @@ func (l *Link) PacketToTunnelMsg(p xnet.PacketMessage) xnet.TunnelMessage {
 }
 
 func (l *Link) issue(p xnet.PacketMessage) (Frame, error) {
+	if f, ok := p.(Frame); ok && f.GetEnvelope() != nil {
+		return nil, errors.New("cannot reissue a tunnel envelope")
+	}
 	if p.GetObj() != l.OID() {
 		return nil, errors.New("wrong tunnel object")
 	}
@@ -229,9 +234,13 @@ func (l *Link) issue(p xnet.PacketMessage) (Frame, error) {
 	if err != nil {
 		return nil, err
 	}
+	id, err := l.commandID(b, p)
+	if err != nil {
+		return nil, err
+	}
 	t := b.envelope
 	e := &bindingv1.Envelope{Uid: t.Uid, Session: t.Session, Epoch: t.Epoch, BootId: t.BootId, ActivationId: t.ActivationId,
-		CommandId: rand.Text(), DeadlineMs: time.Now().Add(lifetime).UnixMilli()}
+		CommandId: id, DeadlineMs: time.Now().Add(lifetime).UnixMilli()}
 	msg := l.protocol.Request(p, e)
 	// This fresh private frame has no digest until deterministic marshaling finishes.
 	data, err := (proto.MarshalOptions{Deterministic: true}).Marshal(msg)
@@ -254,6 +263,21 @@ func (l *Link) issue(p xnet.PacketMessage) (Frame, error) {
 	}
 	l.pending[e.CommandId] = identity(msg)
 	return msg, nil
+}
+
+// Called under prepare. A frame inside a fragmented request cannot start
+// an ordered read, even if it omits its fragment fields.
+func (l *Link) commandID(b *binding, p xnet.PacketMessage) (string, error) {
+	if l.tunnelType != tunnels.RoomTunnelType || b.list || l.partial != "" ||
+		p.GetMod() != int32(climod.ModuleID_Room) || p.GetSeq() != int32(cliseq.RoomSeq_RoomDetail) ||
+		p.GetFragId() != 0 || p.GetFragCount() != 0 || p.GetFragIndex() != 0 {
+		return rand.Text(), nil
+	}
+	if b.detailOrdinal == math.MaxUint64 {
+		return "", errors.New("room detail ordinal exhausted")
+	}
+	b.detailOrdinal++
+	return "rd1:" + b.envelope.Session + ":" + strconv.FormatUint(b.detailOrdinal, 10), nil
 }
 
 func identity(m xnet.TunnelMessage) command {
