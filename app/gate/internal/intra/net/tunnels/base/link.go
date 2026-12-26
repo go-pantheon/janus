@@ -67,12 +67,12 @@ func (l *Link) StartPlayer() error {
 	return err
 }
 
-// Idle reports a fully detached Room link for eviction by the same worker
+// Idle reports a detached or terminated Room link for eviction by the same worker
 // between requests. A first bind or a mode switch is not an idle link.
 func (l *Link) Idle() bool {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	return l.tunnelType == tunnels.RoomTunnelType && l.detached && l.current == nil && l.empty()
+	return l.tunnelType == tunnels.RoomTunnelType && (l.ctx.Err() != nil || l.detached && l.current == nil && l.empty())
 }
 
 // OID 1 is shared by the read-only list and room 1 in Fabrica. Finish

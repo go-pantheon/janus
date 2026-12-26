@@ -132,3 +132,12 @@ func BenchmarkWarmRoomReply(b *testing.B) {
 		}
 	}
 }
+
+func TestFailedRoomStreamCanBeEvicted(t *testing.T) {
+	t.Parallel()
+	link := openRoom(t, t.Context(), new(base.Routes), 17, 1)
+	require.True(t, roundTrip(t, link, 1).BeforeWrite())
+	require.False(t, link.Idle())
+	require.NoError(t, link.OnStop(t.Context(), context.Canceled))
+	require.True(t, link.Idle())
+}
