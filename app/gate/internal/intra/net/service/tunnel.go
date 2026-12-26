@@ -103,6 +103,11 @@ type sessionTunnel struct {
 	release context.CancelFunc
 }
 
+func (t *sessionTunnel) Idle() bool {
+	link, ok := t.GuardedAppTunnel.(interface{ Idle() bool })
+	return ok && link.Idle()
+}
+
 // A cached Room link may still be waiting for its first packet (including
 // a list request, which does not pass through Routes.publish).
 func (t *sessionTunnel) PacketToTunnelMsg(p xnet.PacketMessage) xnet.TunnelMessage {

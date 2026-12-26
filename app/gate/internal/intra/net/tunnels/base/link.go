@@ -19,6 +19,10 @@ import (
 
 const lifetime = 15 * time.Second
 
+// Keep a warm stream for one command lifetime. Roma starts its own idle
+// countdown only after the last gateway stream has unbound.
+const roomIdle = lifetime
+
 type Link struct {
 	pushIndex int32
 	*BaseTunnel
@@ -34,6 +38,11 @@ type Link struct {
 	current  *binding
 	ready    chan struct{}
 	drained  chan struct{}
+	sending  int
+	partial  string
+	detached bool
+	idle     *time.Timer
+	idleAt   time.Time
 	queued   int
 	flushed  chan struct{}
 	received Frame
@@ -58,35 +67,50 @@ func (l *Link) StartPlayer() error {
 	return err
 }
 
+// Idle reports a fully detached Room link for eviction by the same worker
+// between requests. A first bind or a mode switch is not an idle link.
+func (l *Link) Idle() bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.tunnelType == tunnels.RoomTunnelType && l.detached && l.current == nil && l.empty()
+}
+
 // OID 1 is shared by the read-only list and room 1 in Fabrica. Finish
 // outstanding replies before changing modes, then use a fresh stream.
 func (l *Link) ensure(mod, seq int32, list bool) (*binding, error) {
 	l.mu.Lock()
+	l.detached = false
 	prev := l.current
-	if prev != nil && prev.list != list && (len(l.pending) != 0 || l.received != nil) {
-		l.drained = make(chan struct{})
-	}
-	drained := l.drained
-	l.mu.Unlock()
 	if prev != nil && prev.list == list {
+		l.mu.Unlock()
 		if !prev.live() {
 			return nil, errors.New("retired tunnel")
 		}
 		return prev, nil
 	}
-	if drained != nil {
-		select {
-		case <-prev.ctx.Done():
-			return nil, prev.ctx.Err()
-		case <-time.After(lifetime):
-			return nil, errors.New("room switch timed out")
-		case <-drained:
-		}
-	}
 	if prev != nil {
-		if err := l.waitQueued(prev); err != nil {
-			return nil, err
+		timer := time.NewTimer(lifetime)
+		defer timer.Stop()
+		for !l.empty() {
+			l.drained = make(chan struct{})
+			drained := l.drained
+			l.mu.Unlock()
+			select {
+			case <-prev.ctx.Done():
+				return nil, prev.ctx.Err()
+			case <-timer.C:
+				return nil, errors.New("room switch timed out")
+			case <-drained:
+			}
+			l.mu.Lock()
 		}
+		// Detach under the same lock as acceptance. A late RecvMsg cannot
+		// enqueue an old push or cancel the replacement during its handshake.
+		l.unbind()
+	}
+	l.mu.Unlock()
+	if err := l.ctx.Err(); err != nil {
+		return nil, err
 	}
 	b, err := l.bind(mod, seq, list)
 	if err != nil {
@@ -95,13 +119,76 @@ func (l *Link) ensure(mod, seq int32, list bool) (*binding, error) {
 	l.mu.Lock()
 	l.current = b
 	l.pushIndex = 0
-	if prev == nil {
-		close(l.ready)
-	} else {
-		prev.cancel()
-	}
+	close(l.ready)
 	l.mu.Unlock()
 	return b, nil
+}
+
+// Called with mu held. A continuation fragment leaves pending before SendMsg
+// returns, and may be the last outstanding work after an early error reply.
+func (l *Link) empty() bool {
+	return len(l.pending) == 0 && l.sending == 0 && l.received == nil && l.queued == 0
+}
+
+func (l *Link) unbind() {
+	b := l.current
+	l.current = nil
+	l.ready = make(chan struct{})
+	l.partial = ""
+	if l.idle != nil {
+		l.idle.Stop()
+		l.idle = nil
+	}
+	b.cancel()
+}
+
+func (l *Link) progress(b *binding) {
+	if l.tunnelType != tunnels.RoomTunnelType || l.current != b {
+		return
+	}
+	if l.empty() {
+		if l.drained != nil {
+			close(l.drained)
+			l.drained = nil
+		}
+	} else if !l.incomplete() {
+		return
+	}
+	l.idleAt = time.Now().Add(roomIdle)
+	if l.idle == nil {
+		l.idle = time.AfterFunc(roomIdle, func() { l.expire(b) })
+	}
+}
+
+// A missing final fragment cannot produce a reply after the first fragment's
+// deadline. Never expire a complete request, an unsent frame or a queued reply.
+func (l *Link) incomplete() bool {
+	return l.partial != "" && len(l.pending) == 1 && l.pending[l.partial].sent &&
+		l.sending == 0 && l.received == nil && l.queued == 0
+}
+
+func (l *Link) expire(b *binding) {
+	// Serialize with the entire interval from choosing a binding to recording
+	// the issued command. The receive loop can still drain during a switch.
+	l.prepare.Lock()
+	defer l.prepare.Unlock()
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.current != b || l.idle == nil || !b.live() {
+		return
+	}
+	if delay := time.Until(l.idleAt); delay > 0 {
+		l.idle.Reset(delay)
+		return
+	}
+	l.idle = nil
+	if l.incomplete() {
+		delete(l.pending, l.partial)
+	}
+	if l.empty() {
+		l.unbind()
+		l.detached = true
+	}
 }
 
 // PacketToTunnelMsg cannot return an error in Fabrica. Handle checks this
@@ -130,6 +217,14 @@ func (l *Link) issue(p xnet.PacketMessage) (Frame, error) {
 	if list && l.OID() != 1 {
 		return nil, errors.New("wrong room list object")
 	}
+	if l.tunnelType == tunnels.RoomTunnelType && p.GetFragIndex() != 0 {
+		l.mu.Lock()
+		orphan := l.current == nil || l.current.list != list || l.partial == ""
+		l.mu.Unlock()
+		if orphan {
+			return nil, errors.New("room fragment without its original stream")
+		}
+	}
 	b, err := l.ensure(p.GetMod(), p.GetSeq(), list)
 	if err != nil {
 		return nil, err
@@ -149,6 +244,13 @@ func (l *Link) issue(p xnet.PacketMessage) (Frame, error) {
 	defer l.mu.Unlock()
 	if len(l.pending) >= 1024 {
 		return nil, errors.New("tunnel response backlog full")
+	}
+	if l.tunnelType == tunnels.RoomTunnelType && p.GetFragCount() > 1 {
+		if p.GetFragIndex() == 0 {
+			l.partial = e.CommandId
+		} else if p.GetFragIndex() == p.GetFragCount()-1 {
+			l.partial = ""
+		}
 	}
 	l.pending[e.CommandId] = identity(msg)
 	return msg, nil
@@ -171,12 +273,18 @@ func (l *Link) CSHandle(msg xnet.TunnelMessage) error {
 		l.cancel()
 		return errors.New("unissued or expired tunnel command")
 	}
+	l.sending++
 	l.mu.Unlock()
-	if err := b.stream.SendMsg(f); err != nil {
+	err := b.stream.SendMsg(f)
+	l.mu.Lock()
+	l.sending--
+	if err != nil {
 		l.cancel()
-		return err
+	} else {
+		l.progress(b)
 	}
-	return nil
+	l.mu.Unlock()
+	return err
 }
 
 func (l *Link) markSent(f Frame) bool {
@@ -198,15 +306,18 @@ func (l *Link) markSent(f Frame) bool {
 }
 
 func (l *Link) SCHandle() (xnet.TunnelMessage, error) {
-	select {
-	case <-l.ctx.Done():
-		return nil, l.ctx.Err()
-	case <-l.ready:
-	}
 	for {
 		l.mu.Lock()
-		b := l.current
+		b, ready := l.current, l.ready
 		l.mu.Unlock()
+		if b == nil {
+			select {
+			case <-l.ctx.Done():
+				return nil, l.ctx.Err()
+			case <-ready:
+				continue
+			}
+		}
 		out := l.protocol.Response()
 		err := b.stream.RecvMsg(out)
 		if errors.Is(err, io.EOF) {
@@ -223,14 +334,13 @@ func (l *Link) SCHandle() (xnet.TunnelMessage, error) {
 		if err == nil && (!b.matches(out) || out.GetObj() != l.OID() || !l.accept(out)) {
 			err = errors.New("unexpected tunnel response")
 		}
-		if err == nil {
-			l.received = out
-		}
-		l.mu.Unlock()
 		if err != nil {
 			l.cancel()
+			l.mu.Unlock()
 			return nil, err
 		}
+		l.received = out
+		l.mu.Unlock()
 		return out, nil
 	}
 }
@@ -283,10 +393,6 @@ func (l *Link) TunnelMsgToGuardedPack(ctx context.Context, msg xnet.TunnelMessag
 	}
 	l.queued++
 	l.received = nil
-	if l.drained != nil && len(l.pending) == 0 {
-		close(l.drained)
-		l.drained = nil
-	}
 	return pack, xnet.WriteGuard{Retired: b.ctx.Done(), BeforeWrite: func() bool {
 		l.mu.Lock()
 		defer l.mu.Unlock()
@@ -295,6 +401,7 @@ func (l *Link) TunnelMsgToGuardedPack(ctx context.Context, msg xnet.TunnelMessag
 			close(l.flushed)
 			l.flushed = nil
 		}
+		l.progress(b)
 		return l.current == b && b.live()
 	}}, nil
 }
@@ -343,5 +450,11 @@ func isPush(out Frame, kind tunnels.TunnelType) bool {
 
 func (l *Link) OnStop(context.Context, error) error {
 	l.cancel()
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.idle != nil {
+		l.idle.Stop()
+		l.idle = nil
+	}
 	return nil
 }

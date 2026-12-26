@@ -50,3 +50,9 @@ go test -run '^$' -bench BenchmarkBoundPlayerCommand -benchmem ./app/gate/intern
 在工作区根目录运行 `python3 -B verification/ownership/pair/run.py`，通过本机 TCP 和 WS 网关验证重定向、延迟回包、重放和换代。默认使用内存后端，不能证明真实存储故障恢复。
 
 客户端封包源为 `api/api-client/packet/packet.proto`。在工作区根目录执行 `python3 -B roma/tools/packet.py --check` 比较两端。使用 `python3 -B roma/tools/packet.py --client janus` 生成客户端协议时，工具在临时目录叠加封包定义，保留应用固定的其他协议。需要同一工作区内的 api、janus 和 roma。避免直接使用旧子模块的封包生成。
+
+## 在线跨房与回收
+
+房间隧道连续空闲 15 秒后释放流。签发、发送、回复和写队列等待期间不解绑。未完成的分片过期后丢弃，后续业务重新绑定。切换列表和 1 号房间时先完成排空，再在同一把锁内移除旧流。普通同房请求复用流，不因每条命令重新建立连接。
+
+每个 Worker 每创建 32 条隧道清理一次已经解绑的外层对象。只在串行读循环的请求间隙进行，清理时保留仍在处理的对象。最后一次清理到断线之间仍可保留缓存。Roma 在所有引用释放后另有 30 秒空闲期，单实例最多激活 4096 个房间。该上限约束并发驻留量，短时间内大量访问新房仍需容量规划和分流。
