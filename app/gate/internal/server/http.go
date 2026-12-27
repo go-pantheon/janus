@@ -13,21 +13,26 @@ import (
 	"github.com/go-pantheon/fabrica-net/http/protohttp"
 	"github.com/go-pantheon/janus/app/gate/internal/admission"
 	"github.com/go-pantheon/janus/app/gate/internal/conf"
+	"github.com/go-pantheon/janus/app/gate/internal/pkg/slimetric"
 	pushv1 "github.com/go-pantheon/janus/gen/api/server/gate/service/push/v1"
 )
+
+func httpMiddlewareChain(logger *slog.Logger, rec *slimetric.Recorder) middleware.Middleware {
+	return middleware.Chain(
+		rec.Middleware(),
+		recovery.Recovery(recovery.WithLogger(logger)),
+		metadata.Server(),
+		tracing.Server(),
+		metrics.Server(),
+		logging.Server(logger),
+	)
+}
 
 func NewHTTPServer(c *conf.Server, logger *slog.Logger, ps pushv1.PushServiceServer, g *admission.Gate) *http.Server {
 	var opts = []http.ServerOption{
 		protohttp.JSON,
 		http.Filter(httpFilter(g)),
-		http.Middleware(
-			middleware.Chain(
-				recovery.Recovery(recovery.WithLogger(logger)),
-				metadata.Server(),
-				tracing.Server(),
-				metrics.Server(),
-				logging.Server(logger),
-			)),
+		http.Middleware(httpMiddlewareChain(logger, slimetric.Default())),
 	}
 
 	if c.Http.Network != "" {

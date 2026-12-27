@@ -1,0 +1,283 @@
+package service
+
+import (
+	"context"
+	"errors"
+	"log/slog"
+	"testing"
+
+	"github.com/go-pantheon/fabrica-net/xnet"
+	"github.com/go-pantheon/fabrica-util/xsync"
+	"github.com/go-pantheon/janus/app/gate/internal/admission"
+	"github.com/go-pantheon/janus/app/gate/internal/intra/net/tunnels"
+	"github.com/go-pantheon/janus/app/gate/internal/intra/net/tunnels/base"
+	"github.com/go-pantheon/janus/app/gate/internal/pkg/slimetric"
+	msg "github.com/go-pantheon/janus/gen/api/client/message"
+	mod "github.com/go-pantheon/janus/gen/api/client/module"
+	pkt "github.com/go-pantheon/janus/gen/api/client/packet"
+	seq "github.com/go-pantheon/janus/gen/api/client/sequence"
+	"github.com/prometheus/client_golang/prometheus"
+	dto "github.com/prometheus/client_model/go"
+	"github.com/stretchr/testify/require"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/proto"
+)
+
+type metricsForwardTunnel struct {
+	xsync.Stoppable
+	xnet.AppTunnel
+	tp         int32
+	oid        int64
+	uid        int64
+	color      string
+	forwardErr error
+	rejected   error
+}
+
+func (t *metricsForwardTunnel) Type() int32   { return t.tp }
+func (t *metricsForwardTunnel) OID() int64    { return t.oid }
+func (t *metricsForwardTunnel) UID() int64    { return t.uid }
+func (t *metricsForwardTunnel) Color() string { return t.color }
+func (t *metricsForwardTunnel) PacketToTunnelMsg(p xnet.PacketMessage) xnet.TunnelMessage {
+	if t.rejected != nil {
+		return &base.Rejected{Err: t.rejected}
+	}
+	return p.(*pkt.Packet)
+}
+func (t *metricsForwardTunnel) Forward(context.Context, xnet.TunnelMessage) error {
+	return t.forwardErr
+}
+
+type metricsWorker struct {
+	routeWorker
+	tunnel  xnet.Tunnel
+	tunErr  error
+	out     []xnet.Pack
+	pushErr error
+}
+
+func (w *metricsWorker) Tunnel(context.Context, int32, int64) (xnet.Tunnel, error) {
+	if w.tunErr != nil {
+		return nil, w.tunErr
+	}
+	return w.tunnel, nil
+}
+func (w *metricsWorker) ForgetTunnel(xnet.Tunnel) {}
+func (w *metricsWorker) PushGuarded(_ context.Context, data xnet.Pack, _ xnet.WriteGuard) error {
+	w.out = append(w.out, data)
+	return w.pushErr
+}
+
+func metricCount(t *testing.T, reg *prometheus.Registry, family string, want map[string]string) float64 {
+	t.Helper()
+	fams, err := reg.Gather()
+	require.NoError(t, err)
+	for _, f := range fams {
+		if f.GetName() != family {
+			continue
+		}
+		var sum float64
+		for _, m := range f.GetMetric() {
+			if matchLabels(m, want) {
+				if f.GetType() == dto.MetricType_HISTOGRAM {
+					sum += float64(m.GetHistogram().GetSampleCount())
+				} else {
+					sum += m.GetCounter().GetValue()
+				}
+			}
+		}
+		return sum
+	}
+	return 0
+}
+
+func matchLabels(m *dto.Metric, want map[string]string) bool {
+	got := make(map[string]string, len(m.GetLabel()))
+	for _, lp := range m.GetLabel() {
+		got[lp.GetName()] = lp.GetValue()
+	}
+	for k, v := range want {
+		if got[k] != v {
+			return false
+		}
+	}
+	return true
+}
+
+func assertStrictConservation(t *testing.T, reg *prometheus.Registry) {
+	t.Helper()
+	reqAll := metricCount(t, reg, "pantheon_service_requests_total", nil)
+	reqRej := metricCount(t, reg, "pantheon_service_requests_total", map[string]string{"outcome": "rejected"})
+	reqErr := metricCount(t, reg, "pantheon_service_requests_total", map[string]string{"outcome": "error"})
+	durAll := metricCount(t, reg, "pantheon_service_request_duration_seconds", nil)
+	rejAll := metricCount(t, reg, "pantheon_service_rejections_total", nil)
+	errAll := metricCount(t, reg, "pantheon_service_errors_total", nil)
+	require.Equal(t, reqAll, durAll, "duration count must equal requests total")
+	require.Equal(t, reqRej, rejAll, "rejections total must equal requests{outcome=rejected}")
+	require.Equal(t, reqErr, errAll, "errors total must equal requests{outcome=error}")
+}
+
+func newMetricsService(t *testing.T) (*Service, *prometheus.Registry, xnet.Session) {
+	t.Helper()
+	reg := prometheus.NewRegistry()
+	rec := slimetric.NewRecorder(reg)
+	svc := &Service{routes: base.NewGatewayRoutes(), logger: slog.Default()}
+	svc.SetRecorder(rec)
+	ss := svc.routes.Authenticated(t.Context(), xnet.NewSession(1001, "blue", 1))
+	require.NoError(t, svc.OnConnected(t.Context(), ss))
+	return svc, reg, ss
+}
+
+func mustMarshalPacket(t *testing.T, p *pkt.Packet) xnet.Pack {
+	t.Helper()
+	raw, err := proto.Marshal(p)
+	require.NoError(t, err)
+	return raw
+}
+
+func TestHandleMetricsNormalForwardAndContinuationZeroCount(t *testing.T) {
+	t.Parallel()
+	svc, reg, ss := newMetricsService(t)
+	ft := &metricsForwardTunnel{tp: int32(tunnels.RoomTunnelType), oid: 77, uid: 1001, color: "blue"}
+	w := &metricsWorker{tunnel: ft}
+
+	// 3-fragment room request: only FragIndex==0 counts; continuation fragments 1 & 2 never count (success or error).
+	for i := int32(0); i < 3; i++ {
+		raw := mustMarshalPacket(t, &pkt.Packet{
+			Mod: int32(mod.ModuleID_Room), Seq: int32(seq.RoomSeq_RoomDetail),
+			RouteId: 77, FragId: 9, FragCount: 3, FragIndex: i, Data: []byte("chunk"),
+		})
+		require.NoError(t, svc.Handle(t.Context(), ss, w, raw))
+	}
+
+	// Continuation fragment failing on Forward must ALSO not count as request, error, or duration.
+	ft.forwardErr = errors.New("broken stream on continuation")
+	badCont := mustMarshalPacket(t, &pkt.Packet{
+		Mod: int32(mod.ModuleID_Room), Seq: int32(seq.RoomSeq_RoomDetail),
+		RouteId: 77, FragId: 10, FragCount: 2, FragIndex: 1, Data: []byte("chunk"),
+	})
+	require.Error(t, svc.Handle(t.Context(), ss, w, badCont))
+
+	// Heartbeat packet counts as op=heartbeat.
+	ft.forwardErr = nil
+	ft.tp = int32(tunnels.PlayerTunnelType)
+	ft.oid = 1001
+	hb := mustMarshalPacket(t, &pkt.Packet{
+		Mod: int32(mod.ModuleID_System), Seq: int32(seq.SystemSeq_Heartbeat),
+	})
+	require.NoError(t, svc.Handle(t.Context(), ss, w, hb))
+
+	require.Equal(t, float64(1), metricCount(t, reg, "pantheon_service_requests_total", map[string]string{"op": "room_forward", "outcome": "ok"}))
+	require.Equal(t, float64(1), metricCount(t, reg, "pantheon_service_requests_total", map[string]string{"op": "heartbeat", "outcome": "ok"}))
+	require.Equal(t, float64(0), metricCount(t, reg, "pantheon_service_errors_total", nil))
+	assertStrictConservation(t, reg)
+}
+
+func TestHandleMetricsUnavailableAndRoomBindRejectedWithNilErr(t *testing.T) {
+	t.Parallel()
+	svc, reg, ss := newMetricsService(t)
+	g := admission.New() // not ready -> !g.Ready() triggers s.unavailable returning nil
+	svc.routes.Admission = g
+	w := &metricsWorker{}
+
+	body, err := proto.Marshal(&msg.CSRoomDetail{RoomId: 77})
+	require.NoError(t, err)
+	detail := mustMarshalPacket(t, &pkt.Packet{
+		Mod: int32(mod.ModuleID_Room), Seq: int32(seq.RoomSeq_RoomDetail),
+		RouteId: 77, Data: body,
+	})
+	require.NoError(t, svc.Handle(t.Context(), ss, w, detail))
+	require.Equal(t, float64(1), metricCount(t, reg, "pantheon_service_requests_total", map[string]string{"op": "room_forward", "outcome": "rejected"}))
+	require.Equal(t, float64(1), metricCount(t, reg, "pantheon_service_rejections_total", map[string]string{"reason": "admission_closed"}))
+	require.Equal(t, float64(0), metricCount(t, reg, "pantheon_service_requests_total", map[string]string{"outcome": "ok"}))
+
+	// Now make gate ready and trigger 3-fragment rejectRoom + finishRefusal (err == nil).
+	for _, c := range []admission.Check{admission.Registration, admission.Player, admission.Room} {
+		g.Report(c, true)
+	}
+	ft := &metricsForwardTunnel{
+		tp: int32(tunnels.RoomTunnelType), oid: 77, uid: 1001, color: "blue",
+		rejected: base.ErrRoomBindRejected,
+	}
+	w.tunnel = ft
+
+	// Fragment 0 triggers rejectRoom (returns nil) -> counts 1 room_bind_rejected.
+	// Fragments 1 and 2 hit finishRefusal (returns nil) -> zero additional counts!
+	part0 := body[:len(body)/2]
+	part1 := body[len(body)/2:]
+	if len(part0) == 0 {
+		part0, part1 = body, []byte{}
+	}
+	frag0 := mustMarshalPacket(t, &pkt.Packet{
+		Mod: int32(mod.ModuleID_Room), Seq: int32(seq.RoomSeq_RoomDetail),
+		RouteId: 77, Index: 1, FragId: 5, FragCount: 2, FragIndex: 0, Data: part0,
+	})
+	frag1 := mustMarshalPacket(t, &pkt.Packet{
+		Mod: int32(mod.ModuleID_Room), Seq: int32(seq.RoomSeq_RoomDetail),
+		RouteId: 77, Index: 2, FragId: 5, FragCount: 2, FragIndex: 1, Data: part1,
+	})
+	require.NoError(t, svc.Handle(t.Context(), ss, w, frag0))
+	if len(part1) > 0 {
+		require.NoError(t, svc.Handle(t.Context(), ss, w, frag1))
+	} else {
+		// Force invalid continuation failure in finishRefusal -> must NOT add request or error count.
+		badFrag1 := mustMarshalPacket(t, &pkt.Packet{
+			Mod: int32(mod.ModuleID_Room), Seq: int32(seq.RoomSeq_RoomDetail),
+			RouteId: 77, Index: 99, FragId: 5, FragCount: 2, FragIndex: 1, Data: []byte{1},
+		})
+		require.Error(t, svc.Handle(t.Context(), ss, w, badFrag1))
+	}
+
+	require.Equal(t, float64(2), metricCount(t, reg, "pantheon_service_requests_total", map[string]string{"op": "room_forward", "outcome": "rejected"}))
+	require.Equal(t, float64(1), metricCount(t, reg, "pantheon_service_rejections_total", map[string]string{"reason": "room_bind_rejected"}))
+	require.Equal(t, float64(0), metricCount(t, reg, "pantheon_service_errors_total", nil))
+	assertStrictConservation(t, reg)
+}
+
+func TestHandleMetricsErrorsInvalidPacketAndLifecycleExcluded(t *testing.T) {
+	t.Parallel()
+	svc, reg, ss := newMetricsService(t)
+	w := &metricsWorker{tunErr: status.Error(codes.DeadlineExceeded, "slow")}
+
+	// Invalid protobuf bytes -> rejected/invalid_packet.
+	require.Error(t, svc.Handle(t.Context(), ss, w, []byte{0xff, 0xff, 0xff}))
+
+	// Valid packet hitting Tunnel timeout -> error/timeout.
+	hb := mustMarshalPacket(t, &pkt.Packet{Mod: int32(mod.ModuleID_System), Seq: int32(seq.SystemSeq_Heartbeat)})
+	require.Error(t, svc.Handle(t.Context(), ss, w, hb))
+
+	// OnDisconnect must NOT count as a request.
+	require.NoError(t, svc.OnDisconnect(t.Context(), ss))
+
+	require.Equal(t, float64(1), metricCount(t, reg, "pantheon_service_rejections_total", map[string]string{"reason": "invalid_packet"}))
+	require.Equal(t, float64(1), metricCount(t, reg, "pantheon_service_errors_total", map[string]string{"op": "heartbeat", "error_class": "timeout"}))
+	assertStrictConservation(t, reg)
+}
+
+func TestHandleMetricsTunnelMismatchRejectedClosedAndForwardErr(t *testing.T) {
+	t.Parallel()
+	svc, reg, ss := newMetricsService(t)
+	hb := mustMarshalPacket(t, &pkt.Packet{Mod: int32(mod.ModuleID_System), Seq: int32(seq.SystemSeq_Heartbeat)})
+
+	// 1. Tunnel returns admission.ErrClosed -> unavailable (nil) -> admission_closed
+	w := &metricsWorker{tunErr: admission.ErrClosed}
+	require.NoError(t, svc.Handle(t.Context(), ss, w, hb))
+
+	// 2. Cached tunnel identity mismatch -> internal error
+	w = &metricsWorker{tunnel: &metricsForwardTunnel{tp: int32(tunnels.PlayerTunnelType), oid: 9999, uid: 1001, color: "blue"}}
+	require.Error(t, svc.Handle(t.Context(), ss, w, hb))
+
+	// 3. PacketToTunnelMsg returns Rejected{admission.ErrClosed} -> admission_closed
+	w = &metricsWorker{tunnel: &metricsForwardTunnel{tp: int32(tunnels.PlayerTunnelType), oid: 1001, uid: 1001, color: "blue", rejected: admission.ErrClosed}}
+	require.NoError(t, svc.Handle(t.Context(), ss, w, hb))
+
+	// 4. Forward returns unavailable error on initial packet -> error/unavailable
+	w = &metricsWorker{tunnel: &metricsForwardTunnel{tp: int32(tunnels.PlayerTunnelType), oid: 1001, uid: 1001, color: "blue", forwardErr: status.Error(codes.Unavailable, "down")}}
+	require.Error(t, svc.Handle(t.Context(), ss, w, hb))
+
+	require.Equal(t, float64(2), metricCount(t, reg, "pantheon_service_rejections_total", map[string]string{"reason": "admission_closed"}))
+	require.Equal(t, float64(1), metricCount(t, reg, "pantheon_service_errors_total", map[string]string{"op": "heartbeat", "error_class": "internal"}))
+	require.Equal(t, float64(1), metricCount(t, reg, "pantheon_service_errors_total", map[string]string{"op": "heartbeat", "error_class": "unavailable"}))
+	assertStrictConservation(t, reg)
+}

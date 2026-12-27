@@ -13,6 +13,7 @@ import (
 	"github.com/go-pantheon/janus/app/gate/internal/intra/net/tunnels"
 	"github.com/go-pantheon/janus/app/gate/internal/intra/net/tunnels/base"
 	"github.com/go-pantheon/janus/app/gate/internal/pkg/pool"
+	"github.com/go-pantheon/janus/app/gate/internal/pkg/slimetric"
 	climsg "github.com/go-pantheon/janus/gen/api/client/message"
 	climod "github.com/go-pantheon/janus/gen/api/client/module"
 	clipkt "github.com/go-pantheon/janus/gen/api/client/packet"
@@ -20,16 +21,66 @@ import (
 	"google.golang.org/protobuf/proto"
 )
 
+func packetOp(tp int32, p *clipkt.Packet) slimetric.Op {
+	if base.Heartbeat(p) {
+		return slimetric.OpHeartbeat
+	}
+	if tunnels.TunnelType(tp) == tunnels.RoomTunnelType {
+		return slimetric.OpRoomForward
+	}
+	return slimetric.OpPlayerForward
+}
+
+func recordReject(rec *slimetric.Recorder, cont bool, op slimetric.Op, reason slimetric.Reason, start time.Time) {
+	if !cont {
+		rec.RecordRejected(op, reason, time.Since(start))
+	}
+}
+
+func recordErr(rec *slimetric.Recorder, cont bool, op slimetric.Op, cls slimetric.ErrorClass, start time.Time) {
+	if !cont {
+		rec.RecordError(op, cls, time.Since(start))
+	}
+}
+
+func recordRefusal(rec *slimetric.Recorder, cont bool, op slimetric.Op, reason slimetric.Reason, err error, start time.Time) {
+	if cont {
+		return
+	}
+	if err == nil {
+		rec.RecordRejected(op, reason, time.Since(start))
+		return
+	}
+	cls := slimetric.ErrorUnavailable
+	if reason == slimetric.ReasonRoomBindRejected {
+		cls = slimetric.ClassifyError(err)
+	}
+	rec.RecordError(op, cls, time.Since(start))
+}
+
 func (s *Service) Handle(ctx context.Context, ss xnet.Session, th xnet.TunnelManager, in xnet.Pack) (err error) {
+	start := time.Now()
+	rec := s.recorder()
 	if err := s.checkSession(ss); err != nil {
+		// Distinguish admission closure from inactive/unauthenticated session failures.
+		reason := slimetric.ReasonOther
+		if errors.Is(err, admission.ErrClosed) {
+			reason = slimetric.ReasonAdmissionClosed
+		}
+		rec.RecordRejected(slimetric.OpOther, reason, time.Since(start))
 		return err
 	}
 	p := pool.GetPacket()
 	defer pool.PutPacket(p)
 
 	if err = proto.Unmarshal(in, p); err != nil {
+		rec.RecordRejected(slimetric.OpOther, slimetric.ReasonInvalidPacket, time.Since(start))
 		return errors.Wrap(err, "packet unmarshal failed")
 	}
+
+	// Continuation fragments never count as logical requests, errors, or duration
+	// regardless of success or failure; only the initial fragment is observed here.
+	cont := p.FragId != 0 && p.FragIndex > 0
 
 	defer func() {
 		if err != nil {
@@ -37,62 +88,111 @@ func (s *Service) Handle(ctx context.Context, ss xnet.Session, th xnet.TunnelMan
 		}
 	}()
 
+	if err = decodePacket(ss, p); err != nil {
+		recordReject(rec, cont, slimetric.OpOther, slimetric.ReasonInvalidPacket, start)
+		return err
+	}
+
+	tp, _, err := s.TunnelType(p.Mod)
+	if err != nil {
+		recordReject(rec, cont, slimetric.OpOther, slimetric.ReasonInvalidPacket, start)
+		return err
+	}
+
+	op := packetOp(tp, p)
+	p.Obj, err = packetOID(tp, ss.UID(), p)
+	if err != nil {
+		recordReject(rec, cont, op, slimetric.ReasonInvalidPacket, start)
+		return err
+	}
+
+	return s.dispatchPacket(ctx, ss, th, p, tp, op, cont, start)
+}
+
+func decodePacket(ss xnet.Session, p *clipkt.Packet) error {
 	if ss.IsCrypto() {
 		index := ss.CSIndex()
 		if index != p.Index {
 			return errors.Errorf("csindex validation failed. want=%d give=%d", index, p.Index)
 		}
-
 		ss.IncreaseCSIndex()
 	}
-
 	if p.Compress {
+		var err error
 		p.Data, err = compress.Decompress(p.Data)
 		if err != nil {
 			return err
 		}
 	}
+	return nil
+}
 
-	tp, _, err := s.TunnelType(p.Mod)
-	if err != nil {
-		return err
-	}
-
-	p.Obj, err = packetOID(tp, ss.UID(), p)
-	if err != nil {
-		return err
-	}
+func (s *Service) dispatchPacket(
+	ctx context.Context, ss xnet.Session, th xnet.TunnelManager,
+	p *clipkt.Packet, tp int32, op slimetric.Op, cont bool, start time.Time,
+) error {
+	rec := s.recorder()
 	if g := s.routes.Admission; g != nil && !g.Ready() && !base.Heartbeat(p) {
-		return s.unavailable(ctx, ss, th, p)
+		err := s.unavailable(ctx, ss, th, p)
+		recordRefusal(rec, cont, op, slimetric.ReasonAdmissionClosed, err, start)
+		return err
 	}
 	if tunnels.TunnelType(tp) == tunnels.RoomTunnelType {
 		if partial, ok := refusedRooms.Load(ss); ok {
+			// Continuation of an already-counted refused multi-fragment room request.
 			return s.finishRefusal(ctx, ss, partial.(*refusedRoom), p)
 		}
 	}
 
 	t, err := th.Tunnel(ctx, p.Mod, p.Obj)
 	if errors.Is(err, admission.ErrClosed) {
-		return s.unavailable(ctx, ss, th, p)
+		err = s.unavailable(ctx, ss, th, p)
+		recordRefusal(rec, cont, op, slimetric.ReasonAdmissionClosed, err, start)
+		return err
 	}
 	if err != nil {
+		recordErr(rec, cont, op, slimetric.ClassifyError(err), start)
 		return err
 	}
 
 	if bound, ok := t.(xnet.AppBaseTunnel); ok && (bound.Type() != tp || bound.OID() != p.Obj || bound.UID() != ss.UID() || bound.Color() != ss.Color()) {
+		recordErr(rec, cont, op, slimetric.ErrorInternal, start)
 		return errors.New("cached tunnel does not match session and route")
 	}
+
 	msg := t.PacketToTunnelMsg(p)
 	if rejected, ok := msg.(*base.Rejected); ok {
-		if errors.Is(rejected.Err, admission.ErrClosed) {
-			return s.unavailable(ctx, ss, th, p)
-		}
-		if tunnels.TunnelType(tp) == tunnels.RoomTunnelType && errors.Is(rejected.Err, base.ErrRoomBindRejected) {
-			return s.rejectRoom(ctx, ss, th, t, p)
-		}
-		return rejected.Err
+		return s.handleRejected(ctx, ss, th, t, p, tp, op, cont, start, rejected.Err)
 	}
-	return t.Forward(ctx, msg)
+
+	err = t.Forward(ctx, msg)
+	if !cont {
+		if err == nil {
+			rec.RecordOK(op, time.Since(start))
+		} else {
+			rec.RecordError(op, slimetric.ClassifyError(err), time.Since(start))
+		}
+	}
+	return err
+}
+
+func (s *Service) handleRejected(
+	ctx context.Context, ss xnet.Session, th xnet.TunnelManager, t xnet.Tunnel,
+	p *clipkt.Packet, tp int32, op slimetric.Op, cont bool, start time.Time, rejErr error,
+) error {
+	rec := s.recorder()
+	if errors.Is(rejErr, admission.ErrClosed) {
+		err := s.unavailable(ctx, ss, th, p)
+		recordRefusal(rec, cont, op, slimetric.ReasonAdmissionClosed, err, start)
+		return err
+	}
+	if tunnels.TunnelType(tp) == tunnels.RoomTunnelType && errors.Is(rejErr, base.ErrRoomBindRejected) {
+		err := s.rejectRoom(ctx, ss, th, t, p)
+		recordRefusal(rec, cont, op, slimetric.ReasonRoomBindRejected, err, start)
+		return err
+	}
+	recordErr(rec, cont, op, slimetric.ClassifyError(rejErr), start)
+	return rejErr
 }
 
 // A handler error tears down the entire worker, including any queued replies.

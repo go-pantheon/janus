@@ -9,6 +9,7 @@ import (
 	"github.com/go-pantheon/janus/app/gate/internal/client/player"
 	"github.com/go-pantheon/janus/app/gate/internal/conf"
 	"github.com/go-pantheon/janus/app/gate/internal/intra/net/tunnels/base"
+	"github.com/go-pantheon/janus/app/gate/internal/pkg/slimetric"
 	"github.com/go-pantheon/janus/app/gate/internal/router"
 	playerv1 "github.com/go-pantheon/janus/gen/api/server/player/intra/v1"
 	roomv1 "github.com/go-pantheon/janus/gen/api/server/room/intra/v1"
@@ -29,6 +30,19 @@ type Service struct {
 	playerRT     *player.RouteTable
 
 	roomClient roomv1.TunnelServiceClient
+	metrics    *slimetric.Recorder
+}
+
+// SetRecorder injects an isolated SLI metrics recorder (for tests).
+func (s *Service) SetRecorder(r *slimetric.Recorder) {
+	s.metrics = r
+}
+
+func (s *Service) recorder() *slimetric.Recorder {
+	if s.metrics != nil {
+		return s.metrics
+	}
+	return slimetric.Default()
 }
 
 // The process graph supplies one admission boundary for all three transports.
