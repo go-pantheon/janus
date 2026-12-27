@@ -228,12 +228,32 @@ func (l *Link) PacketToTunnelMsg(p xnet.PacketMessage) xnet.TunnelMessage {
 	defer l.prepare.Unlock()
 	msg, err := l.issue(p)
 	if err != nil {
-		if !errors.Is(err, admission.ErrClosed) {
+		if errors.Is(err, admission.ErrClosed) {
+			l.parkRoomOnAdmissionClosed()
+		} else {
 			l.cancel()
 		}
 		return &Rejected{TunnelMessage: p, Err: err}
 	}
 	return msg
+}
+
+func (l *Link) parkRoomOnAdmissionClosed() {
+	if l.tunnelType != tunnels.RoomTunnelType {
+		return
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.stopped || l.ctx.Err() != nil || !l.empty() || l.outstanding != 0 || l.partial != "" {
+		return
+	}
+	if l.current == nil {
+		l.detached = true
+		return
+	}
+	if l.idle == nil {
+		l.progress(l.current)
+	}
 }
 
 func isHeartbeat(mod, seq int32) bool {
