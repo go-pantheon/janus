@@ -37,7 +37,9 @@ go test -race -count=1 -tags=janus_loopback -run '^TestWebSocketOriginsLoopback$
 同一网关对同域同键串行绑定。优先尝试上次绑定的 boot。冷启动按业务 ID 轮转排序后的候选，Room 优先匹配 `route_id % PANTHEON_SHARDS` 的分片。分片总数默认为 1，显式配置必须为正整数。分片缺失或不匹配时仍可尝试同域其他实例。Player 选路无需查询 Redis 主节点表。
 
 1. Player 建立隧道时立即发 Bind。Room 到第一包才发 Bind，并带上首包的 Mod 和 Seq。握手只传目标和身份，不含业务数据。列表使用零写权，列表与 1 号房互切时等旧回复处理完毕，再建新流绑定。
-2. 每条流使用独立的随机 Session。绑定回复必须匹配 UID、Session 和 Obj。实体写权 T 包含 epoch、bootID 和 activationID，bootID 必须匹配所选实例。仅在业务发送前允许重选，最多尝试三轮绑定，每轮最多两秒。RedirectBoot 只能指向同域内未尝试的候选，禁止循环。
+2. 每条流使用独立的随机 Session。绑定回复必须匹配 UID、Session 和 Obj。实体写权 T 包含 epoch、bootID 和 activationID，bootID 必须匹配所选实例。绑定最多三轮，每轮握手最多两秒，调用方的截止时间更早时以它为准。握手成功后，两秒计时器停止。RedirectBoot 只能指向同域内未尝试的候选，禁止循环。
+   - Player 在发送 Bind 前打开流失败时仍可回退。一旦调用 `SendMsg(hello)`，Roma 就可能已经切换会话。发送失败、接收出错或握手超时都会结束本次绑定，Janus 不再自动发 Bind。只有收到通过校验、带 RedirectBoot 且不含写权的回复，才会向指定实例重新绑定。
+   - Room 在业务发送前仍可因临时握手错误重选实例。
 3. Janus 在异步入队前签发 CommandId 和 15 秒期限。普通房间详情使用下述有序 ID，其余每包、每片各用独立的随机 ID。Digest 是清空 Digest 后将内部请求按确定性 protobuf 格式编码所得字节的 SHA-256，覆盖 ID 和期限。原命令只发给签发时的绑定。
 4. 回包核对 T、UID、Session、Obj、命令 ID、请求序号和连接标识。分片用首片身份关联回复。独立推送只允许已知推送类型，命令 ID 为空。同一键同一 UID 重新绑定会取消旧流，换代会取消该键全部旧代流。迟到的关闭事件只能清理自己的绑定。
 

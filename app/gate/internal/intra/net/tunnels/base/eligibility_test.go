@@ -65,7 +65,8 @@ func TestListBootExpiresWhileGateReady(t *testing.T) {
 				l.protocol.Response = func() Frame { return new(room.TunnelResponse) }
 				until := time.Now().Add(time.Second)
 				a := &routing.Attempt{Selected: "b", Eligible: func() bool { return time.Now().Before(until) }}
-				b, err := l.handshake(a, int32(mod.ModuleID_Room), int32(seq.RoomSeq_RoomList), true)
+				b, sendAttempted, err := l.handshake(a, int32(mod.ModuleID_Room), int32(seq.RoomSeq_RoomList), true)
+				require.Equal(t, s.hello != nil, sendAttempted)
 				require.Equal(t, stage == "open", s.hello == nil)
 				if stage == "publish" {
 					require.NoError(t, err)

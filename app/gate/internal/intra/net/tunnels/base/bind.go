@@ -111,7 +111,7 @@ func (l *Link) connect(mod, seq int32, list bool, preferred string) (*binding, e
 	var last error
 	for attempt := 0; attempt < 3; attempt++ {
 		a := &routing.Attempt{Gate: l.routes.Admission, Preferred: preferred, Redirect: redirect, Tried: tried}
-		b, err := l.handshake(a, mod, seq, list)
+		b, sendAttempted, err := l.handshake(a, mod, seq, list)
 		if err != nil {
 			if errors.Is(err, admission.ErrClosed) {
 				return nil, err
@@ -119,9 +119,7 @@ func (l *Link) connect(mod, seq int32, list bool, preferred string) (*binding, e
 			if l.ctx.Err() != nil {
 				return nil, l.ctx.Err()
 			}
-			switch status.Code(err) {
-			case codes.Unavailable, codes.DeadlineExceeded, codes.Unknown, codes.Canceled:
-			default:
+			if !l.retryableBindError(err, sendAttempted) {
 				return nil, err
 			}
 			last = err
@@ -156,6 +154,19 @@ func (l *Link) connect(mod, seq int32, list bool, preferred string) (*binding, e
 	return nil, fmt.Errorf("bind tunnel: %w", last)
 }
 
+func (l *Link) retryableBindError(err error, sendAttempted bool) bool {
+	// Roma may already have replaced the Player session even if SendMsg failed.
+	if l.tunnelType == tunnels.PlayerTunnelType && sendAttempted {
+		return false
+	}
+	switch status.Code(err) {
+	case codes.Unavailable, codes.DeadlineExceeded, codes.Unknown, codes.Canceled:
+		return true
+	default:
+		return false
+	}
+}
+
 // Discovery can arrive before the selected subchannel becomes ready.
 // Retry opening this candidate briefly without sending a single frame.
 func (l *Link) open(ctx context.Context) (grpc.ClientStream, error) {
@@ -176,7 +187,7 @@ func (l *Link) open(ctx context.Context) (grpc.ClientStream, error) {
 }
 
 // Limit the handshake, not the lifetime of an established stream.
-func (l *Link) handshake(a *routing.Attempt, mod, seq int32, list bool) (*binding, error) {
+func (l *Link) handshake(a *routing.Attempt, mod, seq int32, list bool) (*binding, bool, error) {
 	ctx, cancel := context.WithCancel(a.Context(l.ctx))
 	timer := time.AfterFunc(2*time.Second, cancel)
 	session := rand.Text()
@@ -187,7 +198,8 @@ func (l *Link) handshake(a *routing.Attempt, mod, seq int32, list bool) (*bindin
 	if !l.canBind(b) {
 		err = admission.ErrClosed
 	}
-	if err == nil {
+	sendAttempted := err == nil
+	if sendAttempted {
 		err = stream.SendMsg(hello)
 	}
 	reply := l.protocol.Response()
@@ -206,24 +218,25 @@ func (l *Link) handshake(a *routing.Attempt, mod, seq int32, list bool) (*bindin
 	stopped := timer.Stop()
 	if !l.canBind(b) {
 		cancel()
-		return nil, admission.ErrClosed
+		return nil, sendAttempted, admission.ErrClosed
 	}
 	if !stopped || ctx.Err() != nil {
 		cancel()
-		return nil, context.DeadlineExceeded
+		return nil, sendAttempted, context.DeadlineExceeded
 	}
 	if err != nil {
 		cancel()
-		return nil, err
+		return nil, sendAttempted, err
 	}
 	e := reply.GetEnvelope()
 	if e == nil || !e.Bind || e.Session != session || e.Uid != l.UID() || reply.GetObj() != l.OID() ||
+		(l.tunnelType == tunnels.PlayerTunnelType && e.RedirectBoot != "" && tokenOf(e) != (token{})) ||
 		len(reply.GetData()) != 0 || e.CommandId != "" || e.DeadlineMs != 0 || len(e.Digest) != 0 {
 		cancel()
-		return nil, status.Error(codes.FailedPrecondition, "invalid bind reply")
+		return nil, sendAttempted, status.Error(codes.FailedPrecondition, "invalid bind reply")
 	}
 	b.envelope = e
-	return b, nil
+	return b, sendAttempted, nil
 }
 
 func checkBind(b *binding, selected string) error {
