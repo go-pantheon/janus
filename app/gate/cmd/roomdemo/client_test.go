@@ -6,6 +6,7 @@ import (
 	"io"
 	"math"
 	"net"
+	"os"
 	"strconv"
 	"testing"
 	"time"
@@ -25,6 +26,7 @@ import (
 type demoPeer struct {
 	conn  net.Conn
 	codec xnet.Codec
+	pub   [32]byte
 	key   xnet.Cryptor
 	index int32
 }
@@ -39,6 +41,22 @@ func (p *demoPeer) read(t *testing.T) *pkt.Packet {
 	q := new(pkt.Packet)
 	require.NoError(t, proto.Unmarshal(raw, q))
 	return q
+}
+
+func (p *demoPeer) expectReadError(t *testing.T, want error) {
+	t.Helper()
+	_, release, err := p.codec.Decode()
+	if release != nil {
+		release()
+	}
+	require.ErrorIs(t, err, want, "unexpected frame or connection state at index %d", p.index)
+}
+
+func (p *demoPeer) expectIdle(t *testing.T) {
+	t.Helper()
+	require.NoError(t, p.conn.SetReadDeadline(time.Now().Add(30*time.Millisecond)))
+	p.expectReadError(t, os.ErrDeadlineExceeded)
+	require.NoError(t, p.conn.SetReadDeadline(time.Now().Add(5*time.Second)))
 }
 
 func (p *demoPeer) reply(t *testing.T, q *pkt.Packet, body proto.Message) {
@@ -81,9 +99,13 @@ func acceptDemoPeer(t *testing.T, l net.Listener, ticket string, client ed25519.
 	require.NoError(t, proto.Unmarshal(q.Data, &hello))
 	require.Equal(t, ticket, hello.Token)
 	require.True(t, ed25519.Verify(client, hello.Pub, hello.Sign))
-	pub, err := ecdh.ParseKey(hello.Pub)
+	p.pub, err = ecdh.ParseKey(hello.Pub)
 	require.NoError(t, err)
-	info, err := xnet.NewECDHInfoWithGenSelfPair(pub)
+	if server == nil {
+		require.NoError(t, conn.(*net.TCPConn).CloseWrite())
+		return p
+	}
+	info, err := xnet.NewECDHInfoWithGenSelfPair(p.pub)
 	require.NoError(t, err)
 	key := info.SelfPublicKey()
 	p.reply(t, q, &msg.SCHandshake{Pub: key, Sign: ed25519.Sign(server, key), Timestamp: time.Now().Unix(), StartIndex: start})
@@ -123,10 +145,8 @@ func testDemoPlay(t *testing.T, id int64, fault string) {
 			require.NoError(t, owner.conn.(*net.TCPConn).CloseWrite())
 		}
 		require.ErrorContains(t, <-done, "未确认")
-		for _, p := range []*demoPeer{owner, guest} {
-			_, err := p.conn.Read(make([]byte, 1))
-			require.ErrorIs(t, err, io.EOF)
-		}
+		owner.expectReadError(t, io.EOF)
+		guest.expectReadError(t, io.EOF)
 		return
 	}
 	owner.reply(t, create, &msg.SCCreateRoom{Code: msg.SCCreateRoom_Succeeded, Room: demoSnapshot(id, 17)})
@@ -149,11 +169,79 @@ func testDemoPlay(t *testing.T, id int64, fault string) {
 	pending := demoSnapshot(id, 17)
 	pending.Requests = []int64{82}
 	detail(owner, pending)
-	approve := owner.request(t, id, seq.RoomSeq_ApproveRequestToJoinRoom, approval)
-	owner.reply(t, approve, &msg.SCApproveRequestToJoinRoom{Code: msg.SCApproveRequestToJoinRoom_Succeeded})
-	detail(owner, demoSnapshot(id, 17, 82))
+	owner.expectIdle(t)
+
+	var handshakeErr string
+	switch fault {
+	case "reconnect-signature":
+		server, handshakeErr = priv, "签名"
+	case "reconnect-disconnect":
+		server, handshakeErr = nil, "EOF"
+	}
+	next := acceptDemoPeer(t, l, "first", client, server, 41)
+	require.NotEqual(t, owner.pub, next.pub)
+	finish := func(reason string) {
+		t.Helper()
+		if reason == "" {
+			require.NoError(t, <-done)
+		} else {
+			require.ErrorContains(t, <-done, reason)
+		}
+		require.NoError(t, ctx.Err())
+		for _, p := range []*demoPeer{owner, guest, next} {
+			p.expectReadError(t, io.EOF)
+		}
+		// A retry on a fourth TCP connection must not escape the per-peer checks.
+		require.NoError(t, l.(*net.TCPListener).SetDeadline(time.Now().Add(30*time.Millisecond)))
+		extra, err := l.Accept()
+		if extra != nil {
+			require.NoError(t, extra.Close())
+		}
+		require.ErrorIs(t, err, os.ErrDeadlineExceeded)
+	}
+	if handshakeErr != "" {
+		finish(handshakeErr)
+		return
+	}
+	require.NotEqual(t, owner.key.Key(), next.key.Key())
+	require.NotEqual(t, guest.key.Key(), next.key.Key())
+	q := next.request(t, id, seq.RoomSeq_RoomDetail, &msg.CSRoomDetail{})
+	// Withhold the new view. Closing or writing on the original connection is premature.
+	owner.expectIdle(t)
+	switch fault {
+	case "pending":
+		pending.Requests = []int64{81}
+		next.reply(t, q, &msg.SCRoomDetail{Code: msg.SCRoomDetail_Succeeded, Room: pending})
+		finish("视图不符")
+		return
+	case "skip-detail":
+		q.Seq = int32(seq.RoomSeq_ApproveRequestToJoinRoom)
+		next.reply(t, q, &msg.SCApproveRequestToJoinRoom{Code: msg.SCApproveRequestToJoinRoom_Succeeded})
+		finish("回包不匹配")
+		return
+	}
+	next.reply(t, q, &msg.SCRoomDetail{Code: msg.SCRoomDetail_Succeeded, Room: pending})
+	owner.expectReadError(t, io.EOF)
+	approve := next.request(t, id, seq.RoomSeq_ApproveRequestToJoinRoom, approval)
+	if fault == "approval-lost" {
+		require.NoError(t, next.conn.(*net.TCPConn).CloseWrite())
+		finish("未确认")
+		return
+	}
+	next.reply(t, approve, &msg.SCApproveRequestToJoinRoom{Code: msg.SCApproveRequestToJoinRoom_Succeeded})
+	if fault == "owner-final" {
+		detail(next, pending)
+		finish("视图不符")
+		return
+	}
+	detail(next, demoSnapshot(id, 17, 82))
+	if fault == "guest-final" {
+		detail(guest, demoSnapshot(id, 17))
+		finish("视图不符")
+		return
+	}
 	detail(guest, demoSnapshot(id, 17, 82))
-	require.NoError(t, <-done)
+	finish("")
 }
 
 func TestDemoEncryptedTCP(t *testing.T) {
@@ -164,7 +252,11 @@ func TestDemoEncryptedTCP(t *testing.T) {
 			testDemoPlay(t, id, "")
 		})
 	}
-	for _, fault := range []string{"signature", "lost", "cancel", "refusal"} {
+	for _, fault := range []string{
+		"signature", "lost", "cancel", "refusal",
+		"reconnect-signature", "reconnect-disconnect", "pending", "skip-detail",
+		"approval-lost", "owner-final", "guest-final",
+	} {
 		t.Run(fault, func(t *testing.T) {
 			t.Parallel()
 			testDemoPlay(t, 72, fault)

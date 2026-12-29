@@ -39,6 +39,33 @@ func play(ctx context.Context, addr string, roomID int64, tickets [2]string, cli
 	}
 	defer closeGuest()
 
+	if err := requestMembership(ctx, owner, guest); err != nil {
+		return err
+	}
+
+	// Keep the original connection open until the new session has read the same application.
+	replacement, closeReplacement, err := dialRoomClient(ctx, addr, owner.uid, roomID, tickets[0], clientKey, serverKey)
+	if err != nil {
+		return fmt.Errorf("房主重新连接或握手失败：%w", err)
+	}
+	defer closeReplacement()
+	if err := replacement.detail(ctx, "换连后核对申请", []int64{owner.uid}, []int64{guest.uid}); err != nil {
+		return err
+	}
+	closeOwner()
+	if err := replacement.approve(ctx, guest.uid, msg.SCApproveRequestToJoinRoom_Succeeded); err != nil {
+		return err
+	}
+	for _, client := range []*roomClient{replacement, guest} {
+		if err := client.detail(ctx, "批准后查看", []int64{owner.uid, guest.uid}, nil); err != nil {
+			return err
+		}
+	}
+	return ctx.Err()
+}
+
+func requestMembership(ctx context.Context, owner, guest *roomClient) error {
+	roomID := owner.roomID
 	var created msg.SCCreateRoom
 	if err := owner.call(ctx, seq.RoomSeq_CreateRoom, &msg.CSCreateRoom{RoomType: demoRoomType}, &created); err != nil {
 		return err
@@ -66,18 +93,7 @@ func play(ctx context.Context, addr string, roomID int64, tickets [2]string, cli
 	if err := guest.approve(ctx, guest.uid, msg.SCApproveRequestToJoinRoom_ErrUnauthorized); err != nil {
 		return err
 	}
-	if err := owner.detail(ctx, "房主查看申请", []int64{owner.uid}, []int64{guest.uid}); err != nil {
-		return err
-	}
-	if err := owner.approve(ctx, guest.uid, msg.SCApproveRequestToJoinRoom_Succeeded); err != nil {
-		return err
-	}
-	for _, client := range []*roomClient{owner, guest} {
-		if err := client.detail(ctx, "批准后查看", []int64{owner.uid, guest.uid}, nil); err != nil {
-			return err
-		}
-	}
-	return ctx.Err()
+	return owner.detail(ctx, "房主查看申请", []int64{owner.uid}, []int64{guest.uid})
 }
 
 func (c *roomClient) approve(ctx context.Context, target int64, want msg.SCApproveRequestToJoinRoom_Code) error {
