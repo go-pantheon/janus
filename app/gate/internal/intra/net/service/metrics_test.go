@@ -193,7 +193,7 @@ func TestHandleMetricsUnavailableAndRoomBindRejectedWithNilErr(t *testing.T) {
 	require.Equal(t, float64(0), metricCount(t, reg, "pantheon_service_requests_total", map[string]string{"outcome": "ok"}))
 
 	// Now make gate ready and trigger 3-fragment rejectRoom + finishRefusal (err == nil).
-	for _, c := range []admission.Check{admission.Registration, admission.Player, admission.Room} {
+	for _, c := range []admission.Check{admission.Registration, admission.Player, admission.Room, admission.Publication} {
 		g.Report(c, true)
 	}
 	ft := &metricsForwardTunnel{

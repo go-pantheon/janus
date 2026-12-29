@@ -16,7 +16,7 @@ func admittedLink(t *testing.T) (*Link, *admission.Gate) {
 	l := boundLink(t, tunnels.RoomTunnelType)
 	g := admission.New()
 	l.routes.Admission = g
-	for _, k := range []admission.Check{admission.Registration, admission.Player, admission.Room} {
+	for _, k := range []admission.Check{admission.Registration, admission.Player, admission.Room, admission.Publication} {
 		g.Report(k, true)
 	}
 	return l, g
@@ -132,5 +132,25 @@ func TestSynchronousPackCannotAcknowledgeAdmittedReply(t *testing.T) {
 	require.Nil(t, pack)
 	require.Equal(t, "failed", g.Status().State)
 	require.Zero(t, g.Status().Inflight)
+	require.NoError(t, l.OnStop(t.Context(), nil))
+}
+
+func TestPublicationFailureDoesNotGrantRebind(t *testing.T) {
+	t.Parallel()
+	l, g := admittedLink(t)
+	g.Report(admission.Publication, false)
+	original := l.current
+	_, err := l.ensure(0, 0, true)
+	require.ErrorIs(t, err, admission.ErrClosed)
+	require.Same(t, original, l.current)
+	guard := drainGuard(t, l)
+	require.True(t, guard.BeforeWrite())
+	guard.AfterWrite(nil)
+	require.Zero(t, g.Status().Inflight)
+	b := new(binding)
+	require.False(t, l.canBind(b))
+	require.ErrorIs(t, l.commitBinding(b, func() error { t.Fatal("new binding during publication outage"); return nil }), admission.ErrClosed)
+	g.Report(admission.Publication, true)
+	require.True(t, l.canBind(b))
 	require.NoError(t, l.OnStop(t.Context(), nil))
 }

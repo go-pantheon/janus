@@ -22,7 +22,7 @@ import (
 
 func active() *admission.Gate {
 	g := admission.New()
-	for _, k := range []admission.Check{admission.Registration, admission.Player, admission.Room} {
+	for _, k := range []admission.Check{admission.Registration, admission.Player, admission.Room, admission.Publication} {
 		g.Report(k, true)
 	}
 	return g

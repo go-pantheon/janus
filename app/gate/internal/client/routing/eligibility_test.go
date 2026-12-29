@@ -199,6 +199,7 @@ func TestGatewaySelectsOnlyAdmittingBoot(t *testing.T) {
 			return probe.Eligible(g, "roma.room.service", roomBoot) && probe.Eligible(g, "roma.player.service", playerBoot) &&
 				!probe.Eligible(g, "roma.room.service", playerBoot) && !probe.Eligible(g, "roma.player.service", roomBoot)
 		}, 4*time.Second, 10*time.Millisecond)
+		g.Report(admission.Publication, true)
 		g.Report(admission.Registration, true)
 		require.True(t, g.Ready())
 	}

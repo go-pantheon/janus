@@ -16,6 +16,7 @@ const (
 	Registration Check = iota
 	Player
 	Room
+	Publication
 	checks
 	// Sweeps start once a second and each has a one-second deadline.
 	Freshness  = 3 * time.Second
@@ -91,13 +92,11 @@ func (g *Gate) refresh() {
 		}
 		return
 	}
-	for _, until := range g.until {
-		if !now.Before(until) {
-			if g.status.State == "ready" {
-				g.status.State = "unavailable"
-			}
-			return
+	if !g.fresh(now, false) {
+		if g.status.State == "ready" {
+			g.status.State = "unavailable"
 		}
+		return
 	}
 	g.status.State = "ready"
 }
@@ -110,6 +109,44 @@ func (g *Gate) Status() Status {
 }
 
 func (g *Gate) Ready() bool { return g.Status().State == "ready" }
+
+// Serving permits dispatch on an existing binding. Handshakes, new bindings
+// and operator calls still need Ready, including publication health.
+func (g *Gate) Serving() bool {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.serving()
+}
+
+func (g *Gate) serving() bool {
+	g.refresh()
+	if !g.deadline.IsZero() || g.err != nil {
+		return false
+	}
+	return g.fresh(time.Now(), true)
+}
+
+func (g *Gate) fresh(now time.Time, bound bool) bool {
+	for k, until := range g.until {
+		if bound && Check(k) == Publication {
+			continue
+		}
+		if !now.Before(until) {
+			return false
+		}
+	}
+	return true
+}
+
+func (g *Gate) EnterBound() bool {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if !g.serving() {
+		return false
+	}
+	g.status.Inflight++
+	return true
+}
 
 func (g *Gate) Readyz(w http.ResponseWriter, _ *http.Request) {
 	if !g.Ready() {

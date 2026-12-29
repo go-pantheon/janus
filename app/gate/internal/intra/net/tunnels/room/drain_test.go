@@ -14,7 +14,7 @@ import (
 func TestDrainKeepsPendingReplyAndRejectsCachedLink(t *testing.T) {
 	t.Parallel()
 	g := admission.New()
-	for _, k := range []admission.Check{admission.Registration, admission.Player, admission.Room} {
+	for _, k := range []admission.Check{admission.Registration, admission.Player, admission.Room, admission.Publication} {
 		g.Report(k, true)
 	}
 	client := make(controlledClient, 1)

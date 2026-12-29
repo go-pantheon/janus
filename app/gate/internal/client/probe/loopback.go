@@ -24,6 +24,7 @@ func NewLoopbackGate(playerBoot, roomBoot string, until time.Time) (*admission.G
 	}
 	publish(p, admission.Player, playerBoot)
 	publish(r, admission.Room, roomBoot)
+	g.ReportUntil(admission.Publication, until, nil)
 	g.ReportUntil(admission.Registration, until, nil)
 	return g, func() {
 		g.Report(admission.Registration, false)

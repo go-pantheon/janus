@@ -22,7 +22,7 @@ import (
 )
 
 func readyGate(g *admission.Gate) {
-	for _, check := range []admission.Check{admission.Registration, admission.Player, admission.Room} {
+	for _, check := range []admission.Check{admission.Registration, admission.Player, admission.Room, admission.Publication} {
 		g.Report(check, true)
 	}
 }

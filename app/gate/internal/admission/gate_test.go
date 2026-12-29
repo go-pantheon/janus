@@ -13,7 +13,7 @@ import (
 )
 
 func healthy(g *Gate) {
-	for _, kind := range []Check{Registration, Player, Room} {
+	for _, kind := range []Check{Registration, Player, Room, Publication} {
 		g.Report(kind, true)
 	}
 }
@@ -35,8 +35,10 @@ func TestReadinessRequiresFreshEvidence(t *testing.T) {
 	g.Report(Player, true)
 	require.False(t, g.Enter())
 	g.Report(Room, true)
+	probe("unavailable", 503)
+	g.Report(Publication, true)
 	probe("ready", 200)
-	for _, k := range []Check{Registration, Player, Room} {
+	for _, k := range []Check{Registration, Player, Room, Publication} {
 		g.Report(k, false)
 		probe("unavailable", 503)
 		healthy(g)
@@ -111,4 +113,31 @@ func TestConcurrentAdmissionAndDrain(t *testing.T) {
 	}
 	wg.Wait()
 	require.Equal(t, Status{ID: g.ID(), State: "drained"}, g.Status())
+}
+
+func TestPublicationOutageOnlyAllowsBoundTraffic(t *testing.T) {
+	t.Parallel()
+	g := New()
+	healthy(g)
+	g.ReportUntil(Publication, time.Now().Add(-time.Second), nil)
+	require.False(t, g.Ready())
+	require.False(t, g.Connection(t.Context()))
+	require.False(t, g.Enter())
+	require.True(t, g.Serving())
+	require.True(t, g.EnterBound())
+	require.Equal(t, 1, g.Status().Inflight)
+	for _, k := range []Check{Registration, Player, Room} {
+		g.Report(k, false)
+		require.False(t, g.Serving())
+		require.False(t, g.EnterBound())
+		g.Report(k, true)
+	}
+	s, err := g.Drain(g.ID())
+	require.NoError(t, err)
+	require.Equal(t, "draining", s.State)
+	healthy(g)
+	require.False(t, g.Serving())
+	require.False(t, g.EnterBound())
+	g.Leave()
+	require.Equal(t, "drained", g.Status().State)
 }

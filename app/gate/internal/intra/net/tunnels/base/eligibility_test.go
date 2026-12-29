@@ -46,7 +46,7 @@ func TestListBootExpiresWhileGateReady(t *testing.T) {
 				l.oid = 1
 				g := admission.New()
 				l.routes.Admission = g
-				for _, check := range []admission.Check{admission.Registration, admission.Player, admission.Room} {
+				for _, check := range []admission.Check{admission.Registration, admission.Player, admission.Room, admission.Publication} {
 					g.Report(check, true)
 				}
 				s := new(listHandshake)

@@ -131,7 +131,7 @@ func (s *Service) dispatchPacket(
 	p *clipkt.Packet, tp int32, op slimetric.Op, cont bool, start time.Time,
 ) error {
 	rec := s.recorder()
-	if g := s.routes.Admission; g != nil && !g.Ready() && !base.Heartbeat(p) {
+	if g := s.routes.Admission; g != nil && !g.Serving() && !base.Heartbeat(p) {
 		err := s.unavailable(ctx, ss, th, p)
 		recordRefusal(rec, cont, op, slimetric.ReasonAdmissionClosed, err, start)
 		return err

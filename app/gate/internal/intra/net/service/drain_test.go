@@ -21,7 +21,7 @@ import (
 func qualified(s *Service) *admission.Gate {
 	g := admission.New()
 	s.routes.Admission = g
-	for _, k := range []admission.Check{admission.Registration, admission.Player, admission.Room} {
+	for _, k := range []admission.Check{admission.Registration, admission.Player, admission.Room, admission.Publication} {
 		g.Report(k, true)
 	}
 	return g

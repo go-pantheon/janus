@@ -213,7 +213,7 @@ func dialGateway(t *testing.T, transport string, svc xnet.Service, wantCloseTime
 func testGateway(p *loopPlayer) *Service {
 	rt := &router.RouteTable{RouteTable: routetable.NewMasterRouteTable(nil, "test", routetable.WithTTL(time.Hour))}
 	g := admission.New()
-	for _, check := range []admission.Check{admission.Registration, admission.Player, admission.Room} {
+	for _, check := range []admission.Check{admission.Registration, admission.Player, admission.Room, admission.Publication} {
 		g.Report(check, true)
 	}
 	return NewGatewayService(slog.New(slog.DiscardHandler), &conf.Label{Encrypted: true}, rt, nil, p, nil, g)

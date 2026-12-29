@@ -75,7 +75,12 @@ func TestTCPDrainLoopback(t *testing.T) {
 	for _, k := range []admission.Check{admission.Registration, admission.Room, admission.Player} {
 		g.Report(k, true)
 	}
+	g.Report(admission.Publication, true)
 	old, codec := dial(true)
+	g.Report(admission.Publication, false)
+	dial(false)
+	require.True(t, g.Serving())
+	g.Report(admission.Publication, true)
 	require.Eventually(t, func() bool { return len(srv.WIDList()) == 1 }, time.Second, time.Millisecond)
 	st, err := g.Drain(g.ID())
 	require.NoError(t, err)

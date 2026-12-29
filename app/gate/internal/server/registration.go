@@ -9,6 +9,7 @@ import (
 	"net/url"
 	"regexp"
 	"strconv"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -205,14 +206,49 @@ func (r *Registration) wait(ctx context.Context) error {
 	return ctx.Err()
 }
 
+func (r *Registration) monitorPublication(ctx context.Context) {
+	ticker := time.NewTicker(time.Second)
+	defer ticker.Stop()
+	for {
+		if ctx.Err() != nil {
+			return
+		}
+		started := time.Now()
+		deadline := started.Add(time.Second)
+		probe, stop := context.WithDeadline(ctx, deadline)
+		ok := r.ping(probe) && probe.Err() == nil && time.Now().Before(deadline)
+		stop()
+		var until time.Time
+		if ok {
+			until = started.Add(admission.Freshness)
+		}
+		if ctx.Err() != nil {
+			return
+		}
+		r.gate.ReportUntil(admission.Publication, until, nil)
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+		}
+	}
+}
+
 func (r *Registration) Start(ctx context.Context) (err error) {
 	var instance *registry.ServiceInstance
-	// The monitor runs inline. Only Start can withdraw, after the last
-	// probe returns, even if Kratos has already canceled all its peers.
+	var monitors sync.WaitGroup
+	// The lease monitor runs inline while Redis ping runs in a bounded
+	// serial goroutine. Only Start can withdraw, after both monitors stop,
+	// even if Kratos has already canceled all its peers.
 	defer func() {
 		r.gate.RecordExit(err)
 		if instance != nil {
 			r.gate.Report(admission.Registration, false)
+		}
+		r.cancel()
+		monitors.Wait()
+		r.gate.Report(admission.Publication, false)
+		if instance != nil {
 			cleanup, stop := context.WithTimeout(context.Background(), 5*time.Second)
 			defer stop()
 			r.gate.RecordExit(r.registrar.Deregister(cleanup, instance))
@@ -233,12 +269,13 @@ func (r *Registration) Start(ctx context.Context) (err error) {
 		return err
 	}
 	cancel()
+	monitors.Go(func() { r.monitorPublication(r.ctx) })
 	ticker := time.NewTicker(time.Second)
 	defer ticker.Stop()
 	for {
 		probe, stop := context.WithTimeout(r.ctx, time.Second)
-		// Redis outages pause admission but must not starve our lease renewal.
-		ok := r.valid(probe, instance) && r.ping(probe) && probe.Err() == nil
+		// Redis outages pause publication but must not starve our lease renewal.
+		ok := r.valid(probe, instance) && probe.Err() == nil
 		stop()
 		r.gate.Report(admission.Registration, ok)
 		if err := r.gate.MonitorError(); err != nil {

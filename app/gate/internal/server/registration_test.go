@@ -331,10 +331,12 @@ func TestRegistrationMonitor(t *testing.T) {
 	}`, "BOOT", g.ID()), record)
 	redisDown.Store(true)
 	require.Eventually(t, func() bool { return !g.Ready() }, 2*time.Second, time.Millisecond)
-	store.mu.Lock()
-	renewals := store.renewals
-	store.mu.Unlock()
-	require.GreaterOrEqual(t, renewals, int64(2))
+	require.True(t, g.Serving())
+	require.Eventually(t, func() bool {
+		store.mu.Lock()
+		defer store.mu.Unlock()
+		return store.renewals >= 2
+	}, 2*time.Second, time.Millisecond)
 	require.NoError(t, g.Err())
 	g.Report(admission.Player, true)
 	g.Report(admission.Room, true)
@@ -375,7 +377,7 @@ func TestHealthIndependentOfReadiness(t *testing.T) {
 		}
 	}
 	check(503)
-	for _, k := range []admission.Check{admission.Registration, admission.Player, admission.Room} {
+	for _, k := range []admission.Check{admission.Registration, admission.Player, admission.Room, admission.Publication} {
 		g.Report(k, true)
 	}
 	check(200)
@@ -426,4 +428,281 @@ func TestUnknownRegistrationIsWithdrawnAndBothErrorsSurvive(t *testing.T) {
 	require.Equal(t, int32(1), rr.deleted.Load())
 	require.False(t, g.Ready())
 	require.ErrorIs(t, g.Err(), rr.startErr)
+}
+
+func TestRegistrationStartupRequiresRedis(t *testing.T) {
+	t.Parallel()
+	client, store := registryClient(t)
+	g := admission.New()
+	app := registrationApp(t, g, &gateRegistrar{client: client, gate: g}, func(context.Context) bool { return false })
+	require.ErrorContains(t, app.Run(), "gateway redis check failed")
+	require.Zero(t, store.claims)
+	require.False(t, g.Ready())
+	require.False(t, g.Serving())
+}
+
+func TestRegistrationPublicationMonitor(t *testing.T) {
+	t.Parallel()
+	client, store := registryClient(t)
+	g := admission.New()
+	keepFresh := time.Now().Add(20 * time.Second)
+	g.ReportUntil(admission.Player, keepFresh, nil)
+	g.ReportUntil(admission.Room, keepFresh, nil)
+
+	const (
+		pingOK int32 = iota
+		pingFail
+		pingBlockTimeout
+		pingBlockCancel
+	)
+	var mode atomic.Int32
+	var activePings, maxActivePings atomic.Int32
+	blocked := make(chan struct{})
+	timedOut := make(chan struct{})
+	releaseBlock := make(chan struct{})
+	cancelBlocked := make(chan struct{})
+	cancelObserved := make(chan struct{})
+	var blockOnce, timeoutOnce, cancelBlockOnce, cancelObservedOnce sync.Once
+
+	ping := func(ctx context.Context) bool {
+		cur := activePings.Add(1)
+		for {
+			prev := maxActivePings.Load()
+			if cur <= prev || maxActivePings.CompareAndSwap(prev, cur) {
+				break
+			}
+		}
+		defer activePings.Add(-1)
+
+		switch mode.Load() {
+		case pingFail:
+			return false
+		case pingBlockTimeout:
+			blockOnce.Do(func() { close(blocked) })
+			<-ctx.Done()
+			timeoutOnce.Do(func() { close(timedOut) })
+			<-releaseBlock
+			// Returning true after timeout must still be treated as failure.
+			return true
+		case pingBlockCancel:
+			cancelBlockOnce.Do(func() { close(cancelBlocked) })
+			<-ctx.Done()
+			cancelObservedOnce.Do(func() { close(cancelObserved) })
+			return false
+		default:
+			return true
+		}
+	}
+
+	app := registrationApp(t, g, &gateRegistrar{client: client, gate: g}, ping)
+	done := make(chan error, 1)
+	go func() { done <- app.Run() }()
+	t.Cleanup(func() {
+		select {
+		case <-releaseBlock:
+		default:
+			close(releaseBlock)
+		}
+		if g.Err() == nil {
+			require.NoError(t, app.Stop())
+		}
+	})
+
+	require.Eventually(t, g.Ready, 2*time.Second, time.Millisecond)
+	require.True(t, g.Serving())
+
+	// Actual ping failure pauses Ready but keeps Serving and lease renewals alive.
+	mode.Store(pingFail)
+	require.Eventually(t, func() bool { return !g.Ready() }, 2*time.Second, time.Millisecond)
+	require.True(t, g.Serving())
+	require.NoError(t, g.Err())
+
+	// Recovery reopens Ready.
+	mode.Store(pingOK)
+	require.Eventually(t, g.Ready, 2*time.Second, time.Millisecond)
+
+	// Blocking ping does not starve lease renewal; timeout returning true fails Publication.
+	mode.Store(pingBlockTimeout)
+	select {
+	case <-blocked:
+	case <-time.After(2 * time.Second):
+		t.Fatal("publication ping did not enter blocked state")
+	}
+	store.mu.Lock()
+	renewalsBefore := store.renewals
+	store.mu.Unlock()
+	select {
+	case <-timedOut:
+	case <-time.After(2 * time.Second):
+		t.Fatal("publication ping probe did not time out within bound")
+	}
+	require.Eventually(t, func() bool {
+		store.mu.Lock()
+		defer store.mu.Unlock()
+		return store.renewals >= renewalsBefore+2
+	}, 3*time.Second, time.Millisecond)
+	require.True(t, g.Serving())
+	close(releaseBlock)
+	require.Eventually(t, func() bool { return !g.Ready() }, 2*time.Second, time.Millisecond)
+	require.True(t, g.Serving())
+	require.NoError(t, g.Err())
+
+	// Recovery after timed-out ping reopens Ready.
+	mode.Store(pingOK)
+	require.Eventually(t, g.Ready, 2*time.Second, time.Millisecond)
+
+	// Ownership loss cancels the blocked ping monitor, waits for reclaim, and stops the boot.
+	mode.Store(pingBlockCancel)
+	select {
+	case <-cancelBlocked:
+	case <-time.After(2 * time.Second):
+		t.Fatal("publication ping did not block before ownership loss")
+	}
+	store.mu.Lock()
+	delete(store.rows, slotKey)
+	store.mu.Unlock()
+	select {
+	case err := <-done:
+		require.ErrorIs(t, err, errRegistrationLost)
+	case <-time.After(3 * time.Second):
+		t.Fatal("ownership loss did not stop registration")
+	}
+	select {
+	case <-cancelObserved:
+	default:
+		t.Fatal("publication monitor was not canceled and reclaimed before exit")
+	}
+	require.Equal(t, int32(1), maxActivePings.Load())
+	require.Zero(t, activePings.Load())
+	require.False(t, g.Ready())
+	require.False(t, g.Serving())
+}
+
+func TestRegistrationPublicationExitPreventsLateRenewal(t *testing.T) {
+	t.Parallel()
+	g := admission.New()
+	keepFresh := time.Now().Add(15 * time.Second)
+	g.ReportUntil(admission.Player, keepFresh, nil)
+	g.ReportUntil(admission.Room, keepFresh, nil)
+
+	var block atomic.Bool
+	entered := make(chan struct{})
+	canceled := make(chan struct{})
+	release := make(chan struct{})
+	var enterOnce, cancelOnce sync.Once
+	ping := func(ctx context.Context) bool {
+		if !block.Load() {
+			return true
+		}
+		enterOnce.Do(func() { close(entered) })
+		<-ctx.Done()
+		cancelOnce.Do(func() { close(canceled) })
+		<-release
+		return true
+	}
+
+	rr := &registrations{called: make(chan *registry.ServiceInstance, 1)}
+	reg := newRegistration(g, rr, ping, func(context.Context, *registry.ServiceInstance) bool { return true })
+	endpoint, err := url.Parse("tcp://127.0.0.1:7001")
+	require.NoError(t, err)
+	app := kratos.New(kratos.ID(g.ID()), kratos.Endpoint(endpoint), kratos.Server(reg))
+	done := make(chan error, 1)
+	go func() { done <- app.Run() }()
+
+	require.Eventually(t, g.Ready, 2*time.Second, time.Millisecond)
+	block.Store(true)
+	select {
+	case <-entered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("publication ping did not enter blocked state")
+	}
+
+	stopped := make(chan error, 1)
+	go func() { stopped <- app.Stop() }()
+	select {
+	case <-canceled:
+	case <-time.After(2 * time.Second):
+		t.Fatal("exit did not cancel publication ping")
+	}
+	// Registration must be revoked before Start waits for publication reclaim.
+	require.Eventually(t, func() bool { return !g.Ready() && !g.Serving() }, time.Second, time.Millisecond)
+	select {
+	case err := <-done:
+		t.Fatalf("Start exited before publication ping stopped: %v", err)
+	default:
+	}
+	require.Zero(t, rr.deleted.Load())
+
+	close(release)
+	select {
+	case err := <-done:
+		require.NoError(t, err)
+	case <-time.After(2 * time.Second):
+		t.Fatal("Start did not exit after publication ping returned")
+	}
+	require.NoError(t, <-stopped)
+	require.Equal(t, int32(1), rr.deleted.Load())
+
+	// Even if Registration were re-reported, Publication must not hold a late renewal.
+	g.Report(admission.Registration, true)
+	require.True(t, g.Serving())
+	require.False(t, g.Ready())
+}
+
+func TestRegistrationPublicationDeadlineFromProbeStart(t *testing.T) {
+	t.Parallel()
+	g := admission.New()
+	keepFresh := time.Now().Add(15 * time.Second)
+	g.ReportUntil(admission.Player, keepFresh, nil)
+	g.ReportUntil(admission.Room, keepFresh, nil)
+
+	var calls atomic.Int32
+	startedCh := make(chan time.Time, 1)
+	release := make(chan struct{})
+	ping := func(context.Context) bool {
+		switch calls.Add(1) {
+		case 1:
+			return true
+		case 2:
+			startedCh <- time.Now()
+			time.Sleep(700 * time.Millisecond)
+			return true
+		default:
+			<-release
+			return false
+		}
+	}
+
+	rr := &registrations{called: make(chan *registry.ServiceInstance, 1)}
+	reg := newRegistration(g, rr, ping, func(context.Context, *registry.ServiceInstance) bool { return true })
+	endpoint, err := url.Parse("tcp://127.0.0.1:7001")
+	require.NoError(t, err)
+	app := kratos.New(kratos.ID(g.ID()), kratos.Endpoint(endpoint), kratos.Server(reg))
+	done := make(chan error, 1)
+	go func() { done <- app.Run() }()
+	t.Cleanup(func() {
+		select {
+		case <-release:
+		default:
+			close(release)
+		}
+	})
+
+	var probeStart time.Time
+	select {
+	case probeStart = <-startedCh:
+	case <-time.After(2 * time.Second):
+		t.Fatal("first publication probe did not start")
+	}
+	require.Eventually(t, g.Ready, 2*time.Second, time.Millisecond)
+	time.Sleep(time.Until(probeStart.Add(2500 * time.Millisecond)))
+	require.True(t, g.Ready())
+	// Freshness is 3s from probeStart (not from probeStart+700ms completion).
+	time.Sleep(time.Until(probeStart.Add(3150 * time.Millisecond)))
+	require.False(t, g.Ready())
+	require.True(t, g.Serving())
+
+	close(release)
+	require.NoError(t, app.Stop())
+	require.NoError(t, <-done)
 }

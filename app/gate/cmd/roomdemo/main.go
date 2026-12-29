@@ -172,6 +172,9 @@ func runScenario(ctx context.Context, id int64, services []staticService, resume
 		return playJourney(ctx, addr, c, id)
 	}
 	outage := func(ctx context.Context, owner *roomClient) error {
+		if err := checkPublication(ctx, owner, g, until, downstream.commands.Load); err != nil {
+			return err
+		}
 		registration := func(healthy bool) {
 			if healthy {
 				g.ReportUntil(admission.Registration, until, nil)

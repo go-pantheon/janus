@@ -3,12 +3,27 @@ package main
 import (
 	"context"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"time"
 
+	"github.com/go-pantheon/janus/app/gate/internal/admission"
 	msg "github.com/go-pantheon/janus/gen/api/client/message"
 	mod "github.com/go-pantheon/janus/gen/api/client/module"
 	pkt "github.com/go-pantheon/janus/gen/api/client/packet"
 	seq "github.com/go-pantheon/janus/gen/api/client/sequence"
 )
+
+func checkPublication(ctx context.Context, owner *roomClient, g *admission.Gate, until time.Time, sends func() int64) error {
+	g.Report(admission.Publication, false)
+	defer g.ReportUntil(admission.Publication, until, nil)
+	w := httptest.NewRecorder()
+	g.Readyz(w, nil)
+	if w.Code != http.StatusServiceUnavailable {
+		return fmt.Errorf("发布异常时就绪检查返回 %d", w.Code)
+	}
+	return readBound(ctx, owner, sends, "发布探测失败 · 就绪 503 · 原绑定重读成功，转发 1 次")
+}
 
 func checkOutage(ctx context.Context, owner *roomClient, registration func(bool), sends func() int64) error {
 	registration(false)
@@ -24,18 +39,22 @@ func checkOutage(ctx context.Context, owner *roomClient, registration func(bool)
 	}
 
 	registration(true)
-	before = sends()
+	return readBound(ctx, owner, sends, "准入恢复 · 同一连接重读成功，转发 1 次")
+}
+
+func readBound(ctx context.Context, owner *roomClient, sends func() int64, label string) error {
+	before := sends()
 	var result msg.SCRoomDetail
 	if err := owner.call(ctx, seq.RoomSeq_RoomDetail, &msg.CSRoomDetail{}, &result); err != nil {
 		return err
 	}
 	if result.Code != msg.SCRoomDetail_Succeeded {
-		return fmt.Errorf("准入恢复后查询房间 %d 失败，返回 %s", owner.roomID, result.Code)
+		return fmt.Errorf("查询房间 %d 失败，返回 %s", owner.roomID, result.Code)
 	}
 	if delta := sends() - before; delta != 1 {
-		return fmt.Errorf("准入恢复后 Room 发送增量应为 1，实际为 %d", delta)
+		return fmt.Errorf("重读 Room 发送增量应为 1，实际为 %d", delta)
 	}
-	return owner.show("准入恢复 · 同一连接重读成功，转发 1 次", result.Room, []int64{17, 82}, nil)
+	return owner.show(label, result.Room, []int64{17, 82}, nil)
 }
 
 func (c *roomClient) expectUnavailable(ctx context.Context) error {

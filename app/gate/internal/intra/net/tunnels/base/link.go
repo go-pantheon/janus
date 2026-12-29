@@ -110,6 +110,11 @@ func (l *Link) ensure(mod, seq int32, list bool) (*binding, error) {
 			}
 			l.mu.Lock()
 		}
+		// A denied list/detail switch must not discard the original binding.
+		if g := l.routes.Admission; g != nil && !g.Ready() {
+			l.mu.Unlock()
+			return nil, admission.ErrClosed
+		}
 		// Detach under the same lock as acceptance. A late RecvMsg cannot
 		// enqueue an old push or cancel the replacement during its handshake.
 		l.unbind()
@@ -272,7 +277,7 @@ func (l *Link) issue(p xnet.PacketMessage) (Frame, error) {
 		return nil, errors.New("wrong tunnel object")
 	}
 	if g := l.routes.Admission; g != nil && !Heartbeat(p) {
-		if !g.Ready() || isHeartbeat(p.GetMod(), p.GetSeq()) {
+		if !g.Serving() || isHeartbeat(p.GetMod(), p.GetSeq()) {
 			return nil, admission.ErrClosed
 		}
 	}
@@ -337,12 +342,12 @@ func (l *Link) admit(p xnet.PacketMessage) error {
 		return nil
 	}
 	if l.tunnelType == tunnels.RoomTunnelType && p.GetFragIndex() != 0 {
-		if !g.Ready() {
+		if !g.Serving() {
 			return admission.ErrClosed
 		}
 		return nil
 	}
-	if !g.Enter() {
+	if !g.EnterBound() {
 		return admission.ErrClosed
 	}
 	l.outstanding++

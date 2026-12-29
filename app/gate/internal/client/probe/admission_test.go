@@ -39,6 +39,7 @@ func TestBootEligibility(t *testing.T) {
 	t.Parallel()
 	synctest.Test(t, func(t *testing.T) {
 		g := admission.New()
+		g.Report(admission.Publication, true)
 		g.Report(admission.Registration, true)
 		g.Report(admission.Player, true)
 		k := scopeKey{g, room}
@@ -101,6 +102,7 @@ func TestPublishedDeadline(t *testing.T) {
 			}
 			time.Sleep(400 * time.Millisecond)
 			g.Report(admission.Player, true)
+			g.Report(admission.Publication, true)
 			g.Report(admission.Registration, true)
 			k.publish(admission.Room, boots)
 			time.Sleep(1600 * time.Millisecond)
