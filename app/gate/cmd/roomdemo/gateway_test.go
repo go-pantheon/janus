@@ -6,6 +6,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/go-pantheon/janus/app/gate/internal/client/probe"
 	"github.com/go-pantheon/janus/app/gate/internal/intra/net/service"
 	mod "github.com/go-pantheon/janus/gen/api/client/module"
 	pkt "github.com/go-pantheon/janus/gen/api/client/packet"
@@ -34,7 +35,9 @@ func TestGatewayListener(t *testing.T) {
 	require.NoError(t, err)
 	run, stop := context.WithTimeout(t.Context(), 5*time.Second)
 	defer stop()
-	srv, addr, err := startGateway(run, nil, nil, new(offlineDirectory))
+	g, withdraw := probe.NewLoopbackGate("", "listener", time.Now().Add(5*time.Second))
+	defer withdraw()
+	srv, addr, err := startGateway(run, nil, nil, new(offlineDirectory), g)
 	require.NoError(t, err)
 	func() {
 		defer func() { require.NoError(t, stopGateway(srv)) }()

@@ -16,6 +16,10 @@ import (
 const demoRoomType = 4
 
 func play(ctx context.Context, addr string, roomID int64, c *credentials, resume bool) error {
+	return playWithOutage(ctx, addr, roomID, c, resume, nil)
+}
+
+func playWithOutage(ctx context.Context, addr string, roomID int64, c *credentials, resume bool, outage func(context.Context, *roomClient) error) error {
 	if roomID <= 0 {
 		return errors.New("房间号必须为正整数")
 	}
@@ -53,7 +57,13 @@ func play(ctx context.Context, addr string, roomID int64, c *credentials, resume
 	if err := replacement.approve(ctx, guest.uid, msg.SCApproveRequestToJoinRoom_Succeeded); err != nil {
 		return err
 	}
-	return readMemberViews(ctx, "批准后查看", replacement, guest)
+	if err := readMemberViews(ctx, "批准后查看", replacement, guest); err != nil {
+		return err
+	}
+	if outage != nil {
+		return outage(ctx, replacement)
+	}
+	return nil
 }
 
 func readMemberViews(ctx context.Context, step string, owner, guest *roomClient) error {

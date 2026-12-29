@@ -13,6 +13,8 @@ import (
 	"time"
 
 	"github.com/go-pantheon/fabrica-kit/profile"
+	"github.com/go-pantheon/janus/app/gate/internal/admission"
+	"github.com/go-pantheon/janus/app/gate/internal/client/probe"
 	"github.com/go-pantheon/janus/app/gate/internal/client/routing"
 	playerv1 "github.com/go-pantheon/janus/gen/api/server/player/intra/v1"
 	roomv1 "github.com/go-pantheon/janus/gen/api/server/room/intra/v1"
@@ -100,17 +102,36 @@ func run(args []string) error {
 	return err
 }
 
+func localGate(services []staticService, until time.Time) (*admission.Gate, func()) {
+	var playerBoot, roomBoot string
+	for _, d := range services {
+		if d.name == playerService {
+			playerBoot = d.boot
+		} else {
+			roomBoot = d.boot
+		}
+	}
+	return probe.NewLoopbackGate(playerBoot, roomBoot, until)
+}
+
 func runScenario(ctx context.Context, id int64, services []staticService, resume bool) (err error) {
 	profile.Init("janus.gate.service", profile.ProfileDev, demoColor, 1, "demo", "janus-room")
 	profile.SetGRPCEndpoint(&url.URL{Scheme: "grpc", Host: "127.0.0.1:0"})
+	until, ok := ctx.Deadline()
+	if !ok {
+		return errors.New("本地演示需要运行期限")
+	}
+	g, withdraw := localGate(services, until)
+	defer withdraw()
 	var rooms roomv1.TunnelServiceClient
+	var downstream observedRoom
 	var players playerv1.TunnelServiceClient
 	for _, d := range services {
 		shards := uint64(1)
 		if d.name == playerService {
 			shards = 0
 		}
-		conn, dialErr := routing.Dial(d, d.name, shards, nil, grpc.WithNoProxy())
+		conn, dialErr := routing.Dial(d, d.name, shards, g, grpc.WithNoProxy())
 		if dialErr != nil {
 			return dialErr
 		}
@@ -130,7 +151,8 @@ func runScenario(ctx context.Context, id int64, services []staticService, resume
 		if d.name == playerService {
 			players = playerv1.NewTunnelServiceClient(cc)
 		} else {
-			rooms = roomv1.NewTunnelServiceClient(cc)
+			downstream.TunnelServiceClient = roomv1.NewTunnelServiceClient(cc)
+			rooms = &downstream
 		}
 	}
 	c, err := issueCredentials()
@@ -138,7 +160,7 @@ func runScenario(ctx context.Context, id int64, services []staticService, resume
 		return err
 	}
 	directory := new(offlineDirectory)
-	srv, addr, err := startGateway(ctx, rooms, players, directory)
+	srv, addr, err := startGateway(ctx, rooms, players, directory, g)
 	if err != nil {
 		return err
 	}
@@ -149,7 +171,17 @@ func runScenario(ctx context.Context, id int64, services []staticService, resume
 		}
 		return playJourney(ctx, addr, c, id)
 	}
-	if err := play(ctx, addr, id, c, resume); err != nil {
+	outage := func(ctx context.Context, owner *roomClient) error {
+		registration := func(healthy bool) {
+			if healthy {
+				g.ReportUntil(admission.Registration, until, nil)
+			} else {
+				g.Report(admission.Registration, false)
+			}
+		}
+		return checkOutage(ctx, owner, registration, downstream.commands.Load)
+	}
+	if err := playWithOutage(ctx, addr, id, c, resume, outage); err != nil {
 		return err
 	}
 	want := int32(3)

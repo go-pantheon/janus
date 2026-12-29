@@ -16,6 +16,7 @@ import (
 	"github.com/go-pantheon/fabrica-net/server"
 	tcp "github.com/go-pantheon/fabrica-net/tcp/server"
 	"github.com/go-pantheon/fabrica-net/xnet"
+	"github.com/go-pantheon/janus/app/gate/internal/admission"
 	"github.com/go-pantheon/janus/app/gate/internal/conf"
 	"github.com/go-pantheon/janus/app/gate/internal/intra/net/service"
 	"github.com/go-pantheon/janus/app/gate/internal/router"
@@ -74,7 +75,7 @@ func (*offlineDirectory) RenewSelf(context.Context, string, int64, string) error
 	return xerrors.ErrRouteTableNotFound
 }
 
-func startGateway(ctx context.Context, rooms roomv1.TunnelServiceClient, players playerv1.TunnelServiceClient, directory *offlineDirectory) (*tcp.Server, string, error) {
+func startGateway(ctx context.Context, rooms roomv1.TunnelServiceClient, players playerv1.TunnelServiceClient, directory *offlineDirectory, g *admission.Gate) (*tcp.Server, string, error) {
 	// Endpoint reports the configured literal :0. Let the OS choose a port,
 	// then require Fabrica to bind that exact address before sharing it.
 	probe, err := (&net.ListenConfig{}).Listen(ctx, "tcp4", "127.0.0.1:0")
@@ -86,7 +87,7 @@ func startGateway(ctx context.Context, rooms roomv1.TunnelServiceClient, players
 		return nil, "", err
 	}
 	logger := slog.Default()
-	svc := service.NewTCPService(logger, &conf.Label{Encrypted: true}, &router.RouteTable{RouteTable: directory}, nil, players, rooms)
+	svc := service.NewGatewayService(logger, &conf.Label{Encrypted: true}, &router.RouteTable{RouteTable: directory}, nil, players, rooms, g)
 	cfg := netconf.Default()
 	cfg.Worker.WorkerSize = 1
 	srv, err := tcp.NewServer(addr, demoGateway{Service: svc, player: players != nil, room: rooms != nil}, server.WithConf(cfg), server.WithLogger(logger),

@@ -102,23 +102,7 @@ func (c *roomClient) exchange(ctx context.Context, q *pkt.Packet, target int64, 
 }
 
 func (c *roomClient) exchangeWithPush(ctx context.Context, q *pkt.Packet, target int64, in, out proto.Message, remaining int) error {
-	var err error
-	q.Data, err = proto.Marshal(in)
-	if err != nil {
-		return err
-	}
-	raw, err := proto.Marshal(q)
-	if err != nil {
-		return err
-	}
-	wire, err := c.cipher.Encrypt(raw)
-	if err != nil {
-		return err
-	}
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	if err := c.codec.Encode(wire); err != nil {
+	if err := c.sendPacket(ctx, q, in); err != nil {
 		return err
 	}
 	for {
@@ -141,6 +125,26 @@ func (c *roomClient) exchangeWithPush(ctx context.Context, q *pkt.Packet, target
 		}
 		return decodeBody(&reply, out)
 	}
+}
+
+func (c *roomClient) sendPacket(ctx context.Context, q *pkt.Packet, in proto.Message) error {
+	var err error
+	q.Data, err = proto.Marshal(in)
+	if err != nil {
+		return err
+	}
+	raw, err := proto.Marshal(q)
+	if err != nil {
+		return err
+	}
+	wire, err := c.cipher.Encrypt(raw)
+	if err != nil {
+		return err
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	return c.codec.Encode(wire)
 }
 
 func (c *roomClient) readPacket(reply *pkt.Packet) error {
