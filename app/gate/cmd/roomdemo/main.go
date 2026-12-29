@@ -98,7 +98,10 @@ func runScenario(ctx context.Context, id int64, d staticService, resume bool) (e
 	ready, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
 	if err := waitService(ready, cc); err != nil {
-		return err
+		if d.name == playerService {
+			return fmt.Errorf("玩家服务 Player: %w", err)
+		}
+		return fmt.Errorf("房间服务 Room: %w", err)
 	}
 	c, err := issueCredentials()
 	if err != nil {
