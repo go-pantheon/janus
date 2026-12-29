@@ -16,6 +16,7 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 	"google.golang.org/grpc/test/bufconn"
+	"google.golang.org/protobuf/proto"
 )
 
 // Count requests at the server, after both gRPC and clientv3 interceptors.
@@ -160,7 +161,7 @@ func (s *testRegistry) Txn(ctx context.Context, tx *pb.TxnRequest) (*pb.TxnRespo
 			}
 			r := &pb.RangeResponse{}
 			if row := s.rows[string(read.Key)]; row != nil {
-				r.Kvs, r.Count = []*mvccpb.KeyValue{row}, 1
+				r.Kvs, r.Count = []*mvccpb.KeyValue{proto.CloneOf(row)}, 1
 			}
 			out.Responses = append(out.Responses, &pb.ResponseOp{Response: &pb.ResponseOp_ResponseRange{ResponseRange: r}})
 		}
@@ -284,4 +285,21 @@ func (s *testRegistry) remove(ctx context.Context, tx *pb.TxnRequest) (*pb.TxnRe
 		s.rows["other"] = &mvccpb.KeyValue{Key: []byte("other"), Lease: s.next}
 	}
 	return out, nil
+}
+
+func TestRegistryReadSnapshot(t *testing.T) {
+	t.Parallel()
+	row := &mvccpb.KeyValue{Key: []byte(pendingKey), Value: []byte("boot"), ModRevision: 3}
+	store := &testRegistry{rows: map[string]*mvccpb.KeyValue{pendingKey: row}}
+	req := new(pb.TxnRequest)
+	for _, key := range []string{instancePrefix + "boot", slotKey, pendingKey} {
+		req.Success = append(req.Success, &pb.RequestOp{Request: &pb.RequestOp_RequestRange{RequestRange: &pb.RangeRequest{Key: []byte(key)}}})
+	}
+	reply, err := store.Txn(t.Context(), req)
+	require.NoError(t, err)
+	row.ModRevision++
+	row.Value[0] = 'x'
+	snapshot := reply.Responses[2].GetResponseRange().Kvs[0]
+	require.Equal(t, int64(3), snapshot.ModRevision)
+	require.Equal(t, "boot", string(snapshot.Value))
 }
