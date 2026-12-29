@@ -1,0 +1,17 @@
+package main
+
+import (
+	"testing"
+
+	"github.com/stretchr/testify/require"
+)
+
+func TestInvalidRoomArgs(t *testing.T) {
+	t.Parallel()
+	for _, id := range []string{"", "0", "-1", "9223372036854775808", "0x48", "1.2"} {
+		require.ErrorContains(t, run([]string{"--room", id, "--addr", "127.0.0.1:1", "--boot", "demo"}), "正整数")
+	}
+	for _, boot := range []string{"", "bad boot", "x\n"} {
+		require.ErrorContains(t, run([]string{"--addr", "127.0.0.1:1", "--boot", boot}), "boot")
+	}
+}

@@ -1,0 +1,173 @@
+package main
+
+import (
+	"context"
+	"crypto/ed25519"
+	"io"
+	"math"
+	"net"
+	"strconv"
+	"testing"
+	"time"
+
+	"github.com/go-pantheon/fabrica-net/tcp/frame"
+	"github.com/go-pantheon/fabrica-net/xnet"
+	"github.com/go-pantheon/fabrica-util/security/ecdh"
+	msg "github.com/go-pantheon/janus/gen/api/client/message"
+	mod "github.com/go-pantheon/janus/gen/api/client/module"
+	pkt "github.com/go-pantheon/janus/gen/api/client/packet"
+	seq "github.com/go-pantheon/janus/gen/api/client/sequence"
+	"github.com/stretchr/testify/require"
+	"google.golang.org/protobuf/proto"
+)
+
+// The scripted peer checks only the public wire contract, independent of the gateway.
+type demoPeer struct {
+	conn  net.Conn
+	codec xnet.Codec
+	key   xnet.Cryptor
+	index int32
+}
+
+func (p *demoPeer) read(t *testing.T) *pkt.Packet {
+	t.Helper()
+	data, release, err := p.codec.Decode()
+	require.NoError(t, err)
+	defer release()
+	raw, err := p.key.Decrypt(data)
+	require.NoError(t, err)
+	q := new(pkt.Packet)
+	require.NoError(t, proto.Unmarshal(raw, q))
+	return q
+}
+
+func (p *demoPeer) reply(t *testing.T, q *pkt.Packet, body proto.Message) {
+	t.Helper()
+	data, err := proto.Marshal(body)
+	require.NoError(t, err)
+	raw, err := proto.Marshal(&pkt.Packet{
+		Mod: q.Mod, Seq: q.Seq, Index: q.Index, Obj: q.RouteId, RouteId: q.RouteId, Data: data,
+	})
+	require.NoError(t, err)
+	wire, err := p.key.Encrypt(raw)
+	require.NoError(t, err)
+	require.NoError(t, p.codec.Encode(wire))
+}
+
+func (p *demoPeer) request(t *testing.T, id int64, op seq.RoomSeq, body proto.Message) *pkt.Packet {
+	t.Helper()
+	q := p.read(t)
+	data, err := proto.Marshal(body)
+	require.NoError(t, err)
+	want := &pkt.Packet{Mod: int32(mod.ModuleID_Room), Seq: int32(op), Index: p.index, RouteId: id, Data: data}
+	require.True(t, proto.Equal(want, q), "want %v, got %v", want, q)
+	p.index++
+	return q
+}
+
+func acceptDemoPeer(t *testing.T, l net.Listener, ticket string, client ed25519.PublicKey, server ed25519.PrivateKey, start int32) *demoPeer {
+	t.Helper()
+	conn, err := l.Accept()
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, conn.Close()) })
+	require.NoError(t, conn.SetDeadline(time.Now().Add(5*time.Second)))
+	p := &demoPeer{conn: conn, codec: frame.New(conn), key: xnet.NewUnCryptor(), index: start}
+	q := p.read(t)
+	require.Equal(t, int32(mod.ModuleID_System), q.Mod)
+	require.Equal(t, int32(seq.SystemSeq_Handshake), q.Seq)
+	require.Zero(t, q.RouteId)
+	require.Zero(t, q.Obj)
+	var hello msg.CSHandshake
+	require.NoError(t, proto.Unmarshal(q.Data, &hello))
+	require.Equal(t, ticket, hello.Token)
+	require.True(t, ed25519.Verify(client, hello.Pub, hello.Sign))
+	pub, err := ecdh.ParseKey(hello.Pub)
+	require.NoError(t, err)
+	info, err := xnet.NewECDHInfoWithGenSelfPair(pub)
+	require.NoError(t, err)
+	key := info.SelfPublicKey()
+	p.reply(t, q, &msg.SCHandshake{Pub: key, Sign: ed25519.Sign(server, key), Timestamp: time.Now().Unix(), StartIndex: start})
+	p.key, err = xnet.NewCryptor(info.SharedKey())
+	require.NoError(t, err)
+	return p
+}
+
+func testDemoPlay(t *testing.T, id int64, fault string) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(t.Context(), 6*time.Second)
+	defer cancel()
+	l, err := (&net.ListenConfig{}).Listen(ctx, "tcp4", "127.0.0.1:0")
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, l.Close()) })
+	require.NoError(t, l.(*net.TCPListener).SetDeadline(time.Now().Add(5*time.Second)))
+	client, priv, err := ed25519.GenerateKey(nil)
+	require.NoError(t, err)
+	pub, server, err := ed25519.GenerateKey(nil)
+	require.NoError(t, err)
+	done := make(chan error, 1)
+	go func() { done <- play(ctx, l.Addr().String(), id, [2]string{"first", "second"}, priv, pub) }()
+
+	if fault == "signature" {
+		acceptDemoPeer(t, l, "first", client, priv, 9)
+		require.ErrorContains(t, <-done, "签名")
+		return
+	}
+	owner := acceptDemoPeer(t, l, "first", client, server, 9)
+	guest := acceptDemoPeer(t, l, "second", client, server, 23)
+	require.NotEqual(t, owner.key.Key(), guest.key.Key())
+	create := owner.request(t, id, seq.RoomSeq_CreateRoom, &msg.CSCreateRoom{RoomType: 4})
+	if fault == "lost" || fault == "cancel" {
+		if fault == "cancel" {
+			cancel()
+		} else {
+			require.NoError(t, owner.conn.(*net.TCPConn).CloseWrite())
+		}
+		require.ErrorContains(t, <-done, "未确认")
+		for _, p := range []*demoPeer{owner, guest} {
+			_, err := p.conn.Read(make([]byte, 1))
+			require.ErrorIs(t, err, io.EOF)
+		}
+		return
+	}
+	owner.reply(t, create, &msg.SCCreateRoom{Code: msg.SCCreateRoom_Succeeded, Room: demoSnapshot(id, 17)})
+	apply := guest.request(t, id, seq.RoomSeq_RequestToJoinRoom, &msg.CSRequestToJoinRoom{})
+	guest.reply(t, apply, &msg.SCRequestToJoinRoom{Code: msg.SCRequestToJoinRoom_Succeeded})
+	detail := func(p *demoPeer, r *msg.RoomProto) {
+		t.Helper()
+		q := p.request(t, id, seq.RoomSeq_RoomDetail, &msg.CSRoomDetail{})
+		p.reply(t, q, &msg.SCRoomDetail{Code: msg.SCRoomDetail_Succeeded, Room: r})
+	}
+	detail(guest, demoSnapshot(id))
+	approval := &msg.CSApproveRequestToJoinRoom{UserId: 82}
+	self := guest.request(t, id, seq.RoomSeq_ApproveRequestToJoinRoom, approval)
+	if fault == "refusal" {
+		guest.reply(t, self, &msg.SCApproveRequestToJoinRoom{Code: msg.SCApproveRequestToJoinRoom_ErrNotInRoom})
+		require.ErrorContains(t, <-done, "ErrNotInRoom")
+		return
+	}
+	guest.reply(t, self, &msg.SCApproveRequestToJoinRoom{Code: msg.SCApproveRequestToJoinRoom_ErrUnauthorized})
+	pending := demoSnapshot(id, 17)
+	pending.Requests = []int64{82}
+	detail(owner, pending)
+	approve := owner.request(t, id, seq.RoomSeq_ApproveRequestToJoinRoom, approval)
+	owner.reply(t, approve, &msg.SCApproveRequestToJoinRoom{Code: msg.SCApproveRequestToJoinRoom_Succeeded})
+	detail(owner, demoSnapshot(id, 17, 82))
+	detail(guest, demoSnapshot(id, 17, 82))
+	require.NoError(t, <-done)
+}
+
+func TestDemoEncryptedTCP(t *testing.T) {
+	t.Parallel()
+	for _, id := range []int64{1, 72, math.MaxInt64} {
+		t.Run(strconv.FormatInt(id, 10), func(t *testing.T) {
+			t.Parallel()
+			testDemoPlay(t, id, "")
+		})
+	}
+	for _, fault := range []string{"signature", "lost", "cancel", "refusal"} {
+		t.Run(fault, func(t *testing.T) {
+			t.Parallel()
+			testDemoPlay(t, 72, fault)
+		})
+	}
+}
