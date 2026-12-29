@@ -3,6 +3,7 @@ package main
 import (
 	"testing"
 
+	msg "github.com/go-pantheon/janus/gen/api/client/message"
 	mod "github.com/go-pantheon/janus/gen/api/client/module"
 	pkt "github.com/go-pantheon/janus/gen/api/client/packet"
 	seq "github.com/go-pantheon/janus/gen/api/client/sequence"
@@ -40,4 +41,14 @@ func TestJourneyTimeWindow(t *testing.T) {
 	require.Error(t, checkSeconds("Heartbeat", now+1800, now, now+1))
 	require.Error(t, checkSeconds("Show current time", now+30, now+1800, now+1801))
 	require.NoError(t, checkSeconds("Show current time", now+1800, now+1800, now+1801))
+}
+
+func TestLoginRequiresInitialHero(t *testing.T) {
+	t.Parallel()
+	require.Error(t, checkInitialHero(nil))
+	h := &msg.HeroProto{Id: 2}
+	user := &msg.UserProto{HeroList: &msg.UserHeroListProto{Heroes: map[int64]*msg.HeroProto{1: h}}}
+	require.Error(t, checkInitialHero(user))
+	h.Id = 1
+	require.NoError(t, checkInitialHero(user))
 }

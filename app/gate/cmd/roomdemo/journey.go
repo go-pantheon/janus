@@ -29,6 +29,13 @@ func playJourney(ctx context.Context, addr string, creds *credentials) error {
 	return ctx.Err()
 }
 
+func checkInitialHero(user *msg.UserProto) error {
+	if user.GetHeroList().GetHeroes()[1].GetId() != 1 {
+		return fmt.Errorf("登录存档缺少英雄 1")
+	}
+	return nil
+}
+
 func firstVisit(ctx context.Context, c *roomClient) error {
 	user, err := c.login(ctx, false)
 	if err != nil {
@@ -38,7 +45,7 @@ func firstVisit(ctx context.Context, c *roomClient) error {
 	if amount != 10 {
 		return fmt.Errorf("道具 3 初始余额应为 10，实际为 %d", amount)
 	}
-	if _, err := fmt.Printf("初始道具 3 余额 %d\n", amount); err != nil {
+	if _, err := fmt.Printf("初建英雄 1，初始道具 3 余额 %d\n", amount); err != nil {
 		return err
 	}
 	if err := c.changeTime(ctx, "30"); err != nil {
@@ -75,7 +82,7 @@ func reloadVisit(ctx context.Context, c *roomClient) error {
 	if name != journeyName {
 		return fmt.Errorf("重载昵称应为 %s，实际为 %q", journeyName, name)
 	}
-	if _, err := fmt.Printf("重载昵称 %s\n", name); err != nil {
+	if _, err := fmt.Printf("重载英雄 1，重载昵称 %s\n", name); err != nil {
 		return err
 	}
 	if err := c.checkAdjustedTime(ctx, "重载后核对偏移 +30 分钟"); err != nil {
@@ -115,7 +122,7 @@ func (c *roomClient) login(ctx context.Context, reconnect bool) (*msg.UserProto,
 	if err := checkSeconds("Login", reply.ServerTime, before, time.Now().Unix()); err != nil {
 		return nil, err
 	}
-	return reply.User, nil
+	return reply.User, checkInitialHero(reply.User)
 }
 
 func (c *roomClient) checkAdjustedTime(ctx context.Context, step string) error {
