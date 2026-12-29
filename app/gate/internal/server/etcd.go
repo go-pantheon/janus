@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"sync"
 	"time"
 
@@ -28,7 +29,7 @@ func registrationClient(cfg etcd.Config) (*etcd.Client, error) {
 	return etcd.New(cfg)
 }
 
-func NewRegistrar(conf *conf.Registry, d *data.Data, g *admission.Gate) (*Registration, func(), error) {
+func NewRegistrar(conf *conf.Registry, d *data.Data, g *admission.Gate, plan *Deployment) (*Registration, func(), error) {
 	client, err := registrationClient(etcd.Config{
 		Endpoints: conf.Etcd.Endpoints,
 		Username:  conf.Etcd.Username,
@@ -38,7 +39,7 @@ func NewRegistrar(conf *conf.Registry, d *data.Data, g *admission.Gate) (*Regist
 		return nil, nil, fmt.Errorf("create etcd client failed: %w", err)
 	}
 	ping := func(ctx context.Context) bool { return d.Rdb.Ping(ctx).Err() == nil }
-	rr := &gateRegistrar{client: client, gate: g}
+	rr := &gateRegistrar{client: client, gate: g, plan: plan}
 	r := newRegistration(g, rr, ping, rr.valid)
 	return r, func() {
 		r.cancel()
@@ -56,22 +57,23 @@ type registrationRow struct {
 // Registration.Start owns one boot and serializes acquisition, probes and
 // withdrawal. Stop only cancels its context. Never reacquire a lost slot.
 type gateRegistrar struct {
-	client   *etcd.Client
-	gate     *admission.Gate
-	endpoint string
-	conn     *grpc.ClientConn
-	cluster  uint64
-	lease    etcd.LeaseID
-	revision int64
-	rows     [3]registrationRow
-	unused   bool
-	retire   sync.Once
-	result   error
+	client    *etcd.Client
+	gate      *admission.Gate
+	endpoints []string
+	plan      *Deployment
+	conn      *grpc.ClientConn
+	cluster   uint64
+	lease     etcd.LeaseID
+	revision  int64
+	rows      [3]registrationRow
+	unused    bool
+	retire    sync.Once
+	result    error
 }
 
 func (r *gateRegistrar) sameTarget() bool {
 	eps := r.client.Endpoints()
-	return len(eps) == 1 && eps[0] == r.endpoint && r.client.ActiveConnection() == r.conn
+	return len(eps) > 0 && slices.Equal(eps, r.endpoints) && r.client.ActiveConnection() == r.conn
 }
 
 // etcd can omit a nested header. Any identity it supplies must agree
@@ -82,14 +84,12 @@ func (r *gateRegistrar) consistent(h *pb.ResponseHeader, revision int64) bool {
 }
 
 func (r *gateRegistrar) Register(ctx context.Context, si *registry.ServiceInstance) error {
-	if r.conn != nil || !validGateInstance(si) || si.ID != r.gate.ID() {
+	if r.conn != nil || !r.plan.matches(si) || si.ID != r.gate.ID() {
 		return errors.New("invalid gateway registration identity")
 	}
-	eps := r.client.Endpoints()
-	if len(eps) != 1 || eps[0] == "" {
-		return errors.New("gateway requires one registry endpoint")
+	if err := r.pinTarget(ctx); err != nil {
+		return err
 	}
-	r.endpoint, r.conn = eps[0], r.client.ActiveConnection()
 	value, err := json.Marshal(si)
 	if err != nil {
 		return err
@@ -98,7 +98,8 @@ func (r *gateRegistrar) Register(ctx context.Context, si *registry.ServiceInstan
 	if err != nil {
 		return err
 	}
-	if grant == nil || grant.ID <= 0 || grant.Error != "" || grant.GetClusterId() == 0 || !r.sameTarget() {
+	if grant == nil || grant.ID <= 0 || grant.Error != "" || grant.GetClusterId() == 0 ||
+		(r.plan != nil && grant.GetClusterId() != r.plan.cluster) || !r.sameTarget() {
 		return errors.New("invalid gateway lease grant")
 	}
 	r.lease, r.cluster = grant.ID, grant.GetClusterId()
@@ -195,4 +196,30 @@ func (r *gateRegistrar) matches(resp *etcd.TxnResponse) bool {
 		}
 	}
 	return true
+}
+
+// Check the configured topology before acquiring any lease. The
+// deployment must keep each address on this cluster for the boot lifetime.
+func (r *gateRegistrar) pinTarget(ctx context.Context) error {
+	eps := r.client.Endpoints()
+	if r.plan == nil {
+		if len(eps) != 1 || eps[0] == "" {
+			return errors.New("gateway requires one registry endpoint")
+		}
+	} else {
+		if !slices.Equal(eps, r.plan.endpoints) {
+			return errors.New("gateway registry endpoints changed")
+		}
+		for i, ep := range eps {
+			resp, err := r.client.Status(ctx, ep)
+			if err != nil || resp == nil || resp.Header.GetClusterId() != r.plan.cluster {
+				return fmt.Errorf("gateway registry endpoint %d: cannot confirm configured cluster", i+1)
+			}
+		}
+	}
+	r.endpoints, r.conn = slices.Clone(eps), r.client.ActiveConnection()
+	if !r.sameTarget() || ctx.Err() != nil {
+		return errors.New("gateway registry target changed")
+	}
+	return nil
 }

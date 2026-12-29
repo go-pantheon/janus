@@ -24,7 +24,7 @@ import (
 
 // Injectors from wire.go:
 
-func initApp(confServer *conf.Server, label *conf.Label, registry *conf.Registry, confData *conf.Data, logger *slog.Logger, healthServer *health.Server, gate *admission.Gate) (*kratos.App, func(), error) {
+func initApp(confServer *conf.Server, label *conf.Label, registry *conf.Registry, confData *conf.Data, logger *slog.Logger, healthServer *health.Server, gate *admission.Gate, deployment *server.Deployment) (*kratos.App, func(), error) {
 	dataData, cleanup, err := data.NewData(confData)
 	if err != nil {
 		return nil, nil, err
@@ -79,7 +79,7 @@ func initApp(confServer *conf.Server, label *conf.Label, registry *conf.Registry
 	pushServiceServer := v1.NewPushService(logger, tcpServer)
 	httpServer := server.NewHTTPServer(confServer, logger, pushServiceServer, gate)
 	grpcServer := server.NewGRPCServer(confServer, logger, pushServiceServer, gate)
-	registration, cleanup5, err := server.NewRegistrar(registry, dataData, gate)
+	registration, cleanup5, err := server.NewRegistrar(registry, dataData, gate, deployment)
 	if err != nil {
 		cleanup4()
 		cleanup3()

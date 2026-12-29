@@ -158,6 +158,17 @@ func run() (err error) {
 		return err
 	}
 
+	pod := os.Getenv("PANTHEON_POD_IP")
+	cluster, configured := os.LookupEnv("PANTHEON_GATE_CLUSTER_ID")
+	if configured && cluster == "" {
+		return errors.New("empty gateway cluster ID")
+	}
+	plan, err := server.NewDeployment(bc.Label, bc.Server, &rc, pod, cluster)
+	if err != nil {
+		slog.Error("invalid gateway deployment", "reason", err)
+		return err
+	}
+
 	var sc conf.Secret
 
 	if err := c.Scan(&sc); err != nil {
@@ -177,11 +188,17 @@ func run() (err error) {
 
 	logger := xlog.Init(bc.Log.Type, bc.Log.Level, bc.Label.Profile, bc.Label.Color, bc.Label.Service, bc.Label.Version, bc.Label.Node)
 
-	h, err := gatewayHealth(bc.Server.GetHealth(), bc.Server.GetHttp().GetAddr(), os.Getenv("PANTHEON_POD_IP"), os.Getenv("PANTHEON_SCHEMA_MODE") == "verify")
-	if err != nil {
-		return err
+	var h *health.Server
+	if plan == nil {
+		h, err = gatewayHealth(bc.Server.GetHealth(), bc.Server.GetHttp().GetAddr(), pod, os.Getenv("PANTHEON_SCHEMA_MODE") == "verify")
+		if err != nil {
+			return err
+		}
+	} else {
+		h = health.NewServer(bc.Server.GetHealth())
+		http.Endpoint(&url.URL{Scheme: "http", Host: plan.HealthAddress()})(h.Server)
 	}
-	app, cleanup, err := initApp(bc.Server, bc.Label, &rc, bc.Data, logger, h, g)
+	app, cleanup, err := initApp(bc.Server, bc.Label, &rc, bc.Data, logger, h, g, plan)
 	if err != nil {
 		return err
 	}
