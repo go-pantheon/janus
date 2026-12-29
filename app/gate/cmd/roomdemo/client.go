@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"net/netip"
 	"time"
 
 	"github.com/go-pantheon/fabrica-net/tcp/frame"
@@ -28,6 +29,10 @@ type roomClient struct {
 }
 
 func dialRoomClient(ctx context.Context, addr string, uid, roomID int64, ticket string, clientKey ed25519.PrivateKey, serverKey ed25519.PublicKey) (*roomClient, func(), error) {
+	endpoint, err := netip.ParseAddrPort(addr)
+	if err != nil || endpoint.Addr() != netip.AddrFrom4([4]byte{127, 0, 0, 1}) || endpoint.Port() == 0 {
+		return nil, nil, errors.New("网关必须使用 127.0.0.1 回环地址和非零端口")
+	}
 	conn, err := (&net.Dialer{}).DialContext(ctx, "tcp4", addr)
 	if err != nil {
 		return nil, nil, err
@@ -59,7 +64,7 @@ func (c *roomClient) handshake(ctx context.Context, ticket string, clientKey ed2
 	q := &pkt.Packet{Mod: int32(mod.ModuleID_System), Seq: int32(seq.SystemSeq_Handshake)}
 	hello := &msg.CSHandshake{Token: ticket, Pub: public[:], Sign: sig.Sign, Timestamp: time.Now().Unix()}
 	var reply msg.SCHandshake
-	if err := c.exchange(ctx, q, hello, &reply); err != nil {
+	if err := c.exchange(ctx, q, 0, hello, &reply); err != nil {
 		return err
 	}
 	if !certificate.Verify(serverKey, reply.Pub, reply.Sign) {
@@ -84,14 +89,14 @@ func (c *roomClient) handshake(ctx context.Context, ticket string, clientKey ed2
 
 func (c *roomClient) call(ctx context.Context, op seq.RoomSeq, in, out proto.Message) error {
 	q := &pkt.Packet{Mod: int32(mod.ModuleID_Room), Seq: int32(op), Index: c.index, RouteId: c.roomID}
-	if err := c.exchange(ctx, q, in, out); err != nil {
+	if err := c.exchange(ctx, q, c.roomID, in, out); err != nil {
 		return fmt.Errorf("用户 %d 房间 %d %s 序号 %d 未确认，停止且不重试：%w", c.uid, c.roomID, op, q.Index, err)
 	}
 	c.index++
 	return nil
 }
 
-func (c *roomClient) exchange(ctx context.Context, q *pkt.Packet, in, out proto.Message) error {
+func (c *roomClient) exchange(ctx context.Context, q *pkt.Packet, target int64, in, out proto.Message) error {
 	var err error
 	q.Data, err = proto.Marshal(in)
 	if err != nil {
@@ -124,7 +129,7 @@ func (c *roomClient) exchange(ctx context.Context, q *pkt.Packet, in, out proto.
 	if err := proto.Unmarshal(raw, &reply); err != nil {
 		return err
 	}
-	if err := matchReply(q, &reply); err != nil {
+	if err := matchReply(q, &reply, target); err != nil {
 		return err
 	}
 	if reply.Compress {
@@ -136,9 +141,9 @@ func (c *roomClient) exchange(ctx context.Context, q *pkt.Packet, in, out proto.
 	return proto.Unmarshal(reply.Data, out)
 }
 
-func matchReply(q, r *pkt.Packet) error {
+func matchReply(q, r *pkt.Packet, target int64) error {
 	if r.Mod != q.Mod || r.Seq != q.Seq || r.Index != q.Index || r.ConnId != q.ConnId ||
-		r.RouteId != q.RouteId || r.Obj != q.RouteId || r.FragId != 0 || r.FragCount != 0 || r.FragIndex != 0 {
+		r.RouteId != target || r.Obj != target || r.FragId != 0 || r.FragCount != 0 || r.FragIndex != 0 {
 		return fmt.Errorf("回包不匹配，mod=%d seq=%d index=%d conn=%d route_id=%d obj=%d frag=%d/%d/%d",
 			r.Mod, r.Seq, r.Index, r.ConnId, r.RouteId, r.Obj, r.FragId, r.FragIndex, r.FragCount)
 	}

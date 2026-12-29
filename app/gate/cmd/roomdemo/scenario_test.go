@@ -63,7 +63,7 @@ func TestDemoReplyCorrelation(t *testing.T) {
 	q := &pkt.Packet{Mod: 3, Seq: 2, Index: 9, RouteId: math.MaxInt64}
 	reply := proto.CloneOf(q)
 	reply.Obj = q.RouteId
-	require.NoError(t, matchReply(q, reply))
+	require.NoError(t, matchReply(q, reply, q.RouteId))
 	for _, change := range []func(*pkt.Packet){
 		func(r *pkt.Packet) { r.Mod++ },
 		func(r *pkt.Packet) { r.Seq++ },
@@ -77,7 +77,7 @@ func TestDemoReplyCorrelation(t *testing.T) {
 	} {
 		r := proto.CloneOf(reply)
 		change(r)
-		require.Error(t, matchReply(q, r))
+		require.Error(t, matchReply(q, r, q.RouteId))
 	}
 }
 

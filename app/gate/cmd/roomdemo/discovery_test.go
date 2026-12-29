@@ -11,10 +11,10 @@ import (
 func TestStaticRoom(t *testing.T) {
 	t.Parallel()
 	for _, addr := range []string{"localhost:5", "127.0.0.1:0", "127.0.0.1:65536", "0.0.0.0:5", "[::1]:5", "192.0.2.1:9", "127.0.0.1:5/path"} {
-		_, err := (staticRoom{addr, "boot"}).Watch(t.Context(), roomService)
+		_, err := (staticService{roomService, addr, "boot"}).Watch(t.Context(), roomService)
 		require.Error(t, err, addr)
 	}
-	d := staticRoom{"127.0.0.1:65535", "boot-17"}
+	d := staticService{roomService, "127.0.0.1:65535", "boot-17"}
 	_, err := d.Watch(t.Context(), "roma.player.service")
 	require.Error(t, err)
 	w, err := d.Watch(t.Context(), roomService)

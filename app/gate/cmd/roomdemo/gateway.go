@@ -21,19 +21,29 @@ import (
 	"github.com/go-pantheon/janus/app/gate/internal/router"
 	mod "github.com/go-pantheon/janus/gen/api/client/module"
 	pkt "github.com/go-pantheon/janus/gen/api/client/packet"
+	playerv1 "github.com/go-pantheon/janus/gen/api/server/player/intra/v1"
 	roomv1 "github.com/go-pantheon/janus/gen/api/server/room/intra/v1"
 	"google.golang.org/protobuf/proto"
 )
 
-type roomOnly struct{ *service.Service }
+type demoGateway struct {
+	*service.Service
+	player bool
+}
 
 // Service.Handle internally calls its own TunnelType, so check the module before dispatch.
-func (s roomOnly) Handle(ctx context.Context, ss xnet.Session, tm xnet.TunnelManager, in xnet.Pack) error {
+func (s demoGateway) Handle(ctx context.Context, ss xnet.Session, tm xnet.TunnelManager, in xnet.Pack) error {
 	var p pkt.Packet
 	if err := proto.Unmarshal(in, &p); err != nil {
 		return err
 	}
-	if p.Mod != int32(mod.ModuleID_Room) {
+	if s.player {
+		switch mod.ModuleID(p.Mod) {
+		case mod.ModuleID_User, mod.ModuleID_System, mod.ModuleID_Dev:
+		default:
+			return fmt.Errorf("玩家演示不支持模块 %d", p.Mod)
+		}
+	} else if p.Mod != int32(mod.ModuleID_Room) {
 		return fmt.Errorf("仅支持 Room 模块，收到 %d", p.Mod)
 	}
 	return s.Service.Handle(ctx, ss, tm, in)
@@ -55,7 +65,7 @@ func (*offlineDirectory) RenewSelf(context.Context, string, int64, string) error
 	return xerrors.ErrRouteTableNotFound
 }
 
-func startGateway(ctx context.Context, client roomv1.TunnelServiceClient, directory *offlineDirectory) (*tcp.Server, string, error) {
+func startGateway(ctx context.Context, rooms roomv1.TunnelServiceClient, players playerv1.TunnelServiceClient, directory *offlineDirectory) (*tcp.Server, string, error) {
 	// Endpoint reports the configured literal :0. Let the OS choose a port,
 	// then require Fabrica to bind that exact address before sharing it.
 	probe, err := (&net.ListenConfig{}).Listen(ctx, "tcp4", "127.0.0.1:0")
@@ -67,10 +77,10 @@ func startGateway(ctx context.Context, client roomv1.TunnelServiceClient, direct
 		return nil, "", err
 	}
 	logger := slog.Default()
-	svc := service.NewTCPService(logger, &conf.Label{Encrypted: true}, &router.RouteTable{RouteTable: directory}, nil, nil, client)
+	svc := service.NewTCPService(logger, &conf.Label{Encrypted: true}, &router.RouteTable{RouteTable: directory}, nil, players, rooms)
 	cfg := netconf.Default()
 	cfg.Worker.WorkerSize = 1
-	srv, err := tcp.NewServer(addr, roomOnly{svc}, server.WithConf(cfg), server.WithLogger(logger),
+	srv, err := tcp.NewServer(addr, demoGateway{Service: svc, player: players != nil}, server.WithConf(cfg), server.WithLogger(logger),
 		server.WithAfterConnect(func(_ server.InspectorFunc) server.InspectorFunc {
 			return func(ctx context.Context, w xnet.Worker) error { return svc.RegisterPublication(ctx, w.Session()) }
 		}))

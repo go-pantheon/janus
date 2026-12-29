@@ -15,7 +15,7 @@ import (
 
 func TestRoomOnly(t *testing.T) {
 	t.Parallel()
-	svc := roomOnly{new(service.Service)}
+	svc := demoGateway{Service: new(service.Service)}
 	for _, m := range []int32{0, int32(mod.ModuleID_System), -1, 9999} {
 		raw, err := proto.Marshal(&pkt.Packet{Mod: m, Seq: 1})
 		require.NoError(t, err)
@@ -34,7 +34,7 @@ func TestGatewayListener(t *testing.T) {
 	require.NoError(t, err)
 	run, stop := context.WithTimeout(t.Context(), 5*time.Second)
 	defer stop()
-	srv, addr, err := startGateway(run, nil, new(offlineDirectory))
+	srv, addr, err := startGateway(run, nil, nil, new(offlineDirectory))
 	require.NoError(t, err)
 	func() {
 		defer func() { require.NoError(t, stopGateway(srv)) }()

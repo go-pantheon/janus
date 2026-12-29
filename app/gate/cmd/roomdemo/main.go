@@ -13,7 +13,9 @@ import (
 	"time"
 
 	"github.com/go-pantheon/fabrica-kit/profile"
-	"github.com/go-pantheon/janus/app/gate/internal/client/room"
+	"github.com/go-pantheon/janus/app/gate/internal/client/routing"
+	playerv1 "github.com/go-pantheon/janus/gen/api/server/player/intra/v1"
+	roomv1 "github.com/go-pantheon/janus/gen/api/server/room/intra/v1"
 	"google.golang.org/grpc"
 )
 
@@ -28,9 +30,10 @@ func run(args []string) error {
 	flags := flag.NewFlagSet("janus-room", flag.ContinueOnError)
 	raw := flags.String("room", "72", "正整数房间 ID")
 	resume := flags.Bool("resume", false, "回收后仅重读两名成员的房间详情")
-	var d staticRoom
-	flags.StringVar(&d.addr, "addr", "", "Room 回环地址")
-	flags.StringVar(&d.boot, "boot", "", "Room boot ID")
+	journey := flags.Bool("player-journey", false, "通过 TCP 验证玩家存档与业务时间")
+	d := staticService{name: roomService}
+	flags.StringVar(&d.addr, "addr", "", "下游服务回环地址")
+	flags.StringVar(&d.boot, "boot", "", "下游服务 boot ID")
 	if err := flags.Parse(args); err != nil {
 		return err
 	}
@@ -38,17 +41,34 @@ func run(args []string) error {
 	if err != nil || id <= 0 || flags.NArg() != 0 {
 		return errors.New("用法: janus-room --room 正整数 --addr 127.0.0.1:端口 --boot ID [--resume]")
 	}
+	timeout := 20 * time.Second
+	if *journey {
+		flags.Visit(func(f *flag.Flag) {
+			if f.Name == "room" || f.Name == "resume" {
+				err = errors.New("--player-journey 不能与 --room 或 --resume 同用")
+			}
+		})
+		if err != nil {
+			return err
+		}
+		d.name = playerService
+		timeout = 15 * time.Second
+	}
 	if err := d.validate(); err != nil {
 		return err
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
-	ctx, cancel := context.WithTimeout(ctx, 20*time.Second)
+	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	if err := runScenario(ctx, id, d, *resume); err != nil {
 		return err
 	}
 	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if *journey {
+		_, err = fmt.Println("PLAYER OK")
 		return err
 	}
 	result := "DONE"
@@ -59,24 +79,25 @@ func run(args []string) error {
 	return err
 }
 
-func runScenario(ctx context.Context, id int64, d staticRoom, resume bool) (err error) {
+func runScenario(ctx context.Context, id int64, d staticService, resume bool) (err error) {
 	profile.Init("janus.gate.service", profile.ProfileDev, demoColor, 1, "demo", "janus-room")
 	profile.SetGRPCEndpoint(&url.URL{Scheme: "grpc", Host: "127.0.0.1:0"})
-	if err := os.Setenv("PANTHEON_SHARDS", "1"); err != nil {
-		return err
+	shards := uint64(1)
+	if d.name == playerService {
+		shards = 0
 	}
-	conn, err := room.Dial(d, nil, grpc.WithNoProxy())
+	conn, err := routing.Dial(d, d.name, shards, nil, grpc.WithNoProxy())
 	if err != nil {
 		return err
 	}
 	cc, ok := conn.ClientConnInterface.(*grpc.ClientConn)
 	if !ok {
-		return errors.New("无法管理 Room gRPC 连接")
+		return errors.New("无法管理下游 gRPC 连接")
 	}
 	defer func() { err = errors.Join(err, cc.Close()) }()
 	ready, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
-	if err := waitRoom(ready, cc); err != nil {
+	if err := waitService(ready, cc); err != nil {
 		return err
 	}
 	c, err := issueCredentials()
@@ -84,11 +105,21 @@ func runScenario(ctx context.Context, id int64, d staticRoom, resume bool) (err 
 		return err
 	}
 	directory := new(offlineDirectory)
-	srv, addr, err := startGateway(ctx, room.NewClient(conn), directory)
+	var rooms roomv1.TunnelServiceClient
+	var players playerv1.TunnelServiceClient
+	if d.name == playerService {
+		players = playerv1.NewTunnelServiceClient(cc)
+	} else {
+		rooms = roomv1.NewTunnelServiceClient(cc)
+	}
+	srv, addr, err := startGateway(ctx, rooms, players, directory)
 	if err != nil {
 		return err
 	}
 	defer func() { err = errors.Join(err, stopGateway(srv)) }()
+	if players != nil {
+		return playJourney(ctx, addr, c)
+	}
 	if err := play(ctx, addr, id, c, resume); err != nil {
 		return err
 	}

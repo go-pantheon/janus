@@ -1,0 +1,186 @@
+package main
+
+import (
+	"context"
+	"fmt"
+	"time"
+
+	msg "github.com/go-pantheon/janus/gen/api/client/message"
+	mod "github.com/go-pantheon/janus/gen/api/client/module"
+	pkt "github.com/go-pantheon/janus/gen/api/client/packet"
+	seq "github.com/go-pantheon/janus/gen/api/client/sequence"
+	"google.golang.org/protobuf/proto"
+)
+
+const journeyName = "Nova17"
+
+func playJourney(ctx context.Context, addr string, creds *credentials) error {
+	for _, visit := range []func(context.Context, *roomClient) error{firstVisit, reloadVisit} {
+		c, closeClient, err := dialRoomClient(ctx, addr, 17, 0, creds.tickets[0], creds.clientKey, creds.serverKey)
+		if err != nil {
+			return fmt.Errorf("玩家 17 连接或握手失败：%w", err)
+		}
+		err = visit(ctx, c)
+		closeClient()
+		if err != nil {
+			return err
+		}
+	}
+	return ctx.Err()
+}
+
+func firstVisit(ctx context.Context, c *roomClient) error {
+	user, err := c.login(ctx, false)
+	if err != nil {
+		return err
+	}
+	amount := user.GetStorage().GetItems()[3]
+	if amount != 10 {
+		return fmt.Errorf("道具 3 初始余额应为 10，实际为 %d", amount)
+	}
+	if _, err := fmt.Printf("初始道具 3 余额 %d\n", amount); err != nil {
+		return err
+	}
+	if err := c.changeTime(ctx, "30"); err != nil {
+		return err
+	}
+	if err := c.checkAdjustedTime(ctx, "调时 +30 分钟，业务时间校验通过"); err != nil {
+		return err
+	}
+	if err := c.heartbeat(ctx, 120, msg.SCHeartbeat_ErrTime); err != nil {
+		return err
+	}
+	if err := c.heartbeat(ctx, 0, msg.SCHeartbeat_Succeeded); err != nil {
+		return err
+	}
+	if _, err := fmt.Println("超差拒绝后正常心跳成功（超差 120 秒）"); err != nil {
+		return err
+	}
+	var reply msg.SCUpdateName
+	if err := c.playerCall(ctx, mod.ModuleID_User, int32(seq.UserSeq_UpdateName), &msg.CSUpdateName{Name: journeyName}, &reply); err != nil {
+		return err
+	}
+	if reply.Code != msg.SCUpdateName_Succeeded || reply.IsIllegal {
+		return fmt.Errorf("玩家 UpdateName 失败，返回 %s，非法昵称 %t", reply.Code, reply.IsIllegal)
+	}
+	return nil
+}
+
+func reloadVisit(ctx context.Context, c *roomClient) error {
+	user, err := c.login(ctx, true)
+	if err != nil {
+		return err
+	}
+	name := user.GetBasic().GetName()
+	if name != journeyName {
+		return fmt.Errorf("重载昵称应为 %s，实际为 %q", journeyName, name)
+	}
+	if _, err := fmt.Printf("重载昵称 %s\n", name); err != nil {
+		return err
+	}
+	if err := c.checkAdjustedTime(ctx, "重载后核对偏移 +30 分钟"); err != nil {
+		return err
+	}
+	if err := c.changeTime(ctx, "0"); err != nil {
+		return err
+	}
+	if err := c.checkOffset(ctx, 0); err != nil {
+		return err
+	}
+	if err := c.heartbeat(ctx, 0, msg.SCHeartbeat_Succeeded); err != nil {
+		return err
+	}
+	_, err = fmt.Println("调时归零，业务时间与系统时间一致，心跳成功")
+	return err
+}
+
+func (c *roomClient) playerCall(ctx context.Context, module mod.ModuleID, op int32, in, out proto.Message) error {
+	q := &pkt.Packet{Mod: int32(module), Seq: op, Index: c.index}
+	if err := c.exchange(ctx, q, c.uid, in, out); err != nil {
+		return fmt.Errorf("玩家 %d %s/%d 序号 %d 未确认，停止且不重试：%w", c.uid, module, op, q.Index, err)
+	}
+	c.index++
+	return nil
+}
+
+func (c *roomClient) login(ctx context.Context, reconnect bool) (*msg.UserProto, error) {
+	var reply msg.SCLogin
+	before := time.Now().Unix()
+	if err := c.playerCall(ctx, mod.ModuleID_User, int32(seq.UserSeq_Login), &msg.CSLogin{Reconnect: reconnect}, &reply); err != nil {
+		return nil, err
+	}
+	if reply.Code != msg.SCLogin_Succeeded {
+		return nil, fmt.Errorf("玩家 Login 失败，返回 %s", reply.Code)
+	}
+	if err := checkSeconds("Login", reply.ServerTime, before, time.Now().Unix()); err != nil {
+		return nil, err
+	}
+	return reply.User, nil
+}
+
+func (c *roomClient) checkAdjustedTime(ctx context.Context, step string) error {
+	if err := c.checkOffset(ctx, 30*time.Minute); err != nil {
+		return err
+	}
+	if _, err := fmt.Println(step); err != nil {
+		return err
+	}
+	for range 2 {
+		if err := c.heartbeat(ctx, 0, msg.SCHeartbeat_Succeeded); err != nil {
+			return err
+		}
+	}
+	_, err := fmt.Println("连续心跳成功（2 次），回包时间与系统时间一致")
+	return err
+}
+
+func (c *roomClient) heartbeat(ctx context.Context, skew int64, want msg.SCHeartbeat_Code) error {
+	var reply msg.SCHeartbeat
+	before := time.Now().Unix()
+	if err := c.playerCall(ctx, mod.ModuleID_System, int32(seq.SystemSeq_Heartbeat), &msg.CSHeartbeat{ClientTime: before + skew}, &reply); err != nil {
+		return err
+	}
+	if reply.Code != want {
+		return fmt.Errorf("玩家 Heartbeat 偏差 %d 秒，预期 %s，实际 %s", skew, want, reply.Code)
+	}
+	return checkSeconds("Heartbeat", reply.ServerTime, before, time.Now().Unix())
+}
+
+func (c *roomClient) dev(ctx context.Context, cmd string, args map[string]string) (string, error) {
+	var reply msg.SCDevExecute
+	in := &msg.CSDevExecute{Mod: "System", Cmd: cmd, Args: args}
+	if err := c.playerCall(ctx, mod.ModuleID_Dev, int32(seq.DevSeq_DevExecute), in, &reply); err != nil {
+		return "", err
+	}
+	if reply.Code != msg.SCDevExecute_Succeeded {
+		return "", fmt.Errorf("%s 失败，返回 %s", cmd, reply.Code)
+	}
+	return reply.Message, nil
+}
+
+func (c *roomClient) changeTime(ctx context.Context, minutes string) error {
+	_, err := c.dev(ctx, "Change time", map[string]string{"Minutes": minutes})
+	return err
+}
+
+func (c *roomClient) checkOffset(ctx context.Context, offset time.Duration) error {
+	const cmd = "Show current time"
+	before := time.Now().Add(offset).Unix()
+	shown, err := c.dev(ctx, cmd, nil)
+	if err != nil {
+		return err
+	}
+	after := time.Now().Add(offset).Unix()
+	stamp, err := time.Parse(time.DateTime+" -0700", shown)
+	if err != nil {
+		return fmt.Errorf("%s 无效：%w", cmd, err)
+	}
+	return checkSeconds(cmd, stamp.Unix(), before, after)
+}
+
+func checkSeconds(op string, got, before, after int64) error {
+	if got < before || got > after {
+		return fmt.Errorf("%s 时间 %d 不在预期区间 [%d, %d]", op, got, before, after)
+	}
+	return nil
+}

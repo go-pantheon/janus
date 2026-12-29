@@ -13,26 +13,29 @@ import (
 	"google.golang.org/grpc/connectivity"
 )
 
-const roomService = "roma.room.service"
+const (
+	roomService   = "roma.room.service"
+	playerService = "roma.player.service"
+)
 
-type staticRoom struct{ addr, boot string }
+type staticService struct{ name, addr, boot string }
 
-func (d staticRoom) validate() error {
+func (d staticService) validate() error {
 	ap, err := netip.ParseAddrPort(d.addr)
 	if err != nil || ap.Addr().String() != "127.0.0.1" || ap.Port() == 0 || ap.String() != d.addr {
-		return errors.New("房间服务地址必须为 127.0.0.1:有效端口")
+		return errors.New("服务地址必须为 127.0.0.1:有效端口")
 	}
 	if len(strings.Fields(d.boot)) != 1 || strings.TrimSpace(d.boot) != d.boot {
-		return errors.New("无效的 Room boot ID")
+		return errors.New("无效的 boot ID")
 	}
 	return nil
 }
 
-func (d staticRoom) GetService(ctx context.Context, name string) ([]*registry.ServiceInstance, error) {
+func (d staticService) GetService(ctx context.Context, name string) ([]*registry.ServiceInstance, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	if name != roomService {
+	if name != d.name {
 		return nil, fmt.Errorf("未知服务 %q", name)
 	}
 	if err := d.validate(); err != nil {
@@ -42,7 +45,7 @@ func (d staticRoom) GetService(ctx context.Context, name string) ([]*registry.Se
 		Metadata: map[string]string{profile.ProfileKey: profile.ProfileDev, profile.ColorKey: demoColor, "pantheon.boot": d.boot, "pantheon.shard": "0", "pantheon.shards": "1"}}}, nil
 }
 
-func (d staticRoom) Watch(ctx context.Context, name string) (registry.Watcher, error) {
+func (d staticService) Watch(ctx context.Context, name string) (registry.Watcher, error) {
 	instances, err := d.GetService(ctx, name)
 	if err != nil {
 		return nil, err
@@ -71,7 +74,7 @@ func (w *roomWatch) Next() ([]*registry.ServiceInstance, error) {
 
 func (w *roomWatch) Stop() error { w.cancel(); return nil }
 
-func waitRoom(ctx context.Context, cc *grpc.ClientConn) error {
+func waitService(ctx context.Context, cc *grpc.ClientConn) error {
 	cc.Connect()
 	for {
 		state := cc.GetState()
@@ -79,10 +82,10 @@ func waitRoom(ctx context.Context, cc *grpc.ClientConn) error {
 		case connectivity.Ready:
 			return ctx.Err()
 		case connectivity.TransientFailure, connectivity.Shutdown:
-			return fmt.Errorf("房间服务 Room 不可用 (%s)", state)
+			return fmt.Errorf("下游服务不可用 (%s)", state)
 		}
 		if !cc.WaitForStateChange(ctx, state) {
-			return fmt.Errorf("等待 Room 就绪失败: %w", ctx.Err())
+			return fmt.Errorf("等待下游服务就绪失败: %w", ctx.Err())
 		}
 	}
 }

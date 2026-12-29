@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"maps"
-	"net/netip"
 	"slices"
 	"strconv"
 	"time"
@@ -19,10 +18,6 @@ const demoRoomType = 4
 func play(ctx context.Context, addr string, roomID int64, c *credentials, resume bool) error {
 	if roomID <= 0 {
 		return errors.New("房间号必须为正整数")
-	}
-	endpoint, err := netip.ParseAddrPort(addr)
-	if err != nil || endpoint.Addr() != netip.AddrFrom4([4]byte{127, 0, 0, 1}) || endpoint.Port() == 0 {
-		return errors.New("网关必须使用 127.0.0.1 回环地址和非零端口")
 	}
 	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
