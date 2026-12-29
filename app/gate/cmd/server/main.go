@@ -31,6 +31,7 @@ import (
 	"github.com/go-pantheon/janus/app/gate/internal/conf"
 	"github.com/go-pantheon/janus/app/gate/internal/pkg/security"
 	"github.com/go-pantheon/janus/app/gate/internal/server"
+	pushv1 "github.com/go-pantheon/janus/app/gate/internal/service/push/v1"
 )
 
 var (
@@ -111,6 +112,9 @@ func run() (err error) {
 	}
 	if mode := os.Getenv("PANTHEON_SCHEMA_MODE"); mode != "" && mode != "verify" {
 		return errors.New("gateway does not initialize schemas")
+	}
+	if _, err := pushv1.BroadcastCallersFromEnv(); err != nil {
+		return err
 	}
 	g := admission.New()
 	control, err := g.Listen()

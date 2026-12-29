@@ -21,6 +21,26 @@ type credentials struct {
 	tickets   [2]string
 	clientKey ed25519.PrivateKey
 	serverKey ed25519.PublicKey
+	cipher    *aes.Cipher
+}
+
+func (c *credentials) issueTicket(uid, sid int64, color string) (string, error) {
+	raw, err := proto.Marshal(&gate.AuthToken{
+		AccountId: uid,
+		ServerId:  sid,
+		Status:    1,
+		Color:     color,
+		Rand:      rand.Text(),
+		Timeout:   time.Now().Add(time.Minute).Unix(),
+	})
+	if err != nil {
+		return "", err
+	}
+	sealed, err := c.cipher.Encrypt(raw)
+	if err != nil {
+		return "", err
+	}
+	return base64.URLEncoding.EncodeToString(sealed), nil
 }
 
 // security.Init installs process-wide keys once. Each run is a new process.
@@ -46,17 +66,13 @@ func issueCredentials() (*credentials, error) {
 	if err := security.Init(&conf.Secret{AccountAesKey: string(key), ServerCertPrivateKey: string(pem), ClientCert: string(client.CertPEM)}); err != nil {
 		return nil, err
 	}
-	c := &credentials{clientKey: client.KeyPair.Pri, serverKey: server.KeyPair.Pub}
+	c := &credentials{clientKey: client.KeyPair.Pri, serverKey: server.KeyPair.Pub, cipher: cipher}
 	for i, uid := range [...]int64{17, 82} {
-		raw, err := proto.Marshal(&gate.AuthToken{AccountId: uid, ServerId: 1, Status: 1, Color: demoColor, Rand: rand.Text(), Timeout: time.Now().Add(time.Minute).Unix()})
+		ticket, err := c.issueTicket(uid, 1, demoColor)
 		if err != nil {
 			return nil, err
 		}
-		sealed, err := cipher.Encrypt(raw)
-		if err != nil {
-			return nil, err
-		}
-		c.tickets[i] = base64.URLEncoding.EncodeToString(sealed)
+		c.tickets[i] = ticket
 	}
 	return c, nil
 }

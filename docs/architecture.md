@@ -17,3 +17,13 @@
 etcd 使用受信且地址稳定的同一集群。自定义部署要求启动时 1–16 个地址均能查询 Status，任何地址与预期集群不符均停止。运行期间不动态更换目标。连接、端点、租约、事务内外的归属检查继续生效。同一集群中节点名必须全局唯一。保留原 `/pantheon-local/slots/` 和 `/pantheon-local/pending/` 键，避免同一节点取得两个槽。正常退出后待清理记录仍交给原控制器，改配置不会清除它。
 
 离线运行 `go run ./app/gate/cmd/registration ../roma/tools/roomdemo/gateway.example.json 192.0.2.8 42 etcd-a:2379 etcd-b:2379` 可验证静态注册参数。运行前应另行确认控制器与下游支持所选配置。
+
+## 全服公开公告直推下行
+
+默认不启用公开公告直推，独立 `PushService.Push` 返回 `Unimplemented`，HTTP `POST /push` 永久返回 501。启用时通过 `PANTHEON_GATE_BROADCAST_CALLERS` 配置逗号分隔的唯一规范直连 IPv4 清单（显式空值、空白、重复或非 IPv4 拒绝启动），仅放行匹配直连 TCP 对端 IPv4 的 gRPC 调用，不信任任何转发头。
+
+- 下行封包号在文档中冻结，不修改 proto：`mod=7`、`seq=1`、`obj=0`、`data_version=0`，`data` 为 `1..1024` 字节合法 UTF-8 纯文本且不含控制字符。
+- 调用方通过单值 gRPC metadata `x-pantheon-color`（`[a-z][a-z0-9-]{0,31}`）与 `x-pantheon-sid`（规范正 `int64`）指定广播范围；Lares 颁发票据 `ServerId=0`，SID 仅作公开公告选服范围。
+- Janus 仅在 TCP 接入的 `afterConnect`/`afterDisconnect` 登记与按 Worker 引用注销会话，不改动 WS/KCP。单连接入队使用既有 `PushGuarded`，锁等待与队列入队共享有界期限，并与 `Connect` 换代串行，重查换代后绝不向旧连接入队，写前 `BeforeWrite` 再次核对会话有效；排空期间拒绝入队，不承诺实收、不补发。
+- 正常执行完返回 gRPC `OK`，`PushResponse.pushed` 仅在 `queued>0 && failed==0` 时为 `true`，trailer 以单值非负整数返回 `x-pantheon-queued` 与 `x-pantheon-failed`；入队前显式拒绝以单值 `x-pantheon-rejected=1` 配 `PermissionDenied` 或 `InvalidArgument`。
+- 独立包双网关演示入口为 `janus-room --downlink`（纯回环，调用同目录 `roma-broadcast`）。回退顺序：先停止上游直发，再关闭 Janus 接收白名单。

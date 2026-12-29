@@ -49,7 +49,10 @@ func NewTCPServer(c *conf.Server, logger *slog.Logger, rt *router.RouteTable, sv
 		opts = append(opts, server.WithLogger(logger))
 	}
 
-	opts = append(opts, server.WithAfterConnect(afterConnect(svc)))
+	opts = append(opts,
+		server.WithAfterConnect(afterTCPConnect(svc)),
+		server.WithAfterDisconnect(afterTCPDisconnect(svc)),
+	)
 
 	s, err := tcp.NewServer(c.Tcp.Addr, svc, opts...)
 	if err != nil {
@@ -63,6 +66,29 @@ func afterConnect(svc *service.Service) server.Inspector {
 	return func(f server.InspectorFunc) server.InspectorFunc {
 		return func(ctx context.Context, w xnet.Worker) error {
 			return svc.RegisterPublication(ctx, w.Session())
+		}
+	}
+}
+
+func afterTCPConnect(svc *service.Service) server.Inspector {
+	return func(f server.InspectorFunc) server.InspectorFunc {
+		return func(ctx context.Context, w xnet.Worker) error {
+			if err := svc.RegisterPublication(ctx, w.Session()); err != nil {
+				return err
+			}
+			if err := svc.RegisterBroadcastWorker(w); err != nil {
+				return err
+			}
+			return f(ctx, w)
+		}
+	}
+}
+
+func afterTCPDisconnect(svc *service.Service) server.Inspector {
+	return func(f server.InspectorFunc) server.InspectorFunc {
+		return func(ctx context.Context, w xnet.Worker) error {
+			svc.UnregisterBroadcastWorker(w)
+			return f(ctx, w)
 		}
 	}
 }

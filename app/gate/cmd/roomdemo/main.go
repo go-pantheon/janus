@@ -5,6 +5,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"net/url"
 	"os"
 	"os/signal"
@@ -30,9 +31,11 @@ func main() {
 
 func run(args []string) error {
 	flags := flag.NewFlagSet("janus-room", flag.ContinueOnError)
+	flags.SetOutput(io.Discard)
 	raw := flags.String("room", "72", "正整数房间 ID")
 	resume := flags.Bool("resume", false, "回收后仅重读两名成员的房间详情")
 	journey := flags.Bool("player-journey", false, "通过 TCP 验证玩家存档与业务时间")
+	downlink := flags.Bool("downlink", false, "通过双网关验证公开公告直推下行")
 	d := staticService{name: roomService}
 	flags.StringVar(&d.addr, "addr", "", "下游服务回环地址")
 	flags.StringVar(&d.boot, "boot", "", "下游服务 boot ID")
@@ -41,6 +44,9 @@ func run(args []string) error {
 	flags.StringVar(&room.boot, "room-boot", "", "玩家旅程追加的 Room boot ID")
 	if err := flags.Parse(args); err != nil {
 		return err
+	}
+	if *downlink {
+		return runDownlinkCommand(flags)
 	}
 	id, err := strconv.ParseInt(*raw, 10, 64)
 	if err != nil || id <= 0 || flags.NArg() != 0 {
@@ -99,6 +105,33 @@ func run(args []string) error {
 		result = "RESUMED"
 	}
 	_, err = fmt.Println(result, id)
+	return err
+}
+
+func runDownlinkCommand(flags *flag.FlagSet) error {
+	var mixErr error
+	flags.Visit(func(f *flag.Flag) {
+		if f.Name != "downlink" {
+			mixErr = fmt.Errorf("--downlink 不能与 --%s 同用", f.Name)
+		}
+	})
+	if mixErr != nil {
+		return mixErr
+	}
+	if flags.NArg() != 0 {
+		return errors.New("用法: janus-room --downlink")
+	}
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	ctx, cancel := context.WithTimeout(ctx, 18*time.Second)
+	defer cancel()
+	if err := runDownlink(ctx); err != nil {
+		return err
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	_, err := fmt.Println("DOWNLINK_OK")
 	return err
 }
 

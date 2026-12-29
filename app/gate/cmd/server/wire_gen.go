@@ -75,7 +75,14 @@ func initApp(confServer *conf.Server, label *conf.Label, registry *conf.Registry
 		cleanup()
 		return nil, nil, err
 	}
-	pushServiceServer := v1.NewPushService(logger, tcpServer)
+	pushServiceServer, err := v1.NewBroadcastPushService(logger, serviceService, gate)
+	if err != nil {
+		cleanup4()
+		cleanup3()
+		cleanup2()
+		cleanup()
+		return nil, nil, err
+	}
 	httpServer := server.NewHTTPServer(confServer, logger, pushServiceServer, gate)
 	grpcServer := server.NewGRPCServer(confServer, logger, pushServiceServer, gate)
 	registration, cleanup5, err := server.NewRegistrar(registry, dataData, gate, deployment)

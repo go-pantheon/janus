@@ -3,6 +3,8 @@ package service
 import (
 	"context"
 	"log/slog"
+	"sync"
+	"time"
 
 	"github.com/go-pantheon/fabrica-net/xnet"
 	"github.com/go-pantheon/janus/app/gate/internal/admission"
@@ -29,6 +31,11 @@ type Service struct {
 
 	roomClient roomv1.TunnelServiceClient
 	metrics    *slimetric.Recorder
+
+	broadcastMu      sync.RWMutex
+	broadcastWorkers map[xnet.Worker]*broadcastTarget
+	broadcastTimeout time.Duration
+	principals       principalLocks
 }
 
 // SetRecorder injects an isolated SLI metrics recorder (for tests).
@@ -72,6 +79,14 @@ func (s *Service) connected(ctx context.Context, ss xnet.Session) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
+	if ss == nil {
+		return s.routes.Connect(ss)
+	}
+	unlock, err := s.acquirePrincipal(ctx, ss.Color(), ss.UID())
+	if err != nil {
+		return err
+	}
+	defer unlock()
 	if g := s.routes.Admission; g != nil {
 		return g.Commit(func() error { return s.routes.Connect(ss) })
 	}
