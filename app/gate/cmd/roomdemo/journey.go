@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"time"
 
+	"github.com/go-pantheon/fabrica-util/xid"
 	msg "github.com/go-pantheon/janus/gen/api/client/message"
 	mod "github.com/go-pantheon/janus/gen/api/client/module"
 	pkt "github.com/go-pantheon/janus/gen/api/client/packet"
@@ -14,20 +15,55 @@ import (
 
 const journeyName = "Nova17"
 
-func playJourney(ctx context.Context, addr string, creds *credentials) error {
+func playJourney(ctx context.Context, addr string, creds *credentials, roomID int64) error {
 	want := make(packBalances)
-	for _, visit := range []func(context.Context, *roomClient) error{want.firstVisit, want.reloadVisit} {
-		c, closeClient, err := dialRoomClient(ctx, addr, 17, 0, creds.tickets[0], creds.clientKey, creds.serverKey)
+	owner, closeOwner, err := dialRoomClient(ctx, addr, 17, roomID, creds.tickets[0], creds.clientKey, creds.serverKey)
+	if err != nil {
+		return fmt.Errorf("玩家 17 连接或握手失败：%w", err)
+	}
+	defer closeOwner()
+	if err := want.firstVisit(ctx, owner); err != nil {
+		return err
+	}
+	var guest *roomClient
+	if roomID != 0 {
+		var closeGuest func()
+		guest, closeGuest, err = dialRoomClient(ctx, addr, 82, roomID, creds.tickets[1], creds.clientKey, creds.serverKey)
 		if err != nil {
-			return fmt.Errorf("玩家 17 连接或握手失败：%w", err)
+			return fmt.Errorf("访客 82 连接或握手失败：%w", err)
 		}
-		err = visit(ctx, c)
-		closeClient()
-		if err != nil {
+		defer closeGuest()
+		if err := requestMembership(ctx, owner, guest); err != nil {
+			return err
+		}
+		if err := owner.approve(ctx, guest.uid, msg.SCApproveRequestToJoinRoom_Succeeded); err != nil {
+			return err
+		}
+		if err := journeyViews(ctx, "审批后", owner, guest); err != nil {
 			return err
 		}
 	}
+	closeOwner()
+	reloaded, closeReloaded, err := dialRoomClient(ctx, addr, owner.uid, roomID, creds.tickets[0], creds.clientKey, creds.serverKey)
+	if err != nil {
+		return fmt.Errorf("玩家 17 重连或握手失败：%w", err)
+	}
+	defer closeReloaded()
+	if err := want.reloadVisit(ctx, reloaded); err != nil {
+		return err
+	}
+	if guest != nil {
+		return journeyViews(ctx, "重连后", reloaded, guest)
+	}
 	return ctx.Err()
+}
+
+func journeyViews(ctx context.Context, step string, owner, guest *roomClient) error {
+	if err := readMemberViews(ctx, step, owner, guest); err != nil {
+		return err
+	}
+	_, err := fmt.Printf("%s本人 %d，成员 %d\n", step, owner.uid, guest.uid)
+	return err
 }
 
 func checkInitialHero(user *msg.UserProto) error {
@@ -126,7 +162,18 @@ func (c *roomClient) login(ctx context.Context, reconnect bool) (*msg.UserProto,
 	if err := checkSeconds("Login", reply.ServerTime, before, time.Now().Unix()); err != nil {
 		return nil, err
 	}
-	return reply.User, checkInitialHero(reply.User)
+	expected, err := xid.EncodeID(c.uid)
+	if err != nil {
+		return nil, err
+	}
+	if reply.User.GetBasic().GetId() != expected {
+		return nil, fmt.Errorf("玩家 %d Login 身份不符", c.uid)
+	}
+	if err := checkInitialHero(reply.User); err != nil {
+		return nil, err
+	}
+	c.playerPushLimit = maxPlayerPushes
+	return reply.User, nil
 }
 
 func (c *roomClient) checkAdjustedTime(ctx context.Context, step string) error {

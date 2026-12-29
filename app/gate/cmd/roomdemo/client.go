@@ -22,10 +22,11 @@ import (
 )
 
 type roomClient struct {
-	uid, roomID int64
-	codec       xnet.Codec
-	cipher      xnet.Cryptor
-	index       int32
+	uid, roomID     int64
+	codec           xnet.Codec
+	cipher          xnet.Cryptor
+	index           int32
+	playerPushLimit int
 }
 
 func dialRoomClient(ctx context.Context, addr string, uid, roomID int64, ticket string, clientKey ed25519.PrivateKey, serverKey ed25519.PublicKey) (*roomClient, func(), error) {
@@ -89,7 +90,7 @@ func (c *roomClient) handshake(ctx context.Context, ticket string, clientKey ed2
 
 func (c *roomClient) call(ctx context.Context, op seq.RoomSeq, in, out proto.Message) error {
 	q := &pkt.Packet{Mod: int32(mod.ModuleID_Room), Seq: int32(op), Index: c.index, RouteId: c.roomID}
-	if err := c.exchange(ctx, q, c.roomID, in, out); err != nil {
+	if err := c.exchangeWithPush(ctx, q, c.roomID, in, out, c.playerPushLimit); err != nil {
 		return fmt.Errorf("用户 %d 房间 %d %s 序号 %d 未确认，停止且不重试：%w", c.uid, c.roomID, op, q.Index, err)
 	}
 	c.index++

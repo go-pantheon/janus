@@ -34,6 +34,9 @@ func run(args []string) error {
 	d := staticService{name: roomService}
 	flags.StringVar(&d.addr, "addr", "", "下游服务回环地址")
 	flags.StringVar(&d.boot, "boot", "", "下游服务 boot ID")
+	room := staticService{name: roomService}
+	flags.StringVar(&room.addr, "room-addr", "", "玩家旅程追加的 Room 回环地址（固定房间 72）")
+	flags.StringVar(&room.boot, "room-boot", "", "玩家旅程追加的 Room boot ID")
 	if err := flags.Parse(args); err != nil {
 		return err
 	}
@@ -54,14 +57,32 @@ func run(args []string) error {
 		d.name = playerService
 		timeout = 15 * time.Second
 	}
-	if err := d.validate(); err != nil {
-		return err
+	combined := false
+	flags.Visit(func(f *flag.Flag) {
+		if f.Name == "room-addr" || f.Name == "room-boot" {
+			combined = true
+		}
+	})
+	services := []staticService{d}
+	if combined {
+		if !*journey {
+			return errors.New("--room-addr 和 --room-boot 仅用于 --player-journey")
+		}
+		if room.addr == "" || room.boot == "" {
+			return errors.New("--room-addr 和 --room-boot 必须同时指定且非空")
+		}
+		services = append(services, room)
+	}
+	for _, svc := range services {
+		if err := svc.validate(); err != nil {
+			return fmt.Errorf("%s: %w", svc.name, err)
+		}
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
-	if err := runScenario(ctx, id, d, *resume); err != nil {
+	if err := runScenario(ctx, id, services, *resume); err != nil {
 		return err
 	}
 	if err := ctx.Err(); err != nil {
@@ -79,49 +100,54 @@ func run(args []string) error {
 	return err
 }
 
-func runScenario(ctx context.Context, id int64, d staticService, resume bool) (err error) {
+func runScenario(ctx context.Context, id int64, services []staticService, resume bool) (err error) {
 	profile.Init("janus.gate.service", profile.ProfileDev, demoColor, 1, "demo", "janus-room")
 	profile.SetGRPCEndpoint(&url.URL{Scheme: "grpc", Host: "127.0.0.1:0"})
-	shards := uint64(1)
-	if d.name == playerService {
-		shards = 0
-	}
-	conn, err := routing.Dial(d, d.name, shards, nil, grpc.WithNoProxy())
-	if err != nil {
-		return err
-	}
-	cc, ok := conn.ClientConnInterface.(*grpc.ClientConn)
-	if !ok {
-		return errors.New("无法管理下游 gRPC 连接")
-	}
-	defer func() { err = errors.Join(err, cc.Close()) }()
-	ready, cancel := context.WithTimeout(ctx, 5*time.Second)
-	defer cancel()
-	if err := waitService(ready, cc); err != nil {
+	var rooms roomv1.TunnelServiceClient
+	var players playerv1.TunnelServiceClient
+	for _, d := range services {
+		shards := uint64(1)
 		if d.name == playerService {
-			return fmt.Errorf("玩家服务 Player: %w", err)
+			shards = 0
 		}
-		return fmt.Errorf("房间服务 Room: %w", err)
+		conn, dialErr := routing.Dial(d, d.name, shards, nil, grpc.WithNoProxy())
+		if dialErr != nil {
+			return dialErr
+		}
+		cc, ok := conn.ClientConnInterface.(*grpc.ClientConn)
+		if !ok {
+			return errors.New("无法管理下游 gRPC 连接")
+		}
+		defer func() { err = errors.Join(err, cc.Close()) }()
+		ready, cancel := context.WithTimeout(ctx, 5*time.Second)
+		defer cancel()
+		if err := waitService(ready, cc); err != nil {
+			if d.name == playerService {
+				return fmt.Errorf("玩家服务 Player: %w", err)
+			}
+			return fmt.Errorf("房间服务 Room: %w", err)
+		}
+		if d.name == playerService {
+			players = playerv1.NewTunnelServiceClient(cc)
+		} else {
+			rooms = roomv1.NewTunnelServiceClient(cc)
+		}
 	}
 	c, err := issueCredentials()
 	if err != nil {
 		return err
 	}
 	directory := new(offlineDirectory)
-	var rooms roomv1.TunnelServiceClient
-	var players playerv1.TunnelServiceClient
-	if d.name == playerService {
-		players = playerv1.NewTunnelServiceClient(cc)
-	} else {
-		rooms = roomv1.NewTunnelServiceClient(cc)
-	}
 	srv, addr, err := startGateway(ctx, rooms, players, directory)
 	if err != nil {
 		return err
 	}
 	defer func() { err = errors.Join(err, stopGateway(srv)) }()
 	if players != nil {
-		return playJourney(ctx, addr, c)
+		if rooms == nil {
+			id = 0
+		}
+		return playJourney(ctx, addr, c, id)
 	}
 	if err := play(ctx, addr, id, c, resume); err != nil {
 		return err

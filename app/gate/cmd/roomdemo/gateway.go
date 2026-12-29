@@ -29,7 +29,7 @@ import (
 
 type demoGateway struct {
 	*service.Service
-	player bool
+	player, room bool
 }
 
 // Service.Handle internally calls its own TunnelType, so check the module before dispatch.
@@ -41,6 +41,10 @@ func (s demoGateway) Handle(ctx context.Context, ss xnet.Session, tm xnet.Tunnel
 	if s.player {
 		switch mod.ModuleID(p.Mod) {
 		case mod.ModuleID_User, mod.ModuleID_System, mod.ModuleID_Dev:
+		case mod.ModuleID_Room:
+			if !s.room {
+				return fmt.Errorf("玩家演示不支持模块 %d", p.Mod)
+			}
 		case mod.ModuleID_Storage:
 			if p.Seq != int32(seq.StorageSeq_UsePack) {
 				return fmt.Errorf("玩家演示不支持库存操作 %d", p.Seq)
@@ -85,7 +89,7 @@ func startGateway(ctx context.Context, rooms roomv1.TunnelServiceClient, players
 	svc := service.NewTCPService(logger, &conf.Label{Encrypted: true}, &router.RouteTable{RouteTable: directory}, nil, players, rooms)
 	cfg := netconf.Default()
 	cfg.Worker.WorkerSize = 1
-	srv, err := tcp.NewServer(addr, demoGateway{Service: svc, player: players != nil}, server.WithConf(cfg), server.WithLogger(logger),
+	srv, err := tcp.NewServer(addr, demoGateway{Service: svc, player: players != nil, room: rooms != nil}, server.WithConf(cfg), server.WithLogger(logger),
 		server.WithAfterConnect(func(_ server.InspectorFunc) server.InspectorFunc {
 			return func(ctx context.Context, w xnet.Worker) error { return svc.RegisterPublication(ctx, w.Session()) }
 		}))
