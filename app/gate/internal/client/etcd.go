@@ -2,7 +2,6 @@ package client
 
 import (
 	"io"
-	"log/slog"
 
 	"github.com/go-kratos/kratos/contrib/registry/etcd/v3"
 	"github.com/go-kratos/kratos/v3/registry"
@@ -19,14 +18,14 @@ import (
 
 var ProviderSet = wire.NewSet(
 	NewDiscovery,
-	player.NewRouteTable, OpenPlayer, player.NewClient,
+	OpenPlayer, player.NewClient,
 	OpenRoom, room.NewClient,
 	gate.NewRouteTable,
 )
 
 // Wire closes the downstream connections before their discovery client.
-func OpenPlayer(logger *slog.Logger, rt *player.RouteTable, d registry.Discovery, g *admission.Gate) (*player.Conn, func(), error) {
-	c, err := player.NewConn(logger, rt, d, g)
+func OpenPlayer(d registry.Discovery, g *admission.Gate) (*player.Conn, func(), error) {
+	c, err := player.NewConn(d, g)
 	if err != nil {
 		return nil, nil, err
 	}

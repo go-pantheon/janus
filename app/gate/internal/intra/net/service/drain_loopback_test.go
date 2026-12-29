@@ -32,7 +32,7 @@ func TestTCPDrainLoopback(t *testing.T) {
 	t.Parallel()
 	g := admission.New()
 	rt := &router.RouteTable{RouteTable: routetable.NewMasterRouteTable(nil, "test", routetable.WithTTL(time.Hour))}
-	svc := NewGatewayService(slog.New(slog.DiscardHandler), &conf.Label{}, rt, nil, nil, nil, g)
+	svc := NewGatewayService(slog.New(slog.DiscardHandler), &conf.Label{}, rt, nil, nil, g)
 	reserved, err := (&net.ListenConfig{}).Listen(t.Context(), "tcp4", "127.0.0.1:0")
 	require.NoError(t, err)
 	addr := reserved.Addr().String()

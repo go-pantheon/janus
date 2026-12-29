@@ -190,7 +190,7 @@ func TestGatewaySelectsOnlyAdmittingBoot(t *testing.T) {
 	rc, closeRoom, err := client.OpenRoom(d, g)
 	require.NoError(t, err)
 	t.Cleanup(closeRoom)
-	pc, closePlayer, err := client.OpenPlayer(slog.Default(), nil, d, g)
+	pc, closePlayer, err := client.OpenPlayer(d, g)
 	require.NoError(t, err)
 	t.Cleanup(closePlayer)
 	wait := func(roomBoot, playerBoot string) {

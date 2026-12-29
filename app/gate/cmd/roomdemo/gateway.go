@@ -87,7 +87,7 @@ func startGateway(ctx context.Context, rooms roomv1.TunnelServiceClient, players
 		return nil, "", err
 	}
 	logger := slog.Default()
-	svc := service.NewGatewayService(logger, &conf.Label{Encrypted: true}, &router.RouteTable{RouteTable: directory}, nil, players, rooms, g)
+	svc := service.NewGatewayService(logger, &conf.Label{Encrypted: true}, &router.RouteTable{RouteTable: directory}, players, rooms, g)
 	cfg := netconf.Default()
 	cfg.Worker.WorkerSize = 1
 	srv, err := tcp.NewServer(addr, demoGateway{Service: svc, player: players != nil, room: rooms != nil}, server.WithConf(cfg), server.WithLogger(logger),

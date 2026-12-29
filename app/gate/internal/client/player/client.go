@@ -1,8 +1,6 @@
 package player
 
 import (
-	"log/slog"
-
 	"github.com/go-kratos/kratos/v3/registry"
 	"github.com/go-pantheon/fabrica-kit/router/conn"
 	"github.com/go-pantheon/janus/app/gate/internal/admission"
@@ -22,9 +20,7 @@ type Conn struct {
 	*conn.Conn
 }
 
-// Keep the existing Wire inputs while routing streams solely by discovery
-// and the binding returned by Roma. No Redis write is needed to pick a node.
-func NewConn(_ *slog.Logger, _ *RouteTable, r registry.Discovery, g *admission.Gate) (*Conn, error) {
+func NewConn(r registry.Discovery, g *admission.Gate) (*Conn, error) {
 	conn, err := routing.Dial(r, serviceName, 0, g)
 	if err != nil {
 		return nil, err

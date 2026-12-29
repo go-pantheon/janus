@@ -30,13 +30,12 @@ func initApp(confServer *conf.Server, label *conf.Label, registry *conf.Registry
 		return nil, nil, err
 	}
 	routeTable := router.NewRouteTable(dataData)
-	playerRouteTable := player.NewRouteTable(dataData)
 	discovery, cleanup2, err := client.NewDiscovery(registry, gate)
 	if err != nil {
 		cleanup()
 		return nil, nil, err
 	}
-	conn, cleanup3, err := client.OpenPlayer(logger, playerRouteTable, discovery, gate)
+	conn, cleanup3, err := client.OpenPlayer(discovery, gate)
 	if err != nil {
 		cleanup2()
 		cleanup()
@@ -51,7 +50,7 @@ func initApp(confServer *conf.Server, label *conf.Label, registry *conf.Registry
 		return nil, nil, err
 	}
 	intrav1TunnelServiceClient := room.NewClient(roomConn)
-	serviceService := service.NewGatewayService(logger, label, routeTable, playerRouteTable, tunnelServiceClient, intrav1TunnelServiceClient, gate)
+	serviceService := service.NewGatewayService(logger, label, routeTable, tunnelServiceClient, intrav1TunnelServiceClient, gate)
 	tcpServer, err := server.NewTCPServer(confServer, logger, routeTable, serviceService)
 	if err != nil {
 		cleanup4()

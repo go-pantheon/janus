@@ -216,7 +216,7 @@ func testGateway(p *loopPlayer) *Service {
 	for _, check := range []admission.Check{admission.Registration, admission.Player, admission.Room, admission.Publication} {
 		g.Report(check, true)
 	}
-	return NewGatewayService(slog.New(slog.DiscardHandler), &conf.Label{Encrypted: true}, rt, nil, p, nil, g)
+	return NewGatewayService(slog.New(slog.DiscardHandler), &conf.Label{Encrypted: true}, rt, p, nil, g)
 }
 
 func TestEncryptedDrainHeartbeat(t *testing.T) {

@@ -34,7 +34,9 @@ go test -race -count=1 -tags=janus_loopback -run '^TestWebSocketOriginsLoopback$
 
 服务发现先按服务名、profile 和颜色隔离，实例必须提供唯一的 `pantheon.boot` 和 gRPC 地址。相同地址换 boot 时旧流失效。发现快照为空或观察失败时停止使用旧节点。发现结果只用于定位，写权由 Roma 裁决。
 
-同一网关对同域同键串行绑定。优先尝试上次绑定的 boot。冷启动按业务 ID 轮转排序后的候选，Room 优先匹配 `route_id % PANTHEON_SHARDS` 的分片。分片总数默认为 1，显式配置必须为正整数。分片缺失或不匹配时仍可尝试同域其他实例。Player 选路无需查询 Redis 主节点表。
+同一网关对同域同键串行绑定。优先尝试上次绑定的 boot。冷启动按业务 ID 轮转排序后的候选，Room 优先匹配 `route_id % PANTHEON_SHARDS` 的分片。分片总数默认为 1，显式配置必须为正整数。分片缺失或不匹配时仍可尝试同域其他实例。
+
+Player 客户端按服务发现结果拨号，网关不再构造 Player 的 Redis 路由表。旧配置中的 `data.app_route_table_alive_duration` 仍可加载，运行时已不使用。网关仍用 Redis 登记和续期[公开发布目录](#公开发布目录暂时不可用)，有效期由 `data.gateway_route_table_alive_duration` 控制。
 
 1. Player 建立隧道时立即发 Bind。Room 到第一包才发 Bind，并带上首包的 Mod 和 Seq。握手只传目标和身份，不含业务数据。列表使用零写权，列表与 1 号房互切时等旧回复处理完毕，再建新流绑定。
 2. 每条流使用独立的随机 Session。绑定回复必须匹配 UID、Session 和 Obj。实体写权 T 包含 epoch、bootID 和 activationID，bootID 必须匹配所选实例。绑定最多三轮，每轮握手最多两秒，调用方的截止时间更早时以它为准。握手成功后，两秒计时器停止。RedirectBoot 只能指向同域内未尝试的候选，禁止循环。

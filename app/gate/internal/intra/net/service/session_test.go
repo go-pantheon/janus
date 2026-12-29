@@ -98,7 +98,7 @@ func (s *sessionStream) RecvMsg(v any) error {
 }
 
 func sessionService(client *sessionClient) *Service {
-	return NewTCPService(slog.New(slog.DiscardHandler), &conf.Label{}, nil, nil, client, new(captureClient))
+	return NewTCPService(slog.New(slog.DiscardHandler), &conf.Label{}, nil, client, new(captureClient))
 }
 
 func openSession(t *testing.T, s *Service, ss xnet.Session) xnet.AppTunnel {

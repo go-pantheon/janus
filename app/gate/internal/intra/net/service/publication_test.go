@@ -43,7 +43,7 @@ func (r *routeFault) result(ctx context.Context) error {
 	return r.err
 }
 func (r *routeFault) service() *Service {
-	return NewTCPService(slog.Default(), &conf.Label{}, &router.RouteTable{RouteTable: r}, nil, nil, nil)
+	return NewTCPService(slog.Default(), &conf.Label{}, &router.RouteTable{RouteTable: r}, nil, nil)
 }
 func TestPublicationRenewal(t *testing.T) {
 	t.Parallel()

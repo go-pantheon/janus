@@ -14,7 +14,6 @@ var ProviderSet = wire.NewSet(NewData)
 type Data struct {
 	Rdb                            redis.UniversalClient
 	GatewayRouteTableAliveDuration time.Duration
-	AppRouteTableAliveDuration     time.Duration
 }
 
 func NewData(c *conf.Data) (d *Data, cleanup func(), err error) {
@@ -48,6 +47,5 @@ func NewData(c *conf.Data) (d *Data, cleanup func(), err error) {
 	return &Data{
 		Rdb:                            rdb,
 		GatewayRouteTableAliveDuration: c.GatewayRouteTableAliveDuration.AsDuration(),
-		AppRouteTableAliveDuration:     c.AppRouteTableAliveDuration.AsDuration(),
 	}, cleanup, nil
 }
