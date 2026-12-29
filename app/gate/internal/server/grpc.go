@@ -4,13 +4,8 @@ import (
 	"log/slog"
 	"math"
 
-	"github.com/go-kratos/kratos/contrib/otel/v3/tracing"
 	"github.com/go-kratos/kratos/v3/middleware"
-	"github.com/go-kratos/kratos/v3/middleware/logging"
-	"github.com/go-kratos/kratos/v3/middleware/metadata"
-	"github.com/go-kratos/kratos/v3/middleware/recovery"
 	"github.com/go-kratos/kratos/v3/transport/grpc"
-	"github.com/go-pantheon/fabrica-kit/metrics"
 	"github.com/go-pantheon/janus/app/gate/internal/admission"
 	"github.com/go-pantheon/janus/app/gate/internal/conf"
 	"github.com/go-pantheon/janus/app/gate/internal/pkg/slimetric"
@@ -19,14 +14,7 @@ import (
 )
 
 func grpcMiddlewareList(logger *slog.Logger, rec *slimetric.Recorder) []middleware.Middleware {
-	return []middleware.Middleware{
-		rec.Middleware(),
-		recovery.Recovery(recovery.WithLogger(logger)),
-		metadata.Server(),
-		tracing.Server(),
-		metrics.Server(),
-		logging.Server(logger),
-	}
+	return pushMiddlewareList(rec, newPushRequestLogger(logger), newPushRecoveryLogger(logger))
 }
 
 func NewGRPCServer(c *conf.Server, logger *slog.Logger, ps pushv1.PushServiceServer, g *admission.Gate) *grpc.Server {
