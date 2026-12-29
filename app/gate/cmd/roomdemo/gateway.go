@@ -21,6 +21,7 @@ import (
 	"github.com/go-pantheon/janus/app/gate/internal/router"
 	mod "github.com/go-pantheon/janus/gen/api/client/module"
 	pkt "github.com/go-pantheon/janus/gen/api/client/packet"
+	seq "github.com/go-pantheon/janus/gen/api/client/sequence"
 	playerv1 "github.com/go-pantheon/janus/gen/api/server/player/intra/v1"
 	roomv1 "github.com/go-pantheon/janus/gen/api/server/room/intra/v1"
 	"google.golang.org/protobuf/proto"
@@ -40,6 +41,10 @@ func (s demoGateway) Handle(ctx context.Context, ss xnet.Session, tm xnet.Tunnel
 	if s.player {
 		switch mod.ModuleID(p.Mod) {
 		case mod.ModuleID_User, mod.ModuleID_System, mod.ModuleID_Dev:
+		case mod.ModuleID_Storage:
+			if p.Seq != int32(seq.StorageSeq_UsePack) {
+				return fmt.Errorf("玩家演示不支持库存操作 %d", p.Seq)
+			}
 		default:
 			return fmt.Errorf("玩家演示不支持模块 %d", p.Mod)
 		}

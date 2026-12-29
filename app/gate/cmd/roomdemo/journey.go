@@ -15,7 +15,8 @@ import (
 const journeyName = "Nova17"
 
 func playJourney(ctx context.Context, addr string, creds *credentials) error {
-	for _, visit := range []func(context.Context, *roomClient) error{firstVisit, reloadVisit} {
+	want := make(packBalances)
+	for _, visit := range []func(context.Context, *roomClient) error{want.firstVisit, want.reloadVisit} {
 		c, closeClient, err := dialRoomClient(ctx, addr, 17, 0, creds.tickets[0], creds.clientKey, creds.serverKey)
 		if err != nil {
 			return fmt.Errorf("玩家 17 连接或握手失败：%w", err)
@@ -36,7 +37,7 @@ func checkInitialHero(user *msg.UserProto) error {
 	return nil
 }
 
-func firstVisit(ctx context.Context, c *roomClient) error {
+func (want packBalances) firstVisit(ctx context.Context, c *roomClient) error {
 	user, err := c.login(ctx, false)
 	if err != nil {
 		return err
@@ -70,12 +71,15 @@ func firstVisit(ctx context.Context, c *roomClient) error {
 	if reply.Code != msg.SCUpdateName_Succeeded || reply.IsIllegal {
 		return fmt.Errorf("玩家 UpdateName 失败，返回 %s，非法昵称 %t", reply.Code, reply.IsIllegal)
 	}
-	return nil
+	return want.openPack(ctx, c, user)
 }
 
-func reloadVisit(ctx context.Context, c *roomClient) error {
+func (want packBalances) reloadVisit(ctx context.Context, c *roomClient) error {
 	user, err := c.login(ctx, true)
 	if err != nil {
+		return err
+	}
+	if err := want.checkReload(user); err != nil {
 		return err
 	}
 	name := user.GetBasic().GetName()
@@ -103,7 +107,7 @@ func reloadVisit(ctx context.Context, c *roomClient) error {
 
 func (c *roomClient) playerCall(ctx context.Context, module mod.ModuleID, op int32, in, out proto.Message) error {
 	q := &pkt.Packet{Mod: int32(module), Seq: op, Index: c.index}
-	if err := c.exchange(ctx, q, c.uid, in, out); err != nil {
+	if err := c.exchangeWithPush(ctx, q, c.uid, in, out, maxPlayerPushes); err != nil {
 		return fmt.Errorf("玩家 %d %s/%d 序号 %d 未确认，停止且不重试：%w", c.uid, module, op, q.Index, err)
 	}
 	c.index++
@@ -153,9 +157,9 @@ func (c *roomClient) heartbeat(ctx context.Context, skew int64, want msg.SCHeart
 	return checkSeconds("Heartbeat", reply.ServerTime, before, time.Now().Unix())
 }
 
-func (c *roomClient) dev(ctx context.Context, cmd string, args map[string]string) (string, error) {
+func (c *roomClient) dev(ctx context.Context, module, cmd string, args map[string]string) (string, error) {
 	var reply msg.SCDevExecute
-	in := &msg.CSDevExecute{Mod: "System", Cmd: cmd, Args: args}
+	in := &msg.CSDevExecute{Mod: module, Cmd: cmd, Args: args}
 	if err := c.playerCall(ctx, mod.ModuleID_Dev, int32(seq.DevSeq_DevExecute), in, &reply); err != nil {
 		return "", err
 	}
@@ -166,14 +170,14 @@ func (c *roomClient) dev(ctx context.Context, cmd string, args map[string]string
 }
 
 func (c *roomClient) changeTime(ctx context.Context, minutes string) error {
-	_, err := c.dev(ctx, "Change time", map[string]string{"Minutes": minutes})
+	_, err := c.dev(ctx, "System", "Change time", map[string]string{"Minutes": minutes})
 	return err
 }
 
 func (c *roomClient) checkOffset(ctx context.Context, offset time.Duration) error {
 	const cmd = "Show current time"
 	before := time.Now().Add(offset).Unix()
-	shown, err := c.dev(ctx, cmd, nil)
+	shown, err := c.dev(ctx, "System", cmd, nil)
 	if err != nil {
 		return err
 	}

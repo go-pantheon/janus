@@ -97,6 +97,10 @@ func (c *roomClient) call(ctx context.Context, op seq.RoomSeq, in, out proto.Mes
 }
 
 func (c *roomClient) exchange(ctx context.Context, q *pkt.Packet, target int64, in, out proto.Message) error {
+	return c.exchangeWithPush(ctx, q, target, in, out, 0)
+}
+
+func (c *roomClient) exchangeWithPush(ctx context.Context, q *pkt.Packet, target int64, in, out proto.Message, remaining int) error {
 	var err error
 	q.Data, err = proto.Marshal(in)
 	if err != nil {
@@ -116,23 +120,44 @@ func (c *roomClient) exchange(ctx context.Context, q *pkt.Packet, target int64, 
 	if err := c.codec.Encode(wire); err != nil {
 		return err
 	}
+	for {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		var reply pkt.Packet
+		if err := c.readPacket(&reply); err != nil {
+			return err
+		}
+		if remaining > 0 && reply.Index == 0 {
+			if err := checkPlayerPush(&reply, c.uid); err != nil {
+				return err
+			}
+			remaining--
+			continue
+		}
+		if err := matchReply(q, &reply, target); err != nil {
+			return err
+		}
+		return decodeBody(&reply, out)
+	}
+}
+
+func (c *roomClient) readPacket(reply *pkt.Packet) error {
 	data, release, err := c.codec.Decode()
 	if err != nil {
 		return err
 	}
 	defer release()
-	raw, err = c.cipher.Decrypt(data)
+	raw, err := c.cipher.Decrypt(data)
 	if err != nil {
 		return err
 	}
-	var reply pkt.Packet
-	if err := proto.Unmarshal(raw, &reply); err != nil {
-		return err
-	}
-	if err := matchReply(q, &reply, target); err != nil {
-		return err
-	}
+	return proto.Unmarshal(raw, reply)
+}
+
+func decodeBody(reply *pkt.Packet, out proto.Message) error {
 	if reply.Compress {
+		var err error
 		reply.Data, err = compress.Decompress(reply.Data)
 		if err != nil {
 			return err
