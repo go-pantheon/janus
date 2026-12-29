@@ -22,19 +22,22 @@ func NewData(c *conf.Data) (d *Data, cleanup func(), err error) {
 
 	if c.Redis.Cluster {
 		rdb, cleanup, err = cache.NewCluster(&redis.ClusterOptions{
-			Addrs:        []string{c.Redis.Addr},
-			Password:     c.Redis.Password,
-			DialTimeout:  c.Redis.DialTimeout.AsDuration(),
-			WriteTimeout: c.Redis.WriteTimeout.AsDuration(),
-			ReadTimeout:  c.Redis.ReadTimeout.AsDuration(),
+			NewClient:             newClusterNode,
+			ContextTimeoutEnabled: true,
+			Addrs:                 []string{c.Redis.Addr},
+			Password:              c.Redis.Password,
+			DialTimeout:           c.Redis.DialTimeout.AsDuration(),
+			WriteTimeout:          c.Redis.WriteTimeout.AsDuration(),
+			ReadTimeout:           c.Redis.ReadTimeout.AsDuration(),
 		})
 	} else {
 		rdb, cleanup, err = cache.NewStandalone(&redis.Options{
-			Addr:         c.Redis.Addr,
-			Password:     c.Redis.Password,
-			DialTimeout:  c.Redis.DialTimeout.AsDuration(),
-			WriteTimeout: c.Redis.WriteTimeout.AsDuration(),
-			ReadTimeout:  c.Redis.ReadTimeout.AsDuration(),
+			ContextTimeoutEnabled: true,
+			Addr:                  c.Redis.Addr,
+			Password:              c.Redis.Password,
+			DialTimeout:           c.Redis.DialTimeout.AsDuration(),
+			WriteTimeout:          c.Redis.WriteTimeout.AsDuration(),
+			ReadTimeout:           c.Redis.ReadTimeout.AsDuration(),
 		})
 	}
 

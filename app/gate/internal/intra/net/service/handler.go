@@ -5,7 +5,6 @@ import (
 	"sync"
 	"time"
 
-	"github.com/go-pantheon/fabrica-kit/profile"
 	"github.com/go-pantheon/fabrica-net/xnet"
 	"github.com/go-pantheon/fabrica-util/compress"
 	"github.com/go-pantheon/fabrica-util/errors"
@@ -392,6 +391,9 @@ func checkRoomID(op cliseq.RoomSeq, data []byte, route int64) error {
 }
 
 func (s *Service) Tick(ctx context.Context, ss xnet.Session) (err error) {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if err := s.checkSession(ss); err != nil {
 		return err
 	}
@@ -413,7 +415,7 @@ func (s *Service) renewRouteTable(ctx context.Context, ss xnet.Session) (err err
 
 	ss.UpdateNextRenewTime(now.Add(s.gateRT.TTL() / time.Duration(2)))
 
-	return s.gateRT.RenewSelf(ctx, ss.Color(), ss.UID(), profile.GRPCEndpoint())
+	return s.publishRoute(ctx, ss, true)
 }
 
 func (s *Service) OnConnected(ctx context.Context, ss xnet.Session) (err error) {

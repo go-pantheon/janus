@@ -6,14 +6,19 @@ import (
 	"fmt"
 	"log/slog"
 	"net"
+	"sync/atomic"
+	"syscall"
 	"time"
 
+	"github.com/go-pantheon/fabrica-kit/router/routetable"
+	"github.com/go-pantheon/fabrica-kit/xerrors"
 	netconf "github.com/go-pantheon/fabrica-net/conf"
 	"github.com/go-pantheon/fabrica-net/server"
 	tcp "github.com/go-pantheon/fabrica-net/tcp/server"
 	"github.com/go-pantheon/fabrica-net/xnet"
 	"github.com/go-pantheon/janus/app/gate/internal/conf"
 	"github.com/go-pantheon/janus/app/gate/internal/intra/net/service"
+	"github.com/go-pantheon/janus/app/gate/internal/router"
 	mod "github.com/go-pantheon/janus/gen/api/client/module"
 	pkt "github.com/go-pantheon/janus/gen/api/client/packet"
 	roomv1 "github.com/go-pantheon/janus/gen/api/server/room/intra/v1"
@@ -34,10 +39,23 @@ func (s roomOnly) Handle(ctx context.Context, ss xnet.Session, tm xnet.TunnelMan
 	return s.Service.Handle(ctx, ss, tm, in)
 }
 
-// This process has no gateway route in Redis to renew.
-func (roomOnly) Tick(ctx context.Context, _ xnet.Session) error { return ctx.Err() }
+// Only the public routing directory is unavailable. The gateway runs the
+// same registration, renewal and session checks as a deployed listener.
+type offlineDirectory struct {
+	routetable.RouteTable
+	attempts atomic.Int32
+}
 
-func startGateway(ctx context.Context, client roomv1.TunnelServiceClient) (*tcp.Server, string, error) {
+func (d *offlineDirectory) Set(context.Context, string, int64, string) error {
+	d.attempts.Add(1)
+	return syscall.ECONNREFUSED
+}
+func (*offlineDirectory) TTL() time.Duration { return time.Minute }
+func (*offlineDirectory) RenewSelf(context.Context, string, int64, string) error {
+	return xerrors.ErrRouteTableNotFound
+}
+
+func startGateway(ctx context.Context, client roomv1.TunnelServiceClient, directory *offlineDirectory) (*tcp.Server, string, error) {
 	// Endpoint reports the configured literal :0. Let the OS choose a port,
 	// then require Fabrica to bind that exact address before sharing it.
 	probe, err := (&net.ListenConfig{}).Listen(ctx, "tcp4", "127.0.0.1:0")
@@ -49,10 +67,13 @@ func startGateway(ctx context.Context, client roomv1.TunnelServiceClient) (*tcp.
 		return nil, "", err
 	}
 	logger := slog.Default()
-	svc := service.NewTCPService(logger, &conf.Label{Encrypted: true}, nil, nil, nil, client)
+	svc := service.NewTCPService(logger, &conf.Label{Encrypted: true}, &router.RouteTable{RouteTable: directory}, nil, nil, client)
 	cfg := netconf.Default()
 	cfg.Worker.WorkerSize = 1
-	srv, err := tcp.NewServer(addr, roomOnly{svc}, server.WithConf(cfg), server.WithLogger(logger))
+	srv, err := tcp.NewServer(addr, roomOnly{svc}, server.WithConf(cfg), server.WithLogger(logger),
+		server.WithAfterConnect(func(_ server.InspectorFunc) server.InspectorFunc {
+			return func(ctx context.Context, w xnet.Worker) error { return svc.RegisterPublication(ctx, w.Session()) }
+		}))
 	if err != nil {
 		return nil, "", err
 	}

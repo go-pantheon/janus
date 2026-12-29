@@ -5,6 +5,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"net/url"
 	"os"
 	"os/signal"
 	"strconv"
@@ -60,6 +61,7 @@ func run(args []string) error {
 
 func runScenario(ctx context.Context, id int64, d staticRoom, resume bool) (err error) {
 	profile.Init("janus.gate.service", profile.ProfileDev, demoColor, 1, "demo", "janus-room")
+	profile.SetGRPCEndpoint(&url.URL{Scheme: "grpc", Host: "127.0.0.1:0"})
 	if err := os.Setenv("PANTHEON_SHARDS", "1"); err != nil {
 		return err
 	}
@@ -81,10 +83,23 @@ func runScenario(ctx context.Context, id int64, d staticRoom, resume bool) (err 
 	if err != nil {
 		return err
 	}
-	srv, addr, err := startGateway(ctx, room.NewClient(conn))
+	directory := new(offlineDirectory)
+	srv, addr, err := startGateway(ctx, room.NewClient(conn), directory)
 	if err != nil {
 		return err
 	}
 	defer func() { err = errors.Join(err, stopGateway(srv)) }()
-	return play(ctx, addr, id, c, resume)
+	if err := play(ctx, addr, id, c, resume); err != nil {
+		return err
+	}
+	want := int32(3)
+	if resume {
+		want = 2
+	}
+	attempts := directory.attempts.Load()
+	if attempts != want {
+		return fmt.Errorf("网关登记次数异常，得到 %d，预期 %d", attempts, want)
+	}
+	_, err = fmt.Printf("公开发布受限 · 本地模拟目录暂断 · 登记失败 %d 次 · 房间操作和重读成功\n", attempts)
+	return err
 }

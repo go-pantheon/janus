@@ -6,6 +6,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/go-pantheon/janus/app/gate/internal/intra/net/service"
 	mod "github.com/go-pantheon/janus/gen/api/client/module"
 	pkt "github.com/go-pantheon/janus/gen/api/client/packet"
 	"github.com/stretchr/testify/require"
@@ -14,7 +15,7 @@ import (
 
 func TestRoomOnly(t *testing.T) {
 	t.Parallel()
-	var svc roomOnly
+	svc := roomOnly{new(service.Service)}
 	for _, m := range []int32{0, int32(mod.ModuleID_System), -1, 9999} {
 		raw, err := proto.Marshal(&pkt.Packet{Mod: m, Seq: 1})
 		require.NoError(t, err)
@@ -22,7 +23,7 @@ func TestRoomOnly(t *testing.T) {
 	}
 	require.Error(t, svc.Handle(t.Context(), nil, nil, []byte{0xff}))
 	ctx, cancel := context.WithCancel(t.Context())
-	require.NoError(t, svc.Tick(ctx, nil))
+	require.Error(t, svc.Tick(ctx, nil), "a tick must reject an unbound session")
 	cancel()
 	require.ErrorIs(t, svc.Tick(ctx, nil), context.Canceled)
 }
@@ -33,7 +34,7 @@ func TestGatewayListener(t *testing.T) {
 	require.NoError(t, err)
 	run, stop := context.WithTimeout(t.Context(), 5*time.Second)
 	defer stop()
-	srv, addr, err := startGateway(run, nil)
+	srv, addr, err := startGateway(run, nil, new(offlineDirectory))
 	require.NoError(t, err)
 	func() {
 		defer func() { require.NoError(t, stopGateway(srv)) }()
