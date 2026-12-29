@@ -142,3 +142,18 @@ func TestPackStopsAtInvalidPush(t *testing.T) {
 		require.EqualValues(t, 7, c.index)
 	}
 }
+
+func TestInventoryPushShape(t *testing.T) {
+	t.Parallel()
+	frame := func(body proto.Message) *pkt.Packet {
+		return packFrame(t, mod.ModuleID_Storage, int32(seq.StorageSeq_PushItemUpdated), 0, body)
+	}
+	update := frame(&msg.SCPushItemUpdated{Items: map[int64]uint64{1: 0, 5: 1}, Packs: map[int64]uint64{1: 0}})
+	require.NoError(t, checkPlayerPush(update, 17))
+	update.Data = append(update.Data, update.Data...)
+	require.Error(t, checkPlayerPush(update, 17))
+	unlock := &msg.SCPushHeroUnlock{Heroes: []*msg.HeroProto{{Id: 2, Level: 1, Skills: map[int64]int64{201: 1}}}}
+	require.Error(t, checkPlayerPush(frame(unlock), 17))
+	swapped := packFrame(t, mod.ModuleID_Hero, int32(seq.HeroSeq_PushHeroUnlock), 0, &msg.SCPushItemUpdated{Items: map[int64]uint64{2: 1}})
+	require.Error(t, checkPlayerPush(swapped, 17))
+}

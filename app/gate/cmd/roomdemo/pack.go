@@ -10,14 +10,55 @@ import (
 	mod "github.com/go-pantheon/janus/gen/api/client/module"
 	pkt "github.com/go-pantheon/janus/gen/api/client/packet"
 	seq "github.com/go-pantheon/janus/gen/api/client/sequence"
+	"google.golang.org/protobuf/encoding/protowire"
 )
 
 // Allow interleaved inventory updates, shard debits and hero unlocks per request.
 const maxPlayerPushes = 8
 
-func validBalanceIDs(balances map[int64]uint64) bool {
+// Protobuf map decoding discards unknown entry fields. A mislabeled hero
+// would otherwise look like an inventory update. The local Go sender emits
+// both the key and the value, including a zero balance.
+func validEntry(data []byte) bool {
+	var seen uint8
+	for len(data) > 0 {
+		field, kind, n := protowire.ConsumeTag(data)
+		if n < 0 || kind != protowire.VarintType || (field != 1 && field != 2) || seen&(1<<field) != 0 {
+			return false
+		}
+		seen |= 1 << field
+		_, m := protowire.ConsumeVarint(data[n:])
+		if m < 0 {
+			return false
+		}
+		data = data[n+m:]
+	}
+	return seen == (1<<1 | 1<<2)
+}
+
+func validInventoryPush(data []byte, update *msg.SCPushItemUpdated) bool {
+	remaining := len(update.Items) + len(update.Packs)
+	if remaining == 0 || !validBalanceIDs(update.Items, 5) || !validBalanceIDs(update.Packs, 1) {
+		return false
+	}
+	for len(data) > 0 {
+		field, kind, n := protowire.ConsumeTag(data)
+		if n < 0 || kind != protowire.BytesType || (field != 1 && field != 2) {
+			return false
+		}
+		entry, m := protowire.ConsumeBytes(data[n:])
+		if m < 0 || !validEntry(entry) {
+			return false
+		}
+		remaining--
+		data = data[n+m:]
+	}
+	return remaining == 0
+}
+
+func validBalanceIDs(balances map[int64]uint64, maxID int64) bool {
 	for id := range balances {
-		if id <= 0 {
+		if id <= 0 || id > maxID {
 			return false
 		}
 	}
@@ -34,7 +75,7 @@ func checkPlayerPush(p *pkt.Packet, uid int64) error {
 		if err := decodeBody(p, &update); err != nil {
 			return err
 		}
-		if len(update.Items)+len(update.Packs) > 0 && validBalanceIDs(update.Items) && validBalanceIDs(update.Packs) {
+		if validInventoryPush(p.Data, &update) {
 			return nil
 		}
 	case p.Mod == int32(mod.ModuleID_Hero) && p.Seq == int32(seq.HeroSeq_PushHeroUnlock):
