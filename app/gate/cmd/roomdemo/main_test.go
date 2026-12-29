@@ -8,6 +8,7 @@ import (
 
 func TestInvalidRoomArgs(t *testing.T) {
 	t.Parallel()
+	require.ErrorContains(t, run([]string{"--resume", "--room", "0"}), "正整数")
 	for _, id := range []string{"", "0", "-1", "9223372036854775808", "0x48", "1.2"} {
 		require.ErrorContains(t, run([]string{"--room", id, "--addr", "127.0.0.1:1", "--boot", "demo"}), "正整数")
 	}

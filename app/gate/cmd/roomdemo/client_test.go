@@ -114,7 +114,7 @@ func acceptDemoPeer(t *testing.T, l net.Listener, ticket string, client ed25519.
 	return p
 }
 
-func testDemoPlay(t *testing.T, id int64, fault string) {
+func testDemoPlay(t *testing.T, id int64, resume bool, fault string) {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(t.Context(), 6*time.Second)
 	defer cancel()
@@ -127,7 +127,8 @@ func testDemoPlay(t *testing.T, id int64, fault string) {
 	pub, server, err := ed25519.GenerateKey(nil)
 	require.NoError(t, err)
 	done := make(chan error, 1)
-	go func() { done <- play(ctx, l.Addr().String(), id, [2]string{"first", "second"}, priv, pub) }()
+	c := &credentials{tickets: [2]string{"first", "second"}, clientKey: priv, serverKey: pub}
+	go func() { done <- play(ctx, l.Addr().String(), id, c, resume) }()
 
 	if fault == "signature" {
 		acceptDemoPeer(t, l, "first", client, priv, 9)
@@ -137,6 +138,32 @@ func testDemoPlay(t *testing.T, id int64, fault string) {
 	owner := acceptDemoPeer(t, l, "first", client, server, 9)
 	guest := acceptDemoPeer(t, l, "second", client, server, 23)
 	require.NotEqual(t, owner.key.Key(), guest.key.Key())
+	peers := make([]*demoPeer, 0, 3)
+	peers = append(peers, owner, guest)
+	finish := func(reason string) {
+		t.Helper()
+		if reason == "" {
+			require.NoError(t, <-done)
+		} else {
+			require.ErrorContains(t, <-done, reason)
+		}
+		require.NoError(t, ctx.Err())
+		for _, p := range peers {
+			p.expectReadError(t, io.EOF)
+		}
+		// A retry on another TCP connection must not escape the per-peer checks.
+		require.NoError(t, l.(*net.TCPListener).SetDeadline(time.Now().Add(30*time.Millisecond)))
+		extra, err := l.Accept()
+		if extra != nil {
+			require.NoError(t, extra.Close())
+		}
+		require.ErrorIs(t, err, os.ErrDeadlineExceeded)
+	}
+	if resume {
+		finish(resumeReplies(t, id, owner, guest, fault))
+		return
+	}
+
 	create := owner.request(t, id, seq.RoomSeq_CreateRoom, &msg.CSCreateRoom{RoomType: 4})
 	if fault == "lost" || fault == "cancel" {
 		if fault == "cancel" {
@@ -180,25 +207,7 @@ func testDemoPlay(t *testing.T, id int64, fault string) {
 	}
 	next := acceptDemoPeer(t, l, "first", client, server, 41)
 	require.NotEqual(t, owner.pub, next.pub)
-	finish := func(reason string) {
-		t.Helper()
-		if reason == "" {
-			require.NoError(t, <-done)
-		} else {
-			require.ErrorContains(t, <-done, reason)
-		}
-		require.NoError(t, ctx.Err())
-		for _, p := range []*demoPeer{owner, guest, next} {
-			p.expectReadError(t, io.EOF)
-		}
-		// A retry on a fourth TCP connection must not escape the per-peer checks.
-		require.NoError(t, l.(*net.TCPListener).SetDeadline(time.Now().Add(30*time.Millisecond)))
-		extra, err := l.Accept()
-		if extra != nil {
-			require.NoError(t, extra.Close())
-		}
-		require.ErrorIs(t, err, os.ErrDeadlineExceeded)
-	}
+	peers = append(peers, next)
 	if handshakeErr != "" {
 		finish(handshakeErr)
 		return
@@ -249,7 +258,7 @@ func TestDemoEncryptedTCP(t *testing.T) {
 	for _, id := range []int64{1, 72, math.MaxInt64} {
 		t.Run(strconv.FormatInt(id, 10), func(t *testing.T) {
 			t.Parallel()
-			testDemoPlay(t, id, "")
+			testDemoPlay(t, id, false, "")
 		})
 	}
 	for _, fault := range []string{
@@ -259,7 +268,53 @@ func TestDemoEncryptedTCP(t *testing.T) {
 	} {
 		t.Run(fault, func(t *testing.T) {
 			t.Parallel()
-			testDemoPlay(t, 72, fault)
+			testDemoPlay(t, 72, false, fault)
+		})
+	}
+}
+
+func resumeReplies(t *testing.T, id int64, owner, guest *demoPeer, fault string) string {
+	t.Helper()
+	q := owner.request(t, id, seq.RoomSeq_RoomDetail, &msg.CSRoomDetail{})
+	if fault == "missing" {
+		owner.reply(t, q, &msg.SCRoomDetail{Code: msg.SCRoomDetail_ErrRoomNotFound})
+		return "ErrRoomNotFound"
+	}
+	view := demoSnapshot(id, 17, 82)
+	reply := &msg.SCRoomDetail{Code: msg.SCRoomDetail_Succeeded, Room: view}
+	if fault == "wrong-room" {
+		view.Basic.Id++
+		owner.reply(t, q, reply)
+		return "房间信息不符"
+	}
+	owner.reply(t, q, reply)
+	q = guest.request(t, id, seq.RoomSeq_RoomDetail, &msg.CSRoomDetail{})
+	switch fault {
+	case "lost":
+		require.NoError(t, guest.conn.(*net.TCPConn).CloseWrite())
+		return "未确认"
+	case "member":
+		delete(view.Members, 82)
+	case "pending":
+		view.Requests = []int64{82}
+	}
+	guest.reply(t, q, reply)
+	if fault != "" {
+		return "视图不符"
+	}
+	return ""
+}
+
+func TestResumeEncryptedTCP(t *testing.T) {
+	t.Parallel()
+	t.Run("success", func(t *testing.T) {
+		t.Parallel()
+		testDemoPlay(t, 73, true, "")
+	})
+	for _, fault := range []string{"missing", "wrong-room", "member", "pending", "lost"} {
+		t.Run(fault, func(t *testing.T) {
+			t.Parallel()
+			testDemoPlay(t, 73, true, fault)
 		})
 	}
 }

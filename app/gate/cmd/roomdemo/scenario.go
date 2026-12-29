@@ -2,7 +2,6 @@ package main
 
 import (
 	"context"
-	"crypto/ed25519"
 	"errors"
 	"fmt"
 	"maps"
@@ -17,7 +16,7 @@ import (
 
 const demoRoomType = 4
 
-func play(ctx context.Context, addr string, roomID int64, tickets [2]string, clientKey ed25519.PrivateKey, serverKey ed25519.PublicKey) error {
+func play(ctx context.Context, addr string, roomID int64, c *credentials, resume bool) error {
 	if roomID <= 0 {
 		return errors.New("房间号必须为正整数")
 	}
@@ -28,23 +27,26 @@ func play(ctx context.Context, addr string, roomID int64, tickets [2]string, cli
 	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
 
-	owner, closeOwner, err := dialRoomClient(ctx, addr, 17, roomID, tickets[0], clientKey, serverKey)
+	owner, closeOwner, err := dialRoomClient(ctx, addr, 17, roomID, c.tickets[0], c.clientKey, c.serverKey)
 	if err != nil {
 		return fmt.Errorf("用户 17 连接或握手失败：%w", err)
 	}
 	defer closeOwner()
-	guest, closeGuest, err := dialRoomClient(ctx, addr, 82, roomID, tickets[1], clientKey, serverKey)
+	guest, closeGuest, err := dialRoomClient(ctx, addr, 82, roomID, c.tickets[1], c.clientKey, c.serverKey)
 	if err != nil {
 		return fmt.Errorf("用户 82 连接或握手失败：%w", err)
 	}
 	defer closeGuest()
 
+	if resume {
+		return readMemberViews(ctx, "回收后重读", owner, guest)
+	}
 	if err := requestMembership(ctx, owner, guest); err != nil {
 		return err
 	}
 
 	// Keep the original connection open until the new session has read the same application.
-	replacement, closeReplacement, err := dialRoomClient(ctx, addr, owner.uid, roomID, tickets[0], clientKey, serverKey)
+	replacement, closeReplacement, err := dialRoomClient(ctx, addr, owner.uid, roomID, c.tickets[0], c.clientKey, c.serverKey)
 	if err != nil {
 		return fmt.Errorf("房主重新连接或握手失败：%w", err)
 	}
@@ -56,8 +58,12 @@ func play(ctx context.Context, addr string, roomID int64, tickets [2]string, cli
 	if err := replacement.approve(ctx, guest.uid, msg.SCApproveRequestToJoinRoom_Succeeded); err != nil {
 		return err
 	}
-	for _, client := range []*roomClient{replacement, guest} {
-		if err := client.detail(ctx, "批准后查看", []int64{owner.uid, guest.uid}, nil); err != nil {
+	return readMemberViews(ctx, "批准后查看", replacement, guest)
+}
+
+func readMemberViews(ctx context.Context, step string, owner, guest *roomClient) error {
+	for _, client := range []*roomClient{owner, guest} {
+		if err := client.detail(ctx, step, []int64{owner.uid, guest.uid}, nil); err != nil {
 			return err
 		}
 	}

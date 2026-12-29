@@ -84,9 +84,9 @@ func TestDemoReplyCorrelation(t *testing.T) {
 func TestDemoRejectsInvalidInput(t *testing.T) {
 	t.Parallel()
 	for _, id := range []int64{0, -1, math.MinInt64} {
-		require.ErrorContains(t, play(t.Context(), "127.0.0.1:1", id, [2]string{}, nil, nil), "房间号")
+		require.ErrorContains(t, play(t.Context(), "127.0.0.1:1", id, &credentials{}, false), "房间号")
 	}
 	for _, addr := range []string{"localhost:1", "192.0.2.1:80", "127.0.0.1:0", ":80"} {
-		require.ErrorContains(t, play(t.Context(), addr, 1, [2]string{}, nil, nil), "回环")
+		require.ErrorContains(t, play(t.Context(), addr, 1, &credentials{}, false), "回环")
 	}
 }
