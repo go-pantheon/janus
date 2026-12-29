@@ -19,6 +19,15 @@ func TestInvalidRoomArgs(t *testing.T) {
 	require.ErrorContains(t, run([]string{"--downlink", "--resume"}), "--downlink")
 	require.ErrorContains(t, run([]string{"--downlink", "extra"}), "用法")
 	require.ErrorContains(t, run([]string{"--downlink", "--unexpected"}), "unexpected")
+
+	require.NoError(t, run([]string{"--help"}))
+	require.ErrorContains(t, run([]string{"--guild", "invalid", "--addr", "127.0.0.1:1", "--boot", "demo"}), "setup|approve|restore")
+	require.ErrorContains(t, run([]string{"--guild", "", "--addr", "127.0.0.1:1", "--boot", "demo"}), "setup|approve|restore")
+	require.ErrorContains(t, run([]string{"--guild", "setup", "--room", "72", "--addr", "127.0.0.1:1", "--boot", "demo"}), "--guild")
+	require.ErrorContains(t, run([]string{"--guild", "setup", "--resume", "--addr", "127.0.0.1:1", "--boot", "demo"}), "--guild")
+	require.ErrorContains(t, run([]string{"--guild", "setup", "--addr", "127.0.0.1:1", "--boot", "demo", "extra"}), "用法")
+	require.Error(t, run([]string{"--guild", "setup", "--addr", "192.0.2.1:9000", "--boot", "demo"}))
+	require.Error(t, run([]string{"--guild", "setup", "--addr", "127.0.0.1:1"}))
 }
 
 func TestDownlinkMissingSiblingFailsFast(t *testing.T) {

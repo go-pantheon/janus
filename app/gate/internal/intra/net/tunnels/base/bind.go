@@ -155,6 +155,9 @@ func (l *Link) connect(mod, seq int32, list bool, preferred string) (*binding, e
 }
 
 func (l *Link) retryableBindError(err error, sendAttempted bool) bool {
+	if errors.Is(err, ErrRoomBindRejected) || errors.Is(err, ErrGuildBindRejected) {
+		return false
+	}
 	// Roma may already have replaced the Player session even if SendMsg failed.
 	if l.tunnelType == tunnels.PlayerTunnelType && sendAttempted {
 		return false
@@ -188,6 +191,9 @@ func (l *Link) open(ctx context.Context) (grpc.ClientStream, error) {
 
 // Limit the handshake, not the lifetime of an established stream.
 func (l *Link) handshake(a *routing.Attempt, mod, seq int32, list bool) (*binding, bool, error) {
+	if l.tunnelType == tunnels.GuildTunnelType && (mod != GuildMod || !ValidGuildSeq(seq) || list) {
+		return nil, false, status.Error(codes.InvalidArgument, "invalid guild bind request")
+	}
 	ctx, cancel := context.WithCancel(a.Context(l.ctx))
 	timer := time.AfterFunc(2*time.Second, cancel)
 	session := rand.Text()
@@ -204,16 +210,7 @@ func (l *Link) handshake(a *routing.Attempt, mod, seq int32, list bool) (*bindin
 	}
 	reply := l.protocol.Response()
 	if err == nil {
-		err = stream.RecvMsg(reply)
-		if err != nil && l.tunnelType == tunnels.RoomTunnelType && !list {
-			// Roma also uses FailedPrecondition for protocol failures. Only
-			// its two domain statuses on the bind receive path are recoverable.
-			s := status.Convert(err)
-			if s.Code() == codes.NotFound && s.Message() == "room not found" ||
-				s.Code() == codes.FailedPrecondition && s.Message() == "room closed" {
-				err = fmt.Errorf("%w: %w", ErrRoomBindRejected, err)
-			}
-		}
+		err = l.classifyBindRecvErr(stream.RecvMsg(reply), list)
 	}
 	stopped := timer.Stop()
 	if !l.canBind(b) {
@@ -228,15 +225,56 @@ func (l *Link) handshake(a *routing.Attempt, mod, seq int32, list bool) (*bindin
 		cancel()
 		return nil, sendAttempted, err
 	}
-	e := reply.GetEnvelope()
-	if e == nil || !e.Bind || e.Session != session || e.Uid != l.UID() || reply.GetObj() != l.OID() ||
-		(l.tunnelType == tunnels.PlayerTunnelType && e.RedirectBoot != "" && tokenOf(e) != (token{})) ||
-		len(reply.GetData()) != 0 || e.CommandId != "" || e.DeadlineMs != 0 || len(e.Digest) != 0 {
+	if !l.validBindReply(reply, session, mod, seq) {
 		cancel()
 		return nil, sendAttempted, status.Error(codes.FailedPrecondition, "invalid bind reply")
 	}
-	b.envelope = e
+	b.envelope = reply.GetEnvelope()
 	return b, sendAttempted, nil
+}
+
+func (l *Link) classifyBindRecvErr(err error, list bool) error {
+	if err == nil {
+		return nil
+	}
+	s := status.Convert(err)
+	if l.tunnelType == tunnels.RoomTunnelType && !list {
+		// Roma also uses FailedPrecondition for protocol failures. Only
+		// its two domain statuses on the bind receive path are recoverable.
+		if s.Code() == codes.NotFound && s.Message() == "room not found" ||
+			s.Code() == codes.FailedPrecondition && s.Message() == "room closed" {
+			return fmt.Errorf("%w: %w", ErrRoomBindRejected, err)
+		}
+	}
+	if l.tunnelType == tunnels.GuildTunnelType && s.Code() == codes.NotFound && s.Message() == "guild missing" {
+		return fmt.Errorf("%w: %w", ErrGuildBindRejected, err)
+	}
+	return err
+}
+
+func (l *Link) validBindReply(reply Frame, session string, mod, seq int32) bool {
+	e := reply.GetEnvelope()
+	if e == nil || !e.Bind || e.Session != session || e.Uid != l.UID() || reply.GetObj() != l.OID() ||
+		((l.tunnelType == tunnels.PlayerTunnelType || l.tunnelType == tunnels.GuildTunnelType) && e.RedirectBoot != "" && tokenOf(e) != (token{})) ||
+		len(reply.GetData()) != 0 || e.CommandId != "" || e.DeadlineMs != 0 || len(e.Digest) != 0 {
+		return false
+	}
+	if l.tunnelType == tunnels.GuildTunnelType {
+		return validGuildBindReply(reply, mod, seq)
+	}
+	return true
+}
+
+func validGuildBindReply(reply Frame, mod, seq int32) bool {
+	if reply.GetMod() != mod || reply.GetSeq() != seq || reply.GetIndex() != 0 || reply.GetDataVersion() != 0 {
+		return false
+	}
+	if smux, ok := reply.(xnet.SmuxParam); ok {
+		if smux.GetConnId() != 0 || smux.GetFragId() != 0 || smux.GetFragCount() != 0 || smux.GetFragIndex() != 0 {
+			return false
+		}
+	}
+	return true
 }
 
 func checkBind(b *binding, selected string) error {

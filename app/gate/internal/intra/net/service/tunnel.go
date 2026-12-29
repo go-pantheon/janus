@@ -11,6 +11,7 @@ import (
 	"github.com/go-pantheon/janus/app/gate/internal/admission"
 	"github.com/go-pantheon/janus/app/gate/internal/intra/net/tunnels"
 	"github.com/go-pantheon/janus/app/gate/internal/intra/net/tunnels/base"
+	"github.com/go-pantheon/janus/app/gate/internal/intra/net/tunnels/guild"
 	"github.com/go-pantheon/janus/app/gate/internal/intra/net/tunnels/player"
 	"github.com/go-pantheon/janus/app/gate/internal/intra/net/tunnels/room"
 	climod "github.com/go-pantheon/janus/gen/api/client/module"
@@ -21,14 +22,20 @@ import (
 const (
 	playerTunnelCapacity = 1
 	roomTunnelCapacity   = 8
+	guildTunnelCapacity  = 8
 )
 
 // TunnelType returns the tunnel type based on the module ID
 // most modules have the specific tunnel type, except for the player module
 func (s *Service) TunnelType(mod int32) (t int32, initCapacity int, err error) {
-	switch climod.ModuleID(mod) {
-	case climod.ModuleID_Room:
+	switch {
+	case climod.ModuleID(mod) == climod.ModuleID_Room:
 		return int32(tunnels.RoomTunnelType), roomTunnelCapacity, nil
+	case mod == base.GuildMod:
+		if !s.guildEnabled {
+			return 0, 0, errors.New("guild module is disabled")
+		}
+		return int32(tunnels.GuildTunnelType), guildTunnelCapacity, nil
 	default:
 		return int32(tunnels.PlayerTunnelType), playerTunnelCapacity, nil
 	}
@@ -44,6 +51,11 @@ func routeOID(tp int32, uid, oid int64) (int64, error) {
 	case tunnels.RoomTunnelType:
 		if oid <= 0 {
 			return 0, errors.Errorf("invalid room route=%d", oid)
+		}
+		return oid, nil
+	case tunnels.GuildTunnelType:
+		if oid <= 0 {
+			return 0, errors.Errorf("invalid guild route=%d", oid)
 		}
 		return oid, nil
 	default:
@@ -88,6 +100,17 @@ func (s *Service) CreateAppTunnel(ctx context.Context, ss xnet.Session, tp int32
 		app, err = player.NewTunnel(ctx, s.playerClient, ss, s.logger, &s.routes)
 	case tunnels.RoomTunnelType:
 		app, err = room.NewTunnel(ctx, oid, s.roomClient, ss, s.logger, &s.routes)
+	case tunnels.GuildTunnelType:
+		switch {
+		case !s.guildEnabled:
+			err = errors.New("guild module is disabled")
+		case ss.SID() <= 0:
+			err = errors.Errorf("guild requires positive session sid=%d", ss.SID())
+		case s.roomClient == nil:
+			err = errors.New("guild requires room client")
+		default:
+			app, err = guild.NewTunnel(ctx, oid, s.roomClient, ss, s.logger, &s.routes)
+		}
 	default:
 		err = errors.Errorf("unknown tunnel type. tunnel-type=%d", tp)
 	}

@@ -19,6 +19,7 @@ import (
 	"github.com/go-pantheon/janus/app/gate/internal/admission"
 	"github.com/go-pantheon/janus/app/gate/internal/conf"
 	"github.com/go-pantheon/janus/app/gate/internal/intra/net/service"
+	"github.com/go-pantheon/janus/app/gate/internal/intra/net/tunnels/base"
 	"github.com/go-pantheon/janus/app/gate/internal/router"
 	mod "github.com/go-pantheon/janus/gen/api/client/module"
 	pkt "github.com/go-pantheon/janus/gen/api/client/packet"
@@ -30,7 +31,7 @@ import (
 
 type demoGateway struct {
 	*service.Service
-	player, room bool
+	player, room, guild bool
 }
 
 // Service.Handle internally calls its own TunnelType, so check the module before dispatch.
@@ -39,7 +40,8 @@ func (s demoGateway) Handle(ctx context.Context, ss xnet.Session, tm xnet.Tunnel
 	if err := proto.Unmarshal(in, &p); err != nil {
 		return err
 	}
-	if s.player {
+	switch {
+	case s.player:
 		switch mod.ModuleID(p.Mod) {
 		case mod.ModuleID_User, mod.ModuleID_System, mod.ModuleID_Dev:
 		case mod.ModuleID_Room:
@@ -53,7 +55,11 @@ func (s demoGateway) Handle(ctx context.Context, ss xnet.Session, tm xnet.Tunnel
 		default:
 			return fmt.Errorf("玩家演示不支持模块 %d", p.Mod)
 		}
-	} else if p.Mod != int32(mod.ModuleID_Room) {
+	case s.guild:
+		if p.Mod != int32(mod.ModuleID_Room) && p.Mod != base.GuildMod {
+			return fmt.Errorf("公会演示仅支持 Room 和 Guild 模块，收到 %d", p.Mod)
+		}
+	case p.Mod != int32(mod.ModuleID_Room):
 		return fmt.Errorf("仅支持 Room 模块，收到 %d", p.Mod)
 	}
 	return s.Service.Handle(ctx, ss, tm, in)
@@ -76,6 +82,14 @@ func (*offlineDirectory) RenewSelf(context.Context, string, int64, string) error
 }
 
 func startGateway(ctx context.Context, rooms roomv1.TunnelServiceClient, players playerv1.TunnelServiceClient, directory *offlineDirectory, g *admission.Gate) (*tcp.Server, string, error) {
+	return startGatewayWithOptions(ctx, rooms, players, directory, g, false, slog.Default())
+}
+
+func startGuildGateway(ctx context.Context, rooms roomv1.TunnelServiceClient, directory *offlineDirectory, g *admission.Gate) (*tcp.Server, string, error) {
+	return startGatewayWithOptions(ctx, rooms, nil, directory, g, true, slog.New(slog.DiscardHandler))
+}
+
+func startGatewayWithOptions(ctx context.Context, rooms roomv1.TunnelServiceClient, players playerv1.TunnelServiceClient, directory *offlineDirectory, g *admission.Gate, guildEnabled bool, logger *slog.Logger) (*tcp.Server, string, error) {
 	// Endpoint reports the configured literal :0. Let the OS choose a port,
 	// then require Fabrica to bind that exact address before sharing it.
 	probe, err := (&net.ListenConfig{}).Listen(ctx, "tcp4", "127.0.0.1:0")
@@ -86,11 +100,13 @@ func startGateway(ctx context.Context, rooms roomv1.TunnelServiceClient, players
 	if err := probe.Close(); err != nil {
 		return nil, "", err
 	}
-	logger := slog.Default()
 	svc := service.NewGatewayService(logger, &conf.Label{Encrypted: true}, &router.RouteTable{RouteTable: directory}, players, rooms, g)
+	if guildEnabled {
+		svc.SetGuildEnabled(true)
+	}
 	cfg := netconf.Default()
 	cfg.Worker.WorkerSize = 1
-	srv, err := tcp.NewServer(addr, demoGateway{Service: svc, player: players != nil, room: rooms != nil}, server.WithConf(cfg), server.WithLogger(logger),
+	srv, err := tcp.NewServer(addr, demoGateway{Service: svc, player: players != nil, room: rooms != nil, guild: guildEnabled}, server.WithConf(cfg), server.WithLogger(logger),
 		server.WithAfterConnect(func(_ server.InspectorFunc) server.InspectorFunc {
 			return func(ctx context.Context, w xnet.Worker) error { return svc.RegisterPublication(ctx, w.Session()) }
 		}))

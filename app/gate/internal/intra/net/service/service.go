@@ -29,8 +29,9 @@ type Service struct {
 	gateRT       *router.RouteTable
 	playerClient playerv1.TunnelServiceClient
 
-	roomClient roomv1.TunnelServiceClient
-	metrics    *slimetric.Recorder
+	roomClient   roomv1.TunnelServiceClient
+	guildEnabled bool
+	metrics      *slimetric.Recorder
 
 	broadcastMu      sync.RWMutex
 	broadcastWorkers map[xnet.Worker]*broadcastTarget
@@ -64,6 +65,10 @@ func NewTCPService(logger *slog.Logger, label *conf.Label,
 	playerClient playerv1.TunnelServiceClient,
 	roomClient roomv1.TunnelServiceClient,
 ) *Service {
+	guildEnabled, err := GuildEnabled()
+	if err != nil {
+		guildEnabled = false
+	}
 	return &Service{
 		routes:       base.NewGatewayRoutes(),
 		logger:       logger,
@@ -71,6 +76,7 @@ func NewTCPService(logger *slog.Logger, label *conf.Label,
 		gateRT:       gateRT,
 		playerClient: playerClient,
 		roomClient:   roomClient,
+		guildEnabled: guildEnabled,
 	}
 }
 

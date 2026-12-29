@@ -1,0 +1,532 @@
+package main
+
+import (
+	"context"
+	"crypto/ed25519"
+	"errors"
+	"fmt"
+	"net"
+	"net/netip"
+	"net/url"
+	"slices"
+	"time"
+
+	"github.com/go-pantheon/fabrica-kit/profile"
+	"github.com/go-pantheon/fabrica-net/tcp/frame"
+	"github.com/go-pantheon/fabrica-net/xnet"
+	"github.com/go-pantheon/janus/app/gate/internal/client/probe"
+	"github.com/go-pantheon/janus/app/gate/internal/client/routing"
+	"github.com/go-pantheon/janus/app/gate/internal/intra/net/tunnels/base"
+	msg "github.com/go-pantheon/janus/gen/api/client/message"
+	pkt "github.com/go-pantheon/janus/gen/api/client/packet"
+	seq "github.com/go-pantheon/janus/gen/api/client/sequence"
+	roomv1 "github.com/go-pantheon/janus/gen/api/server/room/intra/v1"
+	"google.golang.org/grpc"
+	"google.golang.org/protobuf/proto"
+)
+
+const (
+	demoGuildID int64 = 72
+
+	guildPhaseSetup   = "setup"
+	guildPhaseApprove = "approve"
+	guildPhaseRestore = "restore"
+
+	guildLeaderUID    int64 = 17
+	guildLeaderSID    int64 = 1
+	guildApp1UID      int64 = 18
+	guildApp1SID      int64 = 2
+	guildApp2UID      int64 = 19
+	guildApp2SID      int64 = 3
+	guildGuestUID     int64 = 20
+	guildGuestSID     int64 = 4
+	guildClientBadObj int64 = 999999
+)
+
+func validGuildPhase(phase string) bool {
+	switch phase {
+	case guildPhaseSetup, guildPhaseApprove, guildPhaseRestore:
+		return true
+	default:
+		return false
+	}
+}
+
+func runGuildScenario(ctx context.Context, phase string, d staticService) error {
+	creds, err := issueCredentials()
+	if err != nil {
+		return err
+	}
+	return runGuildScenarioWith(ctx, phase, d, creds)
+}
+
+func runGuildScenarioWith(ctx context.Context, phase string, d staticService, creds *credentials) (err error) {
+	profile.Init("janus.gate.service", profile.ProfileDev, demoColor, 1, "demo", "janus-room")
+	profile.SetGRPCEndpoint(&url.URL{Scheme: "grpc", Host: "127.0.0.1:0"})
+
+	until, ok := ctx.Deadline()
+	if !ok {
+		return errors.New("公会演示需要运行期限")
+	}
+	if maxUntil := time.Now().Add(19 * time.Second); until.After(maxUntil) {
+		until = maxUntil
+	}
+	g, withdraw := probe.NewLoopbackGate("", d.boot, until)
+	defer withdraw()
+
+	conn, err := routing.Dial(d, d.name, 1, g, grpc.WithNoProxy())
+	if err != nil {
+		return err
+	}
+	cc, ok := conn.ClientConnInterface.(*grpc.ClientConn)
+	if !ok {
+		return errors.New("无法管理下游 Room gRPC 连接")
+	}
+	defer func() { err = errors.Join(err, cc.Close()) }()
+
+	ready, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	if err := waitService(ready, cc); err != nil {
+		return fmt.Errorf("房间服务 Room: %w", err)
+	}
+
+	directory := new(offlineDirectory)
+	srv, addr, err := startGuildGateway(ctx, roomv1.NewTunnelServiceClient(cc), directory, g)
+	if err != nil {
+		return err
+	}
+	defer func() { err = errors.Join(err, stopGateway(srv)) }()
+
+	return playGuild(ctx, addr, phase, creds)
+}
+
+type guildClient struct {
+	*roomClient
+	sid int64
+}
+
+func dialGuildClient(
+	ctx context.Context,
+	addr string,
+	uid, sid int64,
+	color string,
+	creds *credentials,
+) (*guildClient, func(), error) {
+	ticket, err := creds.issueTicket(uid, 0, color)
+	if err != nil {
+		return nil, nil, err
+	}
+	return dialGuildClientWithTicket(ctx, addr, uid, sid, demoGuildID, ticket, creds.clientKey, creds.serverKey)
+}
+
+func dialGuildClientWithTicket(
+	ctx context.Context,
+	addr string,
+	uid, sid, guildID int64,
+	ticket string,
+	clientKey ed25519.PrivateKey,
+	serverKey ed25519.PublicKey,
+) (*guildClient, func(), error) {
+	endpoint, err := netip.ParseAddrPort(addr)
+	if err != nil || endpoint.Addr() != netip.AddrFrom4([4]byte{127, 0, 0, 1}) || endpoint.Port() == 0 {
+		return nil, nil, errors.New("网关必须使用 127.0.0.1 回环地址和非零端口")
+	}
+	conn, err := (&net.Dialer{}).DialContext(ctx, "tcp4", addr)
+	if err != nil {
+		return nil, nil, err
+	}
+	closeConn := func() { _ = conn.Close() }
+	stop := context.AfterFunc(ctx, closeConn)
+	cleanup := func() {
+		if stop() {
+			closeConn()
+		}
+	}
+	rc := &roomClient{uid: uid, roomID: guildID, codec: frame.New(conn), cipher: xnet.NewUnCryptor()}
+	if err := handshakeWithSID(ctx, rc, sid, ticket, clientKey, serverKey); err != nil {
+		cleanup()
+		return nil, nil, err
+	}
+	return &guildClient{roomClient: rc, sid: sid}, cleanup, nil
+}
+
+func (c *guildClient) guildCall(ctx context.Context, op int32, targetUID int64) (base.GuildReply, error) {
+	reqData, err := base.EncodeGuildRequest(op, targetUID)
+	if err != nil {
+		return base.GuildReply{}, err
+	}
+	q := &pkt.Packet{
+		Mod:     base.GuildMod,
+		Seq:     op,
+		Index:   c.index,
+		Obj:     guildClientBadObj,
+		RouteId: c.roomID,
+		Data:    reqData,
+	}
+	raw, err := proto.Marshal(q)
+	if err != nil {
+		return base.GuildReply{}, err
+	}
+	wire, err := c.cipher.Encrypt(raw)
+	if err != nil {
+		return base.GuildReply{}, err
+	}
+	if err := ctx.Err(); err != nil {
+		return base.GuildReply{}, err
+	}
+	if err := c.codec.Encode(wire); err != nil {
+		return base.GuildReply{}, err
+	}
+	var reply pkt.Packet
+	if err := c.readPacket(&reply); err != nil {
+		return base.GuildReply{}, fmt.Errorf("uid=%d guild=%d seq=%d 读取回包失败: %w", c.uid, c.roomID, op, err)
+	}
+	if reply.Compress {
+		return base.GuildReply{}, fmt.Errorf("uid=%d guild=%d seq=%d 收到禁止的压缩回包", c.uid, c.roomID, op)
+	}
+	if reply.DataVersion != 0 {
+		return base.GuildReply{}, fmt.Errorf("uid=%d guild=%d seq=%d 回包 data_version=%d 非零", c.uid, c.roomID, op, reply.DataVersion)
+	}
+	if err := matchReply(q, &reply, c.roomID); err != nil {
+		return base.GuildReply{}, fmt.Errorf("uid=%d guild=%d seq=%d %w", c.uid, c.roomID, op, err)
+	}
+	c.index++
+	decoded, err := base.DecodeGuildReply(reply.Data)
+	if err != nil {
+		return base.GuildReply{}, fmt.Errorf("uid=%d guild=%d seq=%d 解码失败: %w", c.uid, c.roomID, op, err)
+	}
+	return decoded, nil
+}
+
+func checkGuildOK(got base.GuildReply, version int64, role byte, members, applicants []base.GuildActor) error {
+	if got.Code != base.GuildCodeOK {
+		return fmt.Errorf("预期成功 code=0，实际 code=%d", got.Code)
+	}
+	if got.Version != version || got.Role != role || !slices.Equal(got.Members, members) || !slices.Equal(got.Applicants, applicants) {
+		return fmt.Errorf("快照不符: got(ver=%d role=%d members=%v apps=%v) want(ver=%d role=%d members=%v apps=%v)",
+			got.Version, got.Role, got.Members, got.Applicants, version, role, members, applicants)
+	}
+	return nil
+}
+
+func checkGuildCode(got base.GuildReply, want byte) error {
+	if got.Code != want {
+		return fmt.Errorf("预期错误码 %d，实际 %d", want, got.Code)
+	}
+	return nil
+}
+
+func playGuild(ctx context.Context, addr, phase string, creds *credentials) error {
+	switch phase {
+	case guildPhaseSetup:
+		return playGuildSetup(ctx, addr, creds)
+	case guildPhaseApprove:
+		return playGuildApprove(ctx, addr, creds)
+	case guildPhaseRestore:
+		return playGuildRestore(ctx, addr, creds)
+	default:
+		return fmt.Errorf("未知公会演示阶段 %q", phase)
+	}
+}
+
+func playGuildSetup(ctx context.Context, addr string, creds *credentials) error {
+	leaderActor := base.GuildActor{UID: guildLeaderUID, SID: guildLeaderSID}
+	app1Actor := base.GuildActor{UID: guildApp1UID, SID: guildApp1SID}
+	app2Actor := base.GuildActor{UID: guildApp2UID, SID: guildApp2SID}
+
+	leader, closeLeader, err := dialGuildClient(ctx, addr, guildLeaderUID, guildLeaderSID, demoColor, creds)
+	if err != nil {
+		return fmt.Errorf("会长连接失败: %w", err)
+	}
+	defer closeLeader()
+
+	if err := setupRoomAndMissingGuild(ctx, leader); err != nil {
+		return err
+	}
+
+	app1, closeApp1, err := dialGuildClient(ctx, addr, guildApp1UID, guildApp1SID, demoColor, creds)
+	if err != nil {
+		return fmt.Errorf("申请人 18 连接失败: %w", err)
+	}
+	defer closeApp1()
+
+	app2, closeApp2, err := dialGuildClient(ctx, addr, guildApp2UID, guildApp2SID, demoColor, creds)
+	if err != nil {
+		return fmt.Errorf("申请人 19 连接失败: %w", err)
+	}
+	defer closeApp2()
+
+	if err := setupCreateAndApplications(ctx, leader, app1, app2, leaderActor); err != nil {
+		return err
+	}
+
+	// Disconnect applicants before leader so leader holds the active binding through end of phase.
+	closeApp1()
+	closeApp2()
+
+	r, err := leader.guildCall(ctx, base.GuildSeqDetail, 0)
+	if err != nil {
+		return err
+	}
+	if err := checkGuildOK(r, 3, base.GuildRoleLeader, []base.GuildActor{leaderActor}, []base.GuildActor{app1Actor, app2Actor}); err != nil {
+		return fmt.Errorf("会长最终核对 setup 列表失败: %w", err)
+	}
+	return checkSameIDRoomIntact(ctx, leader)
+}
+
+func setupRoomAndMissingGuild(ctx context.Context, leader *guildClient) error {
+	var createdRoom msg.SCCreateRoom
+	if err := leader.call(ctx, seq.RoomSeq_CreateRoom, &msg.CSCreateRoom{RoomType: demoRoomType}, &createdRoom); err != nil {
+		return fmt.Errorf("创建同 ID 房间失败: %w", err)
+	}
+	if createdRoom.Code != msg.SCCreateRoom_Succeeded {
+		return fmt.Errorf("创建同 ID 房间返回 %s", createdRoom.Code)
+	}
+	if err := checkView(createdRoom.Room, demoGuildID, []int64{guildLeaderUID}, nil); err != nil {
+		return fmt.Errorf("同 ID 房间初始视图异常: %w", err)
+	}
+	missingDetail, err := leader.guildCall(ctx, base.GuildSeqDetail, 0)
+	if err != nil {
+		return err
+	}
+	if err := checkGuildCode(missingDetail, base.GuildCodeNotFound); err != nil {
+		return fmt.Errorf("未建会详情应返回不存在: %w", err)
+	}
+	return nil
+}
+
+func setupCreateAndApplications(ctx context.Context, leader, app1, app2 *guildClient, leaderActor base.GuildActor) error {
+	missingApply, err := app1.guildCall(ctx, base.GuildSeqApply, 0)
+	if err != nil {
+		return err
+	}
+	if err := checkGuildCode(missingApply, base.GuildCodeNotFound); err != nil {
+		return fmt.Errorf("未建会申请应返回不存在: %w", err)
+	}
+
+	// Write 1 (v1): leader creates guild 72; repeat create and member apply stay idempotent.
+	for _, op := range []int32{base.GuildSeqCreate, base.GuildSeqCreate, base.GuildSeqApply} {
+		r, err := leader.guildCall(ctx, op, 0)
+		if err != nil {
+			return err
+		}
+		if err := checkGuildOK(r, 1, base.GuildRoleLeader, []base.GuildActor{leaderActor}, nil); err != nil {
+			return fmt.Errorf("会长操作 seq=%d 核对失败: %w", op, err)
+		}
+	}
+
+	// Non-leader create conflicts; guest detail is empty; guest approve is forbidden.
+	if r, err := app1.guildCall(ctx, base.GuildSeqCreate, 0); err != nil {
+		return err
+	} else if err := checkGuildCode(r, base.GuildCodeConflict); err != nil {
+		return fmt.Errorf("他人重复建会应冲突: %w", err)
+	}
+	if r, err := app1.guildCall(ctx, base.GuildSeqDetail, 0); err != nil {
+		return err
+	} else if err := checkGuildOK(r, 1, base.GuildRoleGuest, nil, nil); err != nil {
+		return fmt.Errorf("访客详情核对失败: %w", err)
+	}
+	if r, err := app1.guildCall(ctx, base.GuildSeqApprove, guildApp1UID); err != nil {
+		return err
+	} else if err := checkGuildCode(r, base.GuildCodeForbidden); err != nil {
+		return fmt.Errorf("访客越权审批应拒绝: %w", err)
+	}
+
+	// Write 2 (v2) & Write 3 (v3): cross-server applicants 18 (SID 2) and 19 (SID 3) apply + idempotent repeats.
+	if err := applyTwiceAndCheck(ctx, app1, 2); err != nil {
+		return err
+	}
+	if r, err := app1.guildCall(ctx, base.GuildSeqApprove, guildApp1UID); err != nil {
+		return err
+	} else if err := checkGuildCode(r, base.GuildCodeForbidden); err != nil {
+		return fmt.Errorf("申请人越权审批应拒绝: %w", err)
+	}
+	return applyTwiceAndCheck(ctx, app2, 3)
+}
+
+func applyTwiceAndCheck(ctx context.Context, client *guildClient, wantVersion int64) error {
+	for range 2 {
+		r, err := client.guildCall(ctx, base.GuildSeqApply, 0)
+		if err != nil {
+			return err
+		}
+		if err := checkGuildOK(r, wantVersion, base.GuildRoleApplicant, nil, nil); err != nil {
+			return fmt.Errorf("申请人 %d 申请核对失败: %w", client.uid, err)
+		}
+	}
+	return nil
+}
+
+func checkSameIDRoomIntact(ctx context.Context, leader *guildClient) error {
+	var roomDetail msg.SCRoomDetail
+	if err := leader.call(ctx, seq.RoomSeq_RoomDetail, &msg.CSRoomDetail{}, &roomDetail); err != nil {
+		return fmt.Errorf("核对同 ID 房间隔离失败: %w", err)
+	}
+	if roomDetail.Code != msg.SCRoomDetail_Succeeded {
+		return fmt.Errorf("同 ID 房间查询返回 %s", roomDetail.Code)
+	}
+	if err := checkView(roomDetail.Room, demoGuildID, []int64{guildLeaderUID}, nil); err != nil {
+		return fmt.Errorf("同 ID 房间被公会污染: %w", err)
+	}
+	return nil
+}
+
+func playGuildApprove(ctx context.Context, addr string, creds *credentials) error {
+	leaderActor := base.GuildActor{UID: guildLeaderUID, SID: guildLeaderSID}
+	app1Actor := base.GuildActor{UID: guildApp1UID, SID: guildApp1SID}
+	app2Actor := base.GuildActor{UID: guildApp2UID, SID: guildApp2SID}
+	members := []base.GuildActor{leaderActor, app1Actor}
+	pending := []base.GuildActor{app2Actor}
+
+	leader, closeLeader, err := dialGuildClient(ctx, addr, guildLeaderUID, guildLeaderSID, demoColor, creds)
+	if err != nil {
+		return fmt.Errorf("审批阶段会长连接失败: %w", err)
+	}
+	defer closeLeader()
+
+	// Write 4 (v4): approve offline applicant 18 to take the final member slot.
+	r, err := leader.guildCall(ctx, base.GuildSeqApprove, guildApp1UID)
+	if err != nil {
+		return err
+	}
+	if err := checkGuildOK(r, 4, base.GuildRoleLeader, members, pending); err != nil {
+		return fmt.Errorf("离线批准 18 核对失败: %w", err)
+	}
+
+	// Approving applicant 19 after full must return Full (code=3) without changing version.
+	r, err = leader.guildCall(ctx, base.GuildSeqApprove, guildApp2UID)
+	if err != nil {
+		return err
+	}
+	if err := checkGuildCode(r, base.GuildCodeFull); err != nil {
+		return fmt.Errorf("满员审批 19 应返回已满: %w", err)
+	}
+
+	// Re-approving already-joined member 18 must return idempotent OK at version 4.
+	r, err = leader.guildCall(ctx, base.GuildSeqApprove, guildApp1UID)
+	if err != nil {
+		return err
+	}
+	if err := checkGuildOK(r, 4, base.GuildRoleLeader, members, pending); err != nil {
+		return fmt.Errorf("重批已入会成员 18 未幂等: %w", err)
+	}
+
+	r, err = leader.guildCall(ctx, base.GuildSeqDetail, 0)
+	if err != nil {
+		return err
+	}
+	if err := checkGuildOK(r, 4, base.GuildRoleLeader, members, pending); err != nil {
+		return fmt.Errorf("审批后会长详情核对失败: %w", err)
+	}
+	return nil
+}
+
+func playGuildRestore(ctx context.Context, addr string, creds *credentials) error {
+	leaderActor := base.GuildActor{UID: guildLeaderUID, SID: guildLeaderSID}
+	app1Actor := base.GuildActor{UID: guildApp1UID, SID: guildApp1SID}
+	app2Actor := base.GuildActor{UID: guildApp2UID, SID: guildApp2SID}
+	members := []base.GuildActor{leaderActor, app1Actor}
+	pending := []base.GuildActor{app2Actor}
+
+	leader, closeLeader, err := dialGuildClient(ctx, addr, guildLeaderUID, guildLeaderSID, demoColor, creds)
+	if err != nil {
+		return fmt.Errorf("冷恢复会长连接失败: %w", err)
+	}
+	defer closeLeader()
+
+	// Bind leader first and keep it connected until the end of restore.
+	r, err := leader.guildCall(ctx, base.GuildSeqDetail, 0)
+	if err != nil {
+		return err
+	}
+	if err := checkGuildOK(r, 4, base.GuildRoleLeader, members, pending); err != nil {
+		return fmt.Errorf("冷恢复会长详情核对失败: %w", err)
+	}
+
+	member, closeMember, err := dialGuildClient(ctx, addr, guildApp1UID, guildApp1SID, demoColor, creds)
+	if err != nil {
+		return fmt.Errorf("冷恢复成员 18 连接失败: %w", err)
+	}
+	defer closeMember()
+
+	applicant, closeApplicant, err := dialGuildClient(ctx, addr, guildApp2UID, guildApp2SID, demoColor, creds)
+	if err != nil {
+		return fmt.Errorf("冷恢复待审 19 连接失败: %w", err)
+	}
+	defer closeApplicant()
+
+	guest, closeGuest, err := dialGuildClient(ctx, addr, guildGuestUID, guildGuestSID, demoColor, creds)
+	if err != nil {
+		return fmt.Errorf("冷恢复访客 20 连接失败: %w", err)
+	}
+	defer closeGuest()
+
+	// Member sees members only (no applicants), repeat apply is idempotent, approve is forbidden.
+	r, err = member.guildCall(ctx, base.GuildSeqDetail, 0)
+	if err != nil {
+		return err
+	}
+	if err := checkGuildOK(r, 4, base.GuildRoleMember, members, nil); err != nil {
+		return fmt.Errorf("冷恢复成员视图核对失败: %w", err)
+	}
+	r, err = member.guildCall(ctx, base.GuildSeqApply, 0)
+	if err != nil {
+		return err
+	}
+	if err := checkGuildOK(r, 4, base.GuildRoleMember, members, nil); err != nil {
+		return fmt.Errorf("在册成员重复申请未幂等: %w", err)
+	}
+	r, err = member.guildCall(ctx, base.GuildSeqApprove, guildApp2UID)
+	if err != nil {
+		return err
+	}
+	if err := checkGuildCode(r, base.GuildCodeForbidden); err != nil {
+		return fmt.Errorf("普通成员越权审批应拒绝: %w", err)
+	}
+
+	// Retained pending applicant sees empty lists and repeat apply stays idempotent OK.
+	r, err = applicant.guildCall(ctx, base.GuildSeqDetail, 0)
+	if err != nil {
+		return err
+	}
+	if err := checkGuildOK(r, 4, base.GuildRoleApplicant, nil, nil); err != nil {
+		return fmt.Errorf("冷恢复待审者视图核对失败: %w", err)
+	}
+	r, err = applicant.guildCall(ctx, base.GuildSeqApply, 0)
+	if err != nil {
+		return err
+	}
+	if err := checkGuildOK(r, 4, base.GuildRoleApplicant, nil, nil); err != nil {
+		return fmt.Errorf("满员后原待审者重复申请未幂等: %w", err)
+	}
+
+	// Guest sees empty lists and new apply on full guild returns Full (code=3).
+	r, err = guest.guildCall(ctx, base.GuildSeqDetail, 0)
+	if err != nil {
+		return err
+	}
+	if err := checkGuildOK(r, 4, base.GuildRoleGuest, nil, nil); err != nil {
+		return fmt.Errorf("冷恢复访客视图核对失败: %w", err)
+	}
+	r, err = guest.guildCall(ctx, base.GuildSeqApply, 0)
+	if err != nil {
+		return err
+	}
+	if err := checkGuildCode(r, base.GuildCodeFull); err != nil {
+		return fmt.Errorf("满员后新访客申请应返回已满: %w", err)
+	}
+
+	closeMember()
+	closeApplicant()
+	closeGuest()
+
+	// Final leader check confirms version stayed 4 (zero writes during restore).
+	r, err = leader.guildCall(ctx, base.GuildSeqDetail, 0)
+	if err != nil {
+		return err
+	}
+	if err := checkGuildOK(r, 4, base.GuildRoleLeader, members, pending); err != nil {
+		return fmt.Errorf("冷恢复终核版本变更: %w", err)
+	}
+	return nil
+}

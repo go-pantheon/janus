@@ -59,9 +59,14 @@ func (t *BaseTunnel) TunnelMsgToPack(ctx context.Context, msg xnet.TunnelMessage
 		p.FragIndex = smuxMsg.GetFragIndex()
 	}
 
-	p.Data, p.Compress, err = compress.Compress(msg.GetData())
-	if err != nil {
-		return nil, errors.Wrapf(err, "compress data failed")
+	if t.tunnelType == tunnels.GuildTunnelType {
+		p.Data = msg.GetData()
+		p.Compress = false
+	} else {
+		p.Data, p.Compress, err = compress.Compress(msg.GetData())
+		if err != nil {
+			return nil, errors.Wrapf(err, "compress data failed")
+		}
 	}
 
 	pack, err = proto.Marshal(p)

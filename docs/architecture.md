@@ -27,3 +27,12 @@ etcd 使用受信且地址稳定的同一集群。自定义部署要求启动时
 - Janus 仅在 TCP 接入的 `afterConnect`/`afterDisconnect` 登记与按 Worker 引用注销会话，不改动 WS/KCP。单连接入队使用既有 `PushGuarded`，锁等待与队列入队共享有界期限，并与 `Connect` 换代串行，重查换代后绝不向旧连接入队，写前 `BeforeWrite` 再次核对会话有效；排空期间拒绝入队，不承诺实收、不补发。
 - 正常执行完返回 gRPC `OK`，`PushResponse.pushed` 仅在 `queued>0 && failed==0` 时为 `true`，trailer 以单值非负整数返回 `x-pantheon-queued` 与 `x-pantheon-failed`；入队前显式拒绝以单值 `x-pantheon-rejected=1` 配 `PermissionDenied` 或 `InvalidArgument`。
 - 独立包双网关演示入口为 `janus-room --downlink`（纯回环，调用同目录 `roma-broadcast`）。回退顺序：先停止上游直发，再关闭 Janus 接收白名单。
+
+## 跨服公会独立域（Room 同宿）
+
+默认不启用公会路由。双侧通过 `PANTHEON_GUILD=1` 显式启用（仅接受未设置、`0` 或 `1`，其他值包括空字符串拒绝启动）。未启用时 Janus 在解压前直接拒绝 `mod=8`，绝不回落至 Player 隧道。
+
+- 协议在文档中冻结，不修改 proto：`mod=8`，操作号 `101` 创建、`102` 申请、`103` 批准、`104` 详情；固定正 `route_id` 为公会 ID，`Obj` 仅由 Janus 归一化为 `route_id`，`data_version=0`，禁止压缩与分片，要求已认证会话具备正 `UID` 与正 `SID`（跨服以同色不同正 `SID` 表示，不作权限凭据）。
+- 请求 `Data` 首字节固定版本 `1`（`101`/`102`/`104` 严格 1 字节；`103` 后接 8 字节大端正 `int64` 申请人 UID，禁止客户端传入 actor）。回复 `Data` 首字节 `1`、第 2 字节业务码（`0` 成功、`1` 禁止、`2` 冲突、`3` 已满、`4` 不存在、`5` 不可用、`6` 无效），非 0 严格 2 字节；成功接 8 字节大端正 `int64` 版本、1 字节角色（`0` 访客/`1` 会长/`2` 成员/`3` 申请中）、1 字节成员数及 `16` 字节 `(UID, SID)` 大端正 `int64` 对（会长首位，最多 2 人）、1 字节申请数及相同格式申请对（最多 32 人；访客/申请人双空，成员不见申请）。回复禁止压缩与服务端推送。
+- Janus 使用独立 `GuildTunnelType` 复用 Room gRPC `Tunnel` 流、`base.Link`、boot 选择/重定向、排空、写前 guard 与空闲回收，与同 ID Room 隧道和路由表完全隔离；握手及双向帧严格校验模组、命令、令牌与载荷，仅当 Roma 返回 `NotFound("guild missing")` 时对非创建请求本地回复 `code=4` 并清理失败绑定，不将未知系统错误伪装为不存在。
+- 本地独立包演示入口为 `janus-room --guild setup|approve|restore --addr 127.0.0.1:<port> --boot <boot>`（成功末行输出 `GUILD_OK`，纯回环，`--help` 退出 0）。回退顺序：先关闭 Janus `PANTHEON_GUILD` 并排空对账，再关闭 Roma 公会开关并保留数据库。

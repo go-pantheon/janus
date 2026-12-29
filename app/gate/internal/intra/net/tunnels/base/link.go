@@ -73,12 +73,16 @@ func (l *Link) StartPlayer() error {
 	return err
 }
 
-// Idle reports a detached or terminated Room link for eviction by the same worker
+func (l *Link) detachable() bool {
+	return l.tunnelType == tunnels.RoomTunnelType || l.tunnelType == tunnels.GuildTunnelType
+}
+
+// Idle reports a detached or terminated Room/Guild link for eviction by the same worker
 // between requests. A first bind or a mode switch is not an idle link.
 func (l *Link) Idle() bool {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	return l.tunnelType == tunnels.RoomTunnelType && (l.ctx.Err() != nil || l.detached && l.current == nil && l.empty())
+	return l.detachable() && (l.ctx.Err() != nil || l.detached && l.current == nil && l.empty())
 }
 
 // OID 1 is shared by the read-only list and room 1 in Fabrica. Finish
@@ -169,7 +173,7 @@ func (l *Link) unbind() {
 }
 
 func (l *Link) progress(b *binding) {
-	if l.tunnelType != tunnels.RoomTunnelType || l.current != b {
+	if !l.detachable() || l.current != b {
 		return
 	}
 	if l.empty() {
@@ -244,7 +248,7 @@ func (l *Link) PacketToTunnelMsg(p xnet.PacketMessage) xnet.TunnelMessage {
 }
 
 func (l *Link) parkRoomOnAdmissionClosed() {
-	if l.tunnelType != tunnels.RoomTunnelType {
+	if !l.detachable() {
 		return
 	}
 	l.mu.Lock()
@@ -269,12 +273,32 @@ func Heartbeat(p xnet.PacketMessage) bool {
 	return isHeartbeat(p.GetMod(), p.GetSeq()) && p.GetFragId() == 0 && p.GetFragCount() == 0 && p.GetFragIndex() == 0
 }
 
-func (l *Link) issue(p xnet.PacketMessage) (Frame, error) {
+func (l *Link) validateIssuePacket(p xnet.PacketMessage) error {
 	if f, ok := p.(Frame); ok && f.GetEnvelope() != nil {
-		return nil, errors.New("cannot reissue a tunnel envelope")
+		return errors.New("cannot reissue a tunnel envelope")
 	}
 	if p.GetObj() != l.OID() {
-		return nil, errors.New("wrong tunnel object")
+		return errors.New("wrong tunnel object")
+	}
+	if l.tunnelType != tunnels.GuildTunnelType && p.GetMod() == GuildMod {
+		return errors.New("guild packet cannot use non-guild tunnel")
+	}
+	if l.tunnelType == tunnels.GuildTunnelType {
+		if p.GetMod() != GuildMod || !ValidGuildSeq(p.GetSeq()) ||
+			p.GetDataVersion() != 0 || p.GetFragId() != 0 || p.GetFragCount() != 0 || p.GetFragIndex() != 0 {
+			return errors.New("invalid guild tunnel request")
+		}
+		if l.Session().UID() <= 0 || l.Session().SID() <= 0 {
+			return errors.New("guild requires positive session uid and sid")
+		}
+		return ValidateGuildRequestData(p.GetSeq(), p.GetData())
+	}
+	return nil
+}
+
+func (l *Link) issue(p xnet.PacketMessage) (Frame, error) {
+	if err := l.validateIssuePacket(p); err != nil {
+		return nil, err
 	}
 	if g := l.routes.Admission; g != nil && !Heartbeat(p) {
 		if !g.Serving() || isHeartbeat(p.GetMod(), p.GetSeq()) {
@@ -475,6 +499,22 @@ func (l *Link) accept(out Frame) bool {
 	if got.index != c.index || got.conn != c.conn {
 		return false
 	}
+	if l.tunnelType == tunnels.GuildTunnelType {
+		if got.mod != GuildMod || got.mod != c.mod || got.seq != c.seq || out.GetDataVersion() != 0 {
+			return false
+		}
+		if smux, ok := out.(xnet.SmuxParam); ok {
+			if smux.GetFragId() != 0 || smux.GetFragCount() != 0 || smux.GetFragIndex() != 0 {
+				return false
+			}
+		}
+		if err := ValidateGuildReplyData(out.GetData()); err != nil {
+			return false
+		}
+		l.receivedBusiness = true
+		delete(l.pending, id)
+		return true
+	}
 	systemError := got.mod == int32(climod.ModuleID_System) && got.seq == int32(cliseq.SystemSeq_ServerUnexpectedErr)
 	if !systemError && (c.mod != got.mod || c.seq != got.seq) {
 		return false
@@ -580,6 +620,9 @@ func (l *Link) waitQueued(b *binding) error {
 }
 
 func isPush(out Frame, kind tunnels.TunnelType) bool {
+	if kind == tunnels.GuildTunnelType {
+		return false
+	}
 	seq := out.GetSeq()
 	if kind == tunnels.RoomTunnelType {
 		return out.GetMod() == int32(climod.ModuleID_Room) && (seq == int32(cliseq.RoomSeq_PushJoinedRoom) || seq == int32(cliseq.RoomSeq_PushRemovedFromRoom))

@@ -24,15 +24,15 @@ func packetOp(tp int32, p *clipkt.Packet) slimetric.Op {
 	if base.Heartbeat(p) {
 		return slimetric.OpHeartbeat
 	}
-	if tunnels.TunnelType(tp) == tunnels.RoomTunnelType {
+	if tunnels.TunnelType(tp) == tunnels.RoomTunnelType || tunnels.TunnelType(tp) == tunnels.GuildTunnelType {
 		return slimetric.OpRoomForward
 	}
 	return slimetric.OpPlayerForward
 }
 
-func recordReject(rec *slimetric.Recorder, cont bool, op slimetric.Op, reason slimetric.Reason, start time.Time) {
+func recordReject(rec *slimetric.Recorder, cont bool, op slimetric.Op, start time.Time) {
 	if !cont {
-		rec.RecordRejected(op, reason, time.Since(start))
+		rec.RecordRejected(op, slimetric.ReasonInvalidPacket, time.Since(start))
 	}
 }
 
@@ -87,21 +87,40 @@ func (s *Service) Handle(ctx context.Context, ss xnet.Session, th xnet.TunnelMan
 		}
 	}()
 
+	// Reject disabled, compressed, or fragmented mod=8 packets BEFORE decompression
+	// so mod=8 can never decompress untrusted frames or fall through to Player.
+	if p.Mod == base.GuildMod {
+		if !s.guildEnabled {
+			recordReject(rec, cont, slimetric.OpOther, start)
+			return errors.New("guild module is disabled")
+		}
+		if p.Compress || p.FragId != 0 || p.FragCount != 0 || p.FragIndex != 0 {
+			recordReject(rec, cont, slimetric.OpOther, start)
+			return errors.New("guild packet forbids compression and fragmentation")
+		}
+	}
+
 	if err = decodePacket(ss, p); err != nil {
-		recordReject(rec, cont, slimetric.OpOther, slimetric.ReasonInvalidPacket, start)
+		recordReject(rec, cont, slimetric.OpOther, start)
 		return err
 	}
 
 	tp, _, err := s.TunnelType(p.Mod)
 	if err != nil {
-		recordReject(rec, cont, slimetric.OpOther, slimetric.ReasonInvalidPacket, start)
+		recordReject(rec, cont, slimetric.OpOther, start)
 		return err
 	}
 
 	op := packetOp(tp, p)
+	if tunnels.TunnelType(tp) == tunnels.GuildTunnelType {
+		if err = validateGuildPacket(ss, p); err != nil {
+			recordReject(rec, cont, op, start)
+			return err
+		}
+	}
 	p.Obj, err = packetOID(tp, ss.UID(), p)
 	if err != nil {
-		recordReject(rec, cont, op, slimetric.ReasonInvalidPacket, start)
+		recordReject(rec, cont, op, start)
 		return err
 	}
 
@@ -187,6 +206,11 @@ func (s *Service) handleRejected(
 	}
 	if tunnels.TunnelType(tp) == tunnels.RoomTunnelType && errors.Is(rejErr, base.ErrRoomBindRejected) {
 		err := s.rejectRoom(ctx, ss, th, t, p)
+		recordRefusal(rec, cont, op, slimetric.ReasonRoomBindRejected, err, start)
+		return err
+	}
+	if tunnels.TunnelType(tp) == tunnels.GuildTunnelType && errors.Is(rejErr, base.ErrGuildBindRejected) {
+		err := s.rejectGuild(ctx, ss, th, t, p)
 		recordRefusal(rec, cont, op, slimetric.ReasonRoomBindRejected, err, start)
 		return err
 	}

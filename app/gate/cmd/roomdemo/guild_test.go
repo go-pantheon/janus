@@ -1,0 +1,370 @@
+package main
+
+import (
+	"context"
+	"encoding/binary"
+	"errors"
+	"io"
+	"net"
+	"slices"
+	"strconv"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/go-pantheon/fabrica-kit/xcontext"
+	"github.com/go-pantheon/janus/app/gate/internal/client/probe"
+	"github.com/go-pantheon/janus/app/gate/internal/client/routing"
+	"github.com/go-pantheon/janus/app/gate/internal/intra/net/tunnels/base"
+	msg "github.com/go-pantheon/janus/gen/api/client/message"
+	mod "github.com/go-pantheon/janus/gen/api/client/module"
+	seq "github.com/go-pantheon/janus/gen/api/client/sequence"
+	bindingv1 "github.com/go-pantheon/janus/gen/api/server/binding/v1"
+	roomv1 "github.com/go-pantheon/janus/gen/api/server/room/intra/v1"
+	"github.com/stretchr/testify/require"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/metadata"
+	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/proto"
+)
+
+type memRoomGuildServer struct {
+	roomv1.UnimplementedTunnelServiceServer
+	mu          sync.Mutex
+	boot        string
+	color       string
+	roomCreated bool
+	guild       *memGuild
+	guildActive int
+	guildEpoch  int64
+	guildAct    string
+	idleHistory []int64
+	actSeq      int
+}
+
+type memGuild struct {
+	version    int64
+	members    []base.GuildActor
+	applicants []base.GuildActor
+}
+
+func (s *memRoomGuildServer) Tunnel(stream roomv1.TunnelService_TunnelServer) error {
+	md, _ := metadata.FromIncomingContext(stream.Context())
+	if vals := md.Get(xcontext.CtxColor); len(vals) != 1 || vals[0] != s.color {
+		return status.Error(codes.PermissionDenied, "invalid color")
+	}
+	uid, err := parseMDInt64(md, xcontext.CtxUID)
+	if err != nil || uid <= 0 {
+		return status.Error(codes.InvalidArgument, "invalid uid")
+	}
+	oid, err := parseMDInt64(md, xcontext.CtxOID)
+	if err != nil || oid <= 0 {
+		return status.Error(codes.InvalidArgument, "invalid oid")
+	}
+	sid, _ := parseMDInt64(md, xcontext.CtxSID)
+
+	hello, err := stream.Recv()
+	if err != nil {
+		return err
+	}
+	e := hello.GetEnvelope()
+	if e == nil || !e.Bind || e.Uid != uid || hello.Obj != oid {
+		return status.Error(codes.InvalidArgument, "invalid hello")
+	}
+	if hello.Mod == base.GuildMod {
+		return s.serveGuild(stream, hello, uid, sid, oid)
+	}
+	if hello.Mod == int32(mod.ModuleID_Room) {
+		return s.serveRoom(stream, hello, uid, oid)
+	}
+	return status.Error(codes.InvalidArgument, "unsupported mod")
+}
+
+func (s *memRoomGuildServer) serveRoom(stream roomv1.TunnelService_TunnelServer, hello *roomv1.TunnelRequest, uid, oid int64) error {
+	s.mu.Lock()
+	s.actSeq++
+	act := "room-" + strconv.Itoa(s.actSeq)
+	s.mu.Unlock()
+	ack := &roomv1.TunnelResponse{
+		Mod: hello.Mod, Seq: hello.Seq, Obj: oid,
+		Envelope: &bindingv1.Envelope{Bind: true, Uid: uid, Session: hello.Envelope.Session, Epoch: 1, BootId: s.boot, ActivationId: act},
+	}
+	if err := stream.Send(ack); err != nil {
+		return err
+	}
+	for {
+		req, err := stream.Recv()
+		if errors.Is(err, io.EOF) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		var out proto.Message
+		s.mu.Lock()
+		switch seq.RoomSeq(req.Seq) {
+		case seq.RoomSeq_CreateRoom:
+			s.roomCreated = true
+			out = &msg.SCCreateRoom{Code: msg.SCCreateRoom_Succeeded, Room: s.roomProto(oid)}
+		case seq.RoomSeq_RoomDetail:
+			if !s.roomCreated {
+				out = &msg.SCRoomDetail{Code: msg.SCRoomDetail_ErrRoomNotFound}
+			} else {
+				out = &msg.SCRoomDetail{Code: msg.SCRoomDetail_Succeeded, Room: s.roomProto(oid)}
+			}
+		default:
+			s.mu.Unlock()
+			return status.Error(codes.InvalidArgument, "unsupported room seq")
+		}
+		s.mu.Unlock()
+		data, err := proto.Marshal(out)
+		if err != nil {
+			return err
+		}
+		resp := &roomv1.TunnelResponse{
+			Mod: req.Mod, Seq: req.Seq, Obj: oid, Index: req.Index, ConnId: req.ConnId, Data: data,
+			Envelope: &bindingv1.Envelope{
+				Uid: uid, Session: req.Envelope.Session, Epoch: 1, BootId: s.boot, ActivationId: act,
+				CommandId: req.Envelope.CommandId,
+			},
+		}
+		if err := stream.Send(resp); err != nil {
+			return err
+		}
+	}
+}
+
+func (s *memRoomGuildServer) roomProto(oid int64) *msg.RoomProto {
+	u := &msg.UserBasicProto{Id: strconv.FormatInt(guildLeaderUID, 10)}
+	return &msg.RoomProto{
+		Basic:   &msg.RoomBasicProto{Id: oid, RoomType: demoRoomType, Creator: u},
+		Members: map[int64]*msg.RoomMemberProto{guildLeaderUID: {User: u}},
+	}
+}
+
+func (s *memRoomGuildServer) serveGuild(stream roomv1.TunnelService_TunnelServer, hello *roomv1.TunnelRequest, uid, sid, oid int64) error {
+	if sid <= 0 || oid != demoGuildID || !base.ValidGuildSeq(hello.Seq) {
+		return status.Error(codes.InvalidArgument, "invalid guild bind")
+	}
+	s.mu.Lock()
+	if hello.Seq != base.GuildSeqCreate && (s.guild == nil || s.guild.version == 0) {
+		s.mu.Unlock()
+		return status.Error(codes.NotFound, "guild missing")
+	}
+	if s.guildActive == 0 {
+		s.guildEpoch++
+		s.actSeq++
+		s.guildAct = "guild-" + strconv.Itoa(s.actSeq)
+	}
+	s.guildActive++
+	epoch := s.guildEpoch
+	act := s.guildAct
+	s.mu.Unlock()
+
+	defer func() {
+		s.mu.Lock()
+		s.guildActive--
+		if s.guildActive == 0 {
+			s.guildAct = ""
+			if s.guild != nil && s.guild.version > 0 {
+				s.idleHistory = append(s.idleHistory, s.guild.version)
+			}
+		}
+		s.mu.Unlock()
+	}()
+
+	ack := &roomv1.TunnelResponse{
+		Mod: hello.Mod, Seq: hello.Seq, Obj: oid,
+		Envelope: &bindingv1.Envelope{Bind: true, Uid: uid, Session: hello.Envelope.Session, Epoch: epoch, BootId: s.boot, ActivationId: act},
+	}
+	if err := stream.Send(ack); err != nil {
+		return err
+	}
+	for {
+		req, err := stream.Recv()
+		if errors.Is(err, io.EOF) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		replyData := s.execGuild(uid, sid, req.Seq, req.Data)
+		resp := &roomv1.TunnelResponse{
+			Mod: req.Mod, Seq: req.Seq, Obj: oid, Index: req.Index, ConnId: req.ConnId, Data: replyData,
+			Envelope: &bindingv1.Envelope{
+				Uid: uid, Session: req.Envelope.Session, Epoch: epoch, BootId: s.boot, ActivationId: act,
+				CommandId: req.Envelope.CommandId,
+			},
+		}
+		if err := stream.Send(resp); err != nil {
+			return err
+		}
+	}
+}
+
+func (s *memRoomGuildServer) execGuild(uid, sid int64, op int32, data []byte) []byte {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err := base.ValidateGuildRequestData(op, data); err != nil {
+		return base.EncodeGuildErrorReply(base.GuildCodeInvalid)
+	}
+	switch op {
+	case base.GuildSeqCreate:
+		if s.guild == nil {
+			s.guild = &memGuild{version: 1, members: []base.GuildActor{{UID: uid, SID: sid}}}
+			return s.encodeGuildView(uid)
+		}
+		if s.guild.members[0].UID == uid {
+			return s.encodeGuildView(uid)
+		}
+		return base.EncodeGuildErrorReply(base.GuildCodeConflict)
+	case base.GuildSeqApply:
+		if s.guild == nil {
+			return base.EncodeGuildErrorReply(base.GuildCodeNotFound)
+		}
+		if hasActor(s.guild.members, uid) || hasActor(s.guild.applicants, uid) {
+			return s.encodeGuildView(uid)
+		}
+		if len(s.guild.members) >= base.GuildMaxMembers || len(s.guild.applicants) >= base.GuildMaxApplicants {
+			return base.EncodeGuildErrorReply(base.GuildCodeFull)
+		}
+		s.guild.applicants = append(s.guild.applicants, base.GuildActor{UID: uid, SID: sid})
+		s.guild.version++
+		return s.encodeGuildView(uid)
+	case base.GuildSeqApprove:
+		if s.guild == nil {
+			return base.EncodeGuildErrorReply(base.GuildCodeNotFound)
+		}
+		if s.guild.members[0].UID != uid {
+			return base.EncodeGuildErrorReply(base.GuildCodeForbidden)
+		}
+		target := int64(binary.BigEndian.Uint64(data[1:9]))
+		if hasActor(s.guild.members, target) {
+			return s.encodeGuildView(uid)
+		}
+		idx := slices.IndexFunc(s.guild.applicants, func(a base.GuildActor) bool { return a.UID == target })
+		if idx < 0 {
+			return base.EncodeGuildErrorReply(base.GuildCodeNotFound)
+		}
+		if len(s.guild.members) >= base.GuildMaxMembers {
+			return base.EncodeGuildErrorReply(base.GuildCodeFull)
+		}
+		chosen := s.guild.applicants[idx]
+		s.guild.applicants = append(s.guild.applicants[:idx], s.guild.applicants[idx+1:]...)
+		s.guild.members = append(s.guild.members, chosen)
+		s.guild.version++
+		return s.encodeGuildView(uid)
+	case base.GuildSeqDetail:
+		if s.guild == nil {
+			return base.EncodeGuildErrorReply(base.GuildCodeNotFound)
+		}
+		return s.encodeGuildView(uid)
+	default:
+		return base.EncodeGuildErrorReply(base.GuildCodeInvalid)
+	}
+}
+
+func (s *memRoomGuildServer) encodeGuildView(uid int64) []byte {
+	role := base.GuildRoleGuest
+	var members, applicants []base.GuildActor
+	switch {
+	case s.guild.members[0].UID == uid:
+		role = base.GuildRoleLeader
+		members = s.guild.members
+		applicants = s.guild.applicants
+	case hasActor(s.guild.members, uid):
+		role = base.GuildRoleMember
+		members = s.guild.members
+	case hasActor(s.guild.applicants, uid):
+		role = base.GuildRoleApplicant
+	}
+	buf := make([]byte, 0, 13+len(members)*16+len(applicants)*16)
+	buf = append(buf, base.GuildWireVersion, base.GuildCodeOK)
+	buf = binary.BigEndian.AppendUint64(buf, uint64(s.guild.version))
+	buf = append(buf, role, byte(len(members)))
+	for _, m := range members {
+		buf = binary.BigEndian.AppendUint64(buf, uint64(m.UID))
+		buf = binary.BigEndian.AppendUint64(buf, uint64(m.SID))
+	}
+	buf = append(buf, byte(len(applicants)))
+	for _, a := range applicants {
+		buf = binary.BigEndian.AppendUint64(buf, uint64(a.UID))
+		buf = binary.BigEndian.AppendUint64(buf, uint64(a.SID))
+	}
+	return buf
+}
+
+func hasActor(actors []base.GuildActor, uid int64) bool {
+	return slices.ContainsFunc(actors, func(a base.GuildActor) bool { return a.UID == uid })
+}
+
+func parseMDInt64(md metadata.MD, key string) (int64, error) {
+	vals := md.Get(key)
+	if len(vals) != 1 {
+		return 0, errors.New("missing metadata")
+	}
+	return strconv.ParseInt(vals[0], 10, 64)
+}
+
+//nolint:paralleltest // runGuildScenario initializes process-wide profile and security state
+func TestGuildEndToEndSetupApproveRestore(t *testing.T) {
+	lis, err := (&net.ListenConfig{}).Listen(t.Context(), "tcp4", "127.0.0.1:0")
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = lis.Close() })
+
+	srvImpl := &memRoomGuildServer{boot: "room-boot-1", color: demoColor}
+	gs := grpc.NewServer()
+	roomv1.RegisterTunnelServiceServer(gs, srvImpl)
+	go func() { _ = gs.Serve(lis) }()
+	t.Cleanup(gs.Stop)
+
+	creds, err := testCredentials()
+	require.NoError(t, err)
+
+	d := staticService{name: roomService, addr: lis.Addr().String(), boot: "room-boot-1"}
+	for _, phase := range []string{guildPhaseSetup, guildPhaseApprove, guildPhaseRestore} {
+		ctx, cancel := context.WithTimeout(t.Context(), 12*time.Second)
+		err := runGuildScenarioWith(ctx, phase, d, creds)
+		cancel()
+		require.NoError(t, err, "phase=%s", phase)
+		// Wait briefly for gRPC stream teardown to record idle boundary.
+		require.Eventually(t, func() bool {
+			srvImpl.mu.Lock()
+			defer srvImpl.mu.Unlock()
+			return srvImpl.guildActive == 0
+		}, 2*time.Second, 10*time.Millisecond)
+	}
+
+	srvImpl.mu.Lock()
+	gotIdle := slices.Clone(srvImpl.idleHistory)
+	srvImpl.mu.Unlock()
+	require.Equal(t, []int64{3, 4, 4}, gotIdle)
+
+	// Cross-color isolation: a "green" client connecting to the same gateway must be refused
+	// without opening a guild binding on the "blue" Room server or changing version 4.
+	ctx, cancel := context.WithTimeout(t.Context(), 8*time.Second)
+	defer cancel()
+	g, withdraw := probe.NewLoopbackGate("", d.boot, time.Now().Add(10*time.Second))
+	defer withdraw()
+	conn, err := routing.Dial(d, d.name, 1, g, grpc.WithNoProxy())
+	require.NoError(t, err)
+	cc, ok := conn.ClientConnInterface.(*grpc.ClientConn)
+	require.True(t, ok)
+	defer func() { _ = cc.Close() }()
+	require.NoError(t, waitService(ctx, cc))
+	srv, tcpAddr, err := startGuildGateway(ctx, roomv1.NewTunnelServiceClient(cc), new(offlineDirectory), g)
+	require.NoError(t, err)
+	defer func() { _ = stopGateway(srv) }()
+
+	green, closeGreen, err := dialGuildClient(ctx, tcpAddr, 21, 5, "green", creds)
+	require.NoError(t, err)
+	defer closeGreen()
+	_, err = green.guildCall(ctx, base.GuildSeqDetail, 0)
+	require.Error(t, err, "cross-color client must be refused")
+
+	srvImpl.mu.Lock()
+	require.Equal(t, int64(4), srvImpl.guild.version)
+	require.Equal(t, []int64{3, 4, 4}, srvImpl.idleHistory)
+	srvImpl.mu.Unlock()
+}

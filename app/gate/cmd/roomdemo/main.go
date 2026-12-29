@@ -36,6 +36,7 @@ func run(args []string) error {
 	resume := flags.Bool("resume", false, "回收后仅重读两名成员的房间详情")
 	journey := flags.Bool("player-journey", false, "通过 TCP 验证玩家存档与业务时间")
 	downlink := flags.Bool("downlink", false, "通过双网关验证公开公告直推下行")
+	guildPhase := flags.String("guild", "", "公会演示阶段：setup|approve|restore")
 	d := staticService{name: roomService}
 	flags.StringVar(&d.addr, "addr", "", "下游服务回环地址")
 	flags.StringVar(&d.boot, "boot", "", "下游服务 boot ID")
@@ -43,37 +44,49 @@ func run(args []string) error {
 	flags.StringVar(&room.addr, "room-addr", "", "玩家旅程追加的 Room 回环地址（固定房间 72）")
 	flags.StringVar(&room.boot, "room-boot", "", "玩家旅程追加的 Room boot ID")
 	if err := flags.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			flags.SetOutput(os.Stdout)
+			flags.Usage()
+			return nil
+		}
 		return err
 	}
 	if *downlink {
 		return runDownlinkCommand(flags)
 	}
-	id, err := strconv.ParseInt(*raw, 10, 64)
+	if hasFlag(flags, "guild") {
+		return runGuildCommand(flags, *guildPhase, d)
+	}
+	return runLegacyCommand(flags, *raw, *resume, *journey, d, room)
+}
+
+func hasFlag(flags *flag.FlagSet, name string) bool {
+	found := false
+	flags.Visit(func(f *flag.Flag) {
+		if f.Name == name {
+			found = true
+		}
+	})
+	return found
+}
+
+func runLegacyCommand(flags *flag.FlagSet, raw string, resume, journey bool, d, room staticService) error {
+	id, err := strconv.ParseInt(raw, 10, 64)
 	if err != nil || id <= 0 || flags.NArg() != 0 {
 		return errors.New("用法: janus-room --room 正整数 --addr 127.0.0.1:端口 --boot ID [--resume]")
 	}
 	timeout := 20 * time.Second
-	if *journey {
-		flags.Visit(func(f *flag.Flag) {
-			if f.Name == "room" || f.Name == "resume" {
-				err = errors.New("--player-journey 不能与 --room 或 --resume 同用")
-			}
-		})
-		if err != nil {
-			return err
+	if journey {
+		if hasFlag(flags, "room") || hasFlag(flags, "resume") {
+			return errors.New("--player-journey 不能与 --room 或 --resume 同用")
 		}
 		d.name = playerService
 		timeout = 15 * time.Second
 	}
-	combined := false
-	flags.Visit(func(f *flag.Flag) {
-		if f.Name == "room-addr" || f.Name == "room-boot" {
-			combined = true
-		}
-	})
+	combined := hasFlag(flags, "room-addr") || hasFlag(flags, "room-boot")
 	services := []staticService{d}
 	if combined {
-		if !*journey {
+		if !journey {
 			return errors.New("--room-addr 和 --room-boot 仅用于 --player-journey")
 		}
 		if room.addr == "" || room.boot == "" {
@@ -90,18 +103,18 @@ func run(args []string) error {
 	defer stop()
 	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
-	if err := runScenario(ctx, id, services, *resume); err != nil {
+	if err := runScenario(ctx, id, services, resume); err != nil {
 		return err
 	}
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if *journey {
+	if journey {
 		_, err = fmt.Println("PLAYER OK")
 		return err
 	}
 	result := "DONE"
-	if *resume {
+	if resume {
 		result = "RESUMED"
 	}
 	_, err = fmt.Println(result, id)
@@ -132,6 +145,39 @@ func runDownlinkCommand(flags *flag.FlagSet) error {
 		return err
 	}
 	_, err := fmt.Println("DOWNLINK_OK")
+	return err
+}
+
+func runGuildCommand(flags *flag.FlagSet, phase string, d staticService) error {
+	var mixErr error
+	flags.Visit(func(f *flag.Flag) {
+		if f.Name != "guild" && f.Name != "addr" && f.Name != "boot" {
+			mixErr = fmt.Errorf("--guild 不能与 --%s 同用", f.Name)
+		}
+	})
+	if mixErr != nil {
+		return mixErr
+	}
+	if flags.NArg() != 0 {
+		return errors.New("用法: janus-room --guild setup|approve|restore --addr 127.0.0.1:端口 --boot ID")
+	}
+	if !validGuildPhase(phase) {
+		return fmt.Errorf("--guild 仅支持 setup|approve|restore，收到 %q", phase)
+	}
+	if err := d.validate(); err != nil {
+		return fmt.Errorf("%s: %w", d.name, err)
+	}
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	if err := runGuildScenario(ctx, phase, d); err != nil {
+		return err
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	_, err := fmt.Println("GUILD_OK")
 	return err
 }
 

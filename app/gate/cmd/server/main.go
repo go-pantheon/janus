@@ -29,6 +29,7 @@ import (
 	"github.com/go-pantheon/fabrica-util/xtime"
 	"github.com/go-pantheon/janus/app/gate/internal/admission"
 	"github.com/go-pantheon/janus/app/gate/internal/conf"
+	"github.com/go-pantheon/janus/app/gate/internal/intra/net/service"
 	"github.com/go-pantheon/janus/app/gate/internal/pkg/security"
 	"github.com/go-pantheon/janus/app/gate/internal/server"
 	pushv1 "github.com/go-pantheon/janus/app/gate/internal/service/push/v1"
@@ -114,6 +115,9 @@ func run() (err error) {
 		return errors.New("gateway does not initialize schemas")
 	}
 	if _, err := pushv1.BroadcastCallersFromEnv(); err != nil {
+		return err
+	}
+	if _, err := service.GuildEnabled(); err != nil {
 		return err
 	}
 	g := admission.New()

@@ -8,6 +8,7 @@ import (
 
 	"github.com/go-kratos/kratos/v3"
 	"github.com/go-pantheon/janus/app/gate/internal/admission"
+	"github.com/go-pantheon/janus/app/gate/internal/intra/net/service"
 	"github.com/stretchr/testify/require"
 )
 
@@ -64,4 +65,10 @@ func TestHealthIdentity(t *testing.T) {
 	require.NoError(t, err)
 	_, err = gatewayHealth("127.0.0.1:0", "", "", false)
 	require.NoError(t, err)
+}
+
+func TestGuildStartupFlag(t *testing.T) {
+	t.Setenv(service.GuildEnabledEnv, "invalid")
+	_, err := service.GuildEnabled()
+	require.Error(t, err)
 }

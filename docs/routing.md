@@ -7,6 +7,7 @@ Janus 维护 TCP、WS 连接和认证会话。客户端只提供业务目标，�
 | Player | 忽略客户端 Obj 和 route_id | 会话 UID |
 | Room 列表 | route_id 必须为 0 | 1，回包还原为 0 |
 | Room 创建和其他操作 | 正 int64 的 route_id，创建重试沿用同一 ID | route_id |
+| Guild（`mod=8`，`PANTHEON_GUILD=1`） | 正 int64 的 route_id，禁压缩分片且会话 SID 必须为正 | route_id（独立 `GuildTunnelType`，与同 ID Room 隔离） |
 
 例如玩家 17 和 82 经两个网关访问 72 号房，都传 route_id=72。申请和审批各用自己的会话 UID。审批体内的 UserId 指被审批者。带 room_id 的完整请求体若给出非零值，必须与目标一致。分片由 Roma 校验每片后合并并核对业务体。
 
