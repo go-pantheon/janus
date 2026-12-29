@@ -15,6 +15,15 @@ import (
 // Allow interleaved inventory updates, shard debits and hero unlocks per request.
 const maxPlayerPushes = 8
 
+func validBalanceIDs(balances map[int64]uint64) bool {
+	for id := range balances {
+		if id <= 0 {
+			return false
+		}
+	}
+	return true
+}
+
 func checkPlayerPush(p *pkt.Packet, uid int64) error {
 	if err := matchReply(&pkt.Packet{Mod: p.Mod, Seq: p.Seq}, p, uid); err != nil {
 		return err
@@ -25,7 +34,7 @@ func checkPlayerPush(p *pkt.Packet, uid int64) error {
 		if err := decodeBody(p, &update); err != nil {
 			return err
 		}
-		if len(update.Items)+len(update.Packs) > 0 {
+		if len(update.Items)+len(update.Packs) > 0 && validBalanceIDs(update.Items) && validBalanceIDs(update.Packs) {
 			return nil
 		}
 	case p.Mod == int32(mod.ModuleID_Hero) && p.Seq == int32(seq.HeroSeq_PushHeroUnlock):
@@ -33,7 +42,8 @@ func checkPlayerPush(p *pkt.Packet, uid int64) error {
 		if err := decodeBody(p, &unlock); err != nil {
 			return err
 		}
-		if len(unlock.Heroes) > 0 && unlock.Heroes[0].GetId() > 0 {
+		// Hero 1 exists at login. Only hero 2 can be unlocked in this journey.
+		if len(unlock.Heroes) == 1 && unlock.Heroes[0].GetId() == 2 && unlock.Heroes[0].GetLevel() > 0 {
 			return nil
 		}
 	}

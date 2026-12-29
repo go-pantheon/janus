@@ -53,7 +53,7 @@ func TestPackJourney(t *testing.T) {
 		packFrame(t, mod.ModuleID_Storage, int32(seq.StorageSeq_UsePack), 4, &msg.SCUsePack{Id: 1, Code: msg.SCUsePack_ErrPackLimit}),
 		dev(5),
 		packFrame(t, mod.ModuleID_Storage, int32(seq.StorageSeq_PushItemUpdated), 0, &msg.SCPushItemUpdated{Packs: map[int64]uint64{1: 0}}),
-		packFrame(t, mod.ModuleID_Hero, int32(seq.HeroSeq_PushHeroUnlock), 0, &msg.SCPushHeroUnlock{Heroes: []*msg.HeroProto{{Id: 2}}}),
+		packFrame(t, mod.ModuleID_Hero, int32(seq.HeroSeq_PushHeroUnlock), 0, &msg.SCPushHeroUnlock{Heroes: []*msg.HeroProto{{Id: 2, Level: 1}}}),
 		packFrame(t, mod.ModuleID_Storage, int32(seq.StorageSeq_UsePack), 6, &msg.SCUsePack{Id: 1, Code: msg.SCUsePack_Succeeded, Prizes: map[int64]int64{1: 100, 2: 300, 4: 10, 5: 2}}),
 	}}
 	c := &roomClient{uid: 17, index: 1, codec: codec, cipher: xnet.NewUnCryptor()}
@@ -114,4 +114,31 @@ func TestPackRejectsUnexpectedFrames(t *testing.T) {
 		require.ErrorContains(t, err, "礼包 1 预期")
 	}
 	require.Error(t, make(packBalances).record(nil, map[int64]int64{1: 100, 2: 100}))
+}
+
+func TestPackStopsAtInvalidPush(t *testing.T) {
+	t.Parallel()
+	for _, body := range []proto.Message{
+		&msg.SCPushItemUpdated{Items: map[int64]uint64{1: 0, 0: 1}},
+		&msg.SCPushItemUpdated{Items: map[int64]uint64{-1: 1}},
+		&msg.SCPushItemUpdated{Packs: map[int64]uint64{0: 1}},
+		&msg.SCPushItemUpdated{Packs: map[int64]uint64{-1: 1}},
+		&msg.SCPushHeroUnlock{Heroes: []*msg.HeroProto{{Id: 2, Level: 1}, {Id: 0}}},
+		&msg.SCPushHeroUnlock{Heroes: []*msg.HeroProto{{Id: 2}}},
+	} {
+		module, op := mod.ModuleID_Storage, int32(seq.StorageSeq_PushItemUpdated)
+		if _, ok := body.(*msg.SCPushHeroUnlock); ok {
+			module, op = mod.ModuleID_Hero, int32(seq.HeroSeq_PushHeroUnlock)
+		}
+		codec := &packCodec{replies: []*pkt.Packet{
+			packFrame(t, module, op, 0, body),
+			packFrame(t, mod.ModuleID_Storage, int32(seq.StorageSeq_UsePack), 7, &msg.SCUsePack{Id: 1, Code: msg.SCUsePack_ErrPackLimit}),
+		}}
+		c := &roomClient{uid: 17, index: 7, codec: codec, cipher: xnet.NewUnCryptor()}
+		_, err := c.usePack(t.Context(), msg.SCUsePack_ErrPackLimit)
+		require.ErrorContains(t, err, "推送无效")
+		require.Len(t, codec.sent, 1)
+		require.Len(t, codec.replies, 1)
+		require.EqualValues(t, 7, c.index)
+	}
 }
