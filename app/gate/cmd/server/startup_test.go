@@ -146,6 +146,7 @@ func clearGateStartupEnv(t *testing.T) {
 	t.Helper()
 	for _, key := range []string{
 		"PANTHEON_SCHEMA_MODE",
+		service.ServerIDEnv,
 		"PANTHEON_GATE_BROADCAST_CALLERS",
 		service.GuildEnabledEnv,
 		"PANTHEON_POD_IP",
@@ -306,6 +307,32 @@ func TestStartGateValidationBeforeControlListener(t *testing.T) {
 	require.Error(t, err)
 	require.Equal(t, stageConfigRequired, stage)
 	require.Zero(t, listenCalls, "control listener must not start before config validation")
+
+	// Invalid PANTHEON_SID must fail before loadConfig and control listen without leaking value.
+	t.Setenv(service.ServerIDEnv, "01")
+	_, stage, err = startGate(nil, deps)
+	require.Error(t, err)
+	require.Equal(t, stageConfigRequired, stage)
+	require.Zero(t, listenCalls)
+	t.Setenv(service.ServerIDEnv, "1")
+	require.NoError(t, os.Unsetenv(service.ServerIDEnv))
+
+	// Invalid label color or out-of-range zone must fail before control listen.
+	badColorSnap := validTestSnapshot()
+	badColorSnap.bootstrap.Label.Color = "BAD_COLOR"
+	deps.loadConfig = func(string) (*gateSnapshot, string, error) { return badColorSnap, "", nil }
+	_, stage, err = startGate(nil, deps)
+	require.Error(t, err)
+	require.Equal(t, stageConfigRequired, stage)
+	require.Zero(t, listenCalls)
+
+	badZoneSnap := validTestSnapshot()
+	badZoneSnap.bootstrap.Label.Zone = 1 << 31
+	deps.loadConfig = func(string) (*gateSnapshot, string, error) { return badZoneSnap, "", nil }
+	_, stage, err = startGate(nil, deps)
+	require.Error(t, err)
+	require.Equal(t, stageConfigRequired, stage)
+	require.Zero(t, listenCalls)
 
 	// Invalid security must also fail before control listen while keeping logs silent.
 	snap := validTestSnapshot()
@@ -647,6 +674,15 @@ func TestGateBinaryStartupSubprocessContracts(t *testing.T) {
 	require.Empty(t, stdout)
 	require.Equal(t, "gate startup failed stage=config_required\n", stderr)
 	require.NotContains(t, stderr, envSentinel)
+
+	const sidSentinel = "SID_ENV_SENTINEL_77777"
+	for _, badSID := range []string{"", "0", "-1", "+1", "01", " 7", "7 ", "9223372036854775808", sidSentinel} {
+		code, stdout, stderr = runBin([]string{"-conf", emptyObjDir}, service.ServerIDEnv+"="+badSID)
+		require.NotZero(t, code, "badSID=%q", badSID)
+		require.Empty(t, stdout)
+		require.Equal(t, "gate startup failed stage=config_required\n", stderr)
+		require.NotContains(t, stderr, sidSentinel)
+	}
 
 	// 7. Complete valid config with bad Redis/etcd sentinel addresses -> stage=dependency_init, zero DSN/password/xlog leak.
 	depDir := t.TempDir()

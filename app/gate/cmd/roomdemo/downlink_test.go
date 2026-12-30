@@ -19,6 +19,10 @@ import (
 )
 
 func pushOneDownlink(ctx context.Context, addr, text string) (status string, queued, failed int, err error) {
+	return pushOneDownlinkScope(ctx, addr, downlinkTargetColor, downlinkTargetSID, text)
+}
+
+func pushOneDownlinkScope(ctx context.Context, addr, color string, sid int64, text string) (status string, queued, failed int, err error) {
 	conn, err := grpc.NewClient(
 		"passthrough:///"+addr,
 		grpc.WithTransportCredentials(insecure.NewCredentials()),
@@ -33,8 +37,8 @@ func pushOneDownlink(ctx context.Context, addr, text string) (status string, que
 	callCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
 	defer cancel()
 	callCtx = metadata.NewOutgoingContext(callCtx, metadata.Pairs(
-		pushv1svc.MetadataColor, downlinkTargetColor,
-		pushv1svc.MetadataSID, "1",
+		pushv1svc.MetadataColor, color,
+		pushv1svc.MetadataSID, strconv.FormatInt(sid, 10),
 	))
 
 	var tr metadata.MD
@@ -204,4 +208,73 @@ func TestDownlinkSlowRejectsMissingMarker(t *testing.T) {
 	err = runDownlinkTo(ctx, creds, invoker, &out)
 	require.ErrorContains(t, err, downlinkSlowPartialLine)
 	require.False(t, hasStandaloneLine(out.String(), downlinkSlowOKLine))
+}
+
+func TestDownlinkStartRejectsInvalidDomain(t *testing.T) {
+	t.Parallel()
+	until := time.Now().Add(5 * time.Second)
+	for _, bad := range []gatewayDomain{
+		{sid: 0, color: demoColor, zone: demoZone},
+		{sid: -2, color: demoColor, zone: demoZone},
+		{sid: 1, color: "", zone: demoZone},
+		{sid: 1, color: "BLUE", zone: demoZone},
+		{sid: 1, color: demoColor, zone: 0},
+	} {
+		_, err := startDownlinkGatewayForDomain(t.Context(), until, bad)
+		require.Error(t, err)
+	}
+}
+
+//nolint:paralleltest // startDownlinkGatewayForDomain uses process-wide security credentials
+func TestDownlinkGatewayDomainIsolationAndMatchingDelivery(t *testing.T) {
+	creds, err := testCredentials()
+	require.NoError(t, err)
+
+	ctx, cancel := context.WithTimeout(t.Context(), 8*time.Second)
+	defer cancel()
+	until := time.Now().Add(8 * time.Second)
+
+	wrongColorDomain := gatewayDomain{sid: downlinkTargetSID, color: downlinkWrongColor, zone: demoZone}
+	wrongSIDDomain := gatewayDomain{sid: downlinkWrongSID, color: downlinkTargetColor, zone: demoZone}
+
+	gwWrongColor, err := startDownlinkGatewayForDomain(ctx, until, wrongColorDomain)
+	require.NoError(t, err)
+	defer func() { require.NoError(t, gwWrongColor.stop()) }()
+
+	gwWrongSID, err := startDownlinkGatewayForDomain(ctx, until, wrongSIDDomain)
+	require.NoError(t, err)
+	defer func() { require.NoError(t, gwWrongSID.stop()) }()
+
+	tWrongColor, err := creds.issuePositiveTicket(101, wrongColorDomain.sid, wrongColorDomain.color)
+	require.NoError(t, err)
+	cWrongColor, closeWrongColor, err := dialDownlinkClient(ctx, gwWrongColor.tcpAddr, 101, 0, tWrongColor, creds.clientKey, creds.serverKey)
+	require.NoError(t, err)
+	defer closeWrongColor()
+
+	tWrongSID, err := creds.issuePositiveTicket(102, wrongSIDDomain.sid, wrongSIDDomain.color)
+	require.NoError(t, err)
+	cWrongSID, closeWrongSID, err := dialDownlinkClient(ctx, gwWrongSID.tcpAddr, 102, wrongSIDDomain.sid, tWrongSID, creds.clientKey, creds.serverKey)
+	require.NoError(t, err)
+	defer closeWrongSID()
+
+	require.NoError(t, waitBroadcastSession(ctx, gwWrongColor.svc, wrongColorDomain.color, wrongColorDomain.sid))
+	require.NoError(t, waitBroadcastSession(ctx, gwWrongSID.svc, wrongSIDDomain.color, wrongSIDDomain.sid))
+
+	// Target ("blue", 1) push must never deliver to ("green", 1) or ("blue", 2) gateways.
+	require.NoError(t, verifyWrongScopePush(ctx, gwWrongColor.grpcAddr, downlinkTargetColor, downlinkTargetSID, downlinkNoticeFirst))
+	require.NoError(t, verifyWrongScopePush(ctx, gwWrongSID.grpcAddr, downlinkTargetColor, downlinkTargetSID, downlinkNoticeFirst))
+	require.NoError(t, cWrongColor.expectNoPacket(ctx, 100*time.Millisecond))
+	require.NoError(t, cWrongSID.expectNoPacket(ctx, 100*time.Millisecond))
+
+	// Negative check: verifyWrongScopePush must fail when a push actually delivers to a matching domain.
+	require.ErrorContains(t, verifyWrongScopePush(ctx, gwWrongColor.grpcAddr, wrongColorDomain.color, wrongColorDomain.sid, "绿服公告"), "非预期投递")
+	require.NoError(t, cWrongColor.readNotice(ctx, "绿服公告"))
+
+	// Matching ("blue", 2) push delivers exclusively to cWrongSID on gwWrongSID.
+	status, q, f, err := pushOneDownlinkScope(ctx, gwWrongSID.grpcAddr, wrongSIDDomain.color, wrongSIDDomain.sid, "二服公告")
+	require.NoError(t, err)
+	require.Equal(t, "queued", status)
+	require.Equal(t, 1, q)
+	require.Zero(t, f)
+	require.NoError(t, cWrongSID.readNotice(ctx, "二服公告"))
 }

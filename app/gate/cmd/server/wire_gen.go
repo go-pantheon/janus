@@ -50,7 +50,14 @@ func initApp(confServer *conf.Server, label *conf.Label, registry *conf.Registry
 		return nil, nil, err
 	}
 	intrav1TunnelServiceClient := room.NewClient(roomConn)
-	serviceService := service.NewGatewayService(logger, label, routeTable, tunnelServiceClient, intrav1TunnelServiceClient, gate)
+	serviceService, err := service.NewGatewayServiceFromEnv(logger, label, routeTable, tunnelServiceClient, intrav1TunnelServiceClient, gate)
+	if err != nil {
+		cleanup4()
+		cleanup3()
+		cleanup2()
+		cleanup()
+		return nil, nil, err
+	}
 	tcpServer, err := server.NewTCPServer(confServer, logger, routeTable, serviceService)
 	if err != nil {
 		cleanup4()

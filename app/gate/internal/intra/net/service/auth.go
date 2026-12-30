@@ -82,6 +82,9 @@ func (s *Service) Auth(ctx context.Context, in xnet.Pack) (out xnet.Pack, sessio
 }
 
 func (s *Service) auth(inp *clipkt.Packet, cs *climsg.CSHandshake) (xnet.Session, []byte, error) {
+	if !s.domain.valid {
+		return nil, nil, errors.New("[net.auth] gateway auth domain is not configured")
+	}
 	if len(cs.Token) == 0 {
 		return nil, nil, errors.New("[net.auth] token is empty")
 	}
@@ -99,8 +102,13 @@ func (s *Service) auth(inp *clipkt.Packet, cs *climsg.CSHandshake) (xnet.Session
 		return nil, nil, err
 	}
 
-	if now.After(xtime.Time(token.Timeout)) {
+	if token.Timeout <= 0 || now.After(xtime.Time(token.Timeout)) {
 		return nil, nil, errors.Errorf("token timeout. timeout=%d now=%d", token.Timeout, now.Unix())
+	}
+
+	sid, err := s.domain.validateToken(token, cs.ServerId)
+	if err != nil {
+		return nil, nil, err
 	}
 
 	var (
@@ -122,11 +130,6 @@ func (s *Service) auth(inp *clipkt.Packet, cs *climsg.CSHandshake) (xnet.Session
 		if err != nil {
 			return nil, nil, err
 		}
-	}
-
-	sid := cs.ServerId
-	if sid == 0 {
-		sid = token.ServerId
 	}
 
 	ss := xnet.NewSession(token.AccountId, token.Color, int64(token.Status),

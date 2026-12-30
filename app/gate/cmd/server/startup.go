@@ -335,6 +335,12 @@ func validateRequiredConfig(snap *gateSnapshot) error {
 	if bc.Label == nil || bc.Trace == nil || bc.Log == nil || bc.Compress == nil {
 		return errors.New("missing gateway bootstrap configuration")
 	}
+	if !service.ValidBroadcastColor(bc.Label.Color) {
+		return errors.New("invalid gateway label color")
+	}
+	if !service.ValidAuthZone(bc.Label.Zone) {
+		return errors.New("invalid gateway label zone")
+	}
 	if bc.Server == nil || bc.Server.Tcp == nil || bc.Server.Ws == nil ||
 		bc.Server.Kcp == nil || bc.Server.Http == nil || bc.Server.Grpc == nil {
 		return errors.New("missing gateway server configuration")
@@ -421,6 +427,9 @@ func parseStartupEnv() (mode, pod, cluster, stage string, err error) {
 	mode = os.Getenv("PANTHEON_SCHEMA_MODE")
 	if mode != "" && mode != "verify" {
 		return "", "", "", stageMode, errors.New("gateway does not initialize schemas")
+	}
+	if _, err := service.ResolveServerIDFromEnv(); err != nil {
+		return "", "", "", stageConfigRequired, err
 	}
 	if _, err := pushv1.BroadcastCallersFromEnv(); err != nil {
 		return "", "", "", stageConfigRequired, err

@@ -353,7 +353,7 @@ func TestCombinedGatewayGuildDisabledIsolationLoopback(t *testing.T) {
 
 	creds, err := testCredentials()
 	require.NoError(t, err)
-	zeroSIDTicket, err := creds.issueTicket(17, 0, demoColor)
+	ticket, err := creds.issuePositiveTicket(17, demoSID, demoColor)
 	require.NoError(t, err)
 
 	runCtx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
@@ -368,7 +368,7 @@ func TestCombinedGatewayGuildDisabledIsolationLoopback(t *testing.T) {
 	require.NoError(t, err)
 	defer func() { require.NoError(t, stopGateway(srv)) }()
 
-	owner, closeOwner, err := dialRoomClientWithSID(runCtx, addr, 17, 1, 72, zeroSIDTicket, creds.clientKey, creds.serverKey)
+	owner, closeOwner, err := dialRoomClientWithSID(runCtx, addr, 17, 1, 72, ticket, creds.clientKey, creds.serverKey)
 	require.NoError(t, err)
 	defer closeOwner()
 

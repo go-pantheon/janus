@@ -46,6 +46,7 @@ type memRoomGuildServer struct {
 	actSeq          int
 	guildDegraded   atomic.Bool
 	guildBindCounts map[int64]int
+	guildActorSIDs  map[int64]int64
 }
 
 type memGuild struct {
@@ -156,7 +157,11 @@ func (s *memRoomGuildServer) serveGuild(stream roomv1.TunnelService_TunnelServer
 	if s.guildBindCounts == nil {
 		s.guildBindCounts = make(map[int64]int)
 	}
+	if s.guildActorSIDs == nil {
+		s.guildActorSIDs = make(map[int64]int64)
+	}
 	s.guildBindCounts[oid]++
+	s.guildActorSIDs[uid] = sid
 	if s.guildDegraded.Load() {
 		s.mu.Unlock()
 		return status.Error(codes.FailedPrecondition, base.GuildBindUnavailableMessage)
@@ -358,11 +363,22 @@ func TestGuildEndToEndSetupApproveRestore(t *testing.T) {
 
 	srvImpl.mu.Lock()
 	gotIdle := slices.Clone(srvImpl.idleHistory)
+	gotActorSIDs := make(map[int64]int64, len(srvImpl.guildActorSIDs))
+	for k, v := range srvImpl.guildActorSIDs {
+		gotActorSIDs[k] = v
+	}
 	srvImpl.mu.Unlock()
 	require.Equal(t, []int64{3, 4, 4}, gotIdle)
+	require.Equal(t, map[int64]int64{
+		guildLeaderUID: guildLeaderSID,
+		guildApp1UID:   guildApp1SID,
+		guildApp2UID:   guildApp2SID,
+		guildGuestUID:  guildGuestSID,
+	}, gotActorSIDs)
 
-	// Cross-color isolation: a "green" client connecting to the same gateway must be refused
-	// without opening a guild binding on the "blue" Room server or changing version 4.
+	// Cross-color isolation: a "green" SID=5 client connecting through its own authorized
+	// ("green", 5) gateway with a real positive ticket must still be refused by the "blue"
+	// Room server without opening a guild binding or changing version 4.
 	ctx, cancel := context.WithTimeout(t.Context(), 8*time.Second)
 	defer cancel()
 	g, withdraw := probe.NewLoopbackGate("", d.boot, time.Now().Add(10*time.Second))
@@ -373,7 +389,7 @@ func TestGuildEndToEndSetupApproveRestore(t *testing.T) {
 	require.True(t, ok)
 	defer func() { _ = cc.Close() }()
 	require.NoError(t, waitService(ctx, cc))
-	srv, tcpAddr, err := startGuildGateway(ctx, roomv1.NewTunnelServiceClient(cc), new(offlineDirectory), g)
+	srv, tcpAddr, err := startGuildGatewayForDomain(ctx, roomv1.NewTunnelServiceClient(cc), new(offlineDirectory), g, gatewayDomain{sid: 5, color: "green", zone: demoZone})
 	require.NoError(t, err)
 	defer func() { _ = stopGateway(srv) }()
 
@@ -386,7 +402,63 @@ func TestGuildEndToEndSetupApproveRestore(t *testing.T) {
 	srvImpl.mu.Lock()
 	require.Equal(t, int64(4), srvImpl.guild.version)
 	require.Equal(t, []int64{3, 4, 4}, srvImpl.idleHistory)
+	_, greenRecorded := srvImpl.guildActorSIDs[21]
+	require.False(t, greenRecorded, "cross-color actor must not reach guild bind")
 	srvImpl.mu.Unlock()
+}
+
+func TestGuildPhaseSIDsAndNegativeInputs(t *testing.T) {
+	t.Parallel()
+
+	sids, err := guildPhaseSIDs(guildPhaseSetup)
+	require.NoError(t, err)
+	require.Equal(t, []int64{guildLeaderSID, guildApp1SID, guildApp2SID}, sids)
+
+	sids, err = guildPhaseSIDs(guildPhaseApprove)
+	require.NoError(t, err)
+	require.Equal(t, []int64{guildLeaderSID}, sids)
+
+	sids, err = guildPhaseSIDs(guildPhaseRestore)
+	require.NoError(t, err)
+	require.Equal(t, []int64{guildLeaderSID, guildApp1SID, guildApp2SID, guildGuestSID}, sids)
+
+	_, err = guildPhaseSIDs("")
+	require.Error(t, err)
+	_, err = guildPhaseSIDs("unknown")
+	require.Error(t, err)
+
+	_, err = guildAddrFor(map[int64]string{1: "127.0.0.1:9001"}, 2)
+	require.Error(t, err)
+	_, err = guildAddrFor(map[int64]string{1: ""}, 1)
+	require.Error(t, err)
+
+	creds, err := testCredentials()
+	require.NoError(t, err)
+	for _, tc := range []struct {
+		name  string
+		uid   int64
+		sid   int64
+		color string
+		creds *credentials
+	}{
+		{name: "nil_creds", uid: 17, sid: 1, color: demoColor, creds: nil},
+		{name: "zero_sid", uid: 17, sid: 0, color: demoColor, creds: creds},
+		{name: "negative_sid", uid: 17, sid: -2, color: demoColor, creds: creds},
+		{name: "zero_uid", uid: 0, sid: 1, color: demoColor, creds: creds},
+		{name: "invalid_color", uid: 17, sid: 1, color: "BLUE", creds: creds},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			_, _, dialErr := dialGuildClient(t.Context(), "127.0.0.1:1", tc.uid, tc.sid, tc.color, tc.creds)
+			require.Error(t, dialErr)
+		})
+	}
+
+	d := staticService{name: roomService, addr: "127.0.0.1:1", boot: "boot"}
+	noop := func(map[int64]string) error { return nil }
+	require.Error(t, withGuildGateways(t.Context(), d, nil, noop))
+	require.Error(t, withGuildGateways(t.Context(), d, []int64{0}, noop))
+	require.Error(t, withGuildGateways(t.Context(), d, []int64{1, 1}, noop))
 }
 
 //nolint:paralleltest // runGuildHealthScenarioWith initializes process-wide profile and security state

@@ -85,15 +85,81 @@ func (*offlineDirectory) RenewSelf(context.Context, string, int64, string) error
 	return xerrors.ErrRouteTableNotFound
 }
 
+type gatewayDomain struct {
+	sid   int64
+	color string
+	zone  uint32
+}
+
+func defaultGatewayDomain() gatewayDomain {
+	return gatewayDomain{sid: demoSID, color: demoColor, zone: demoZone}
+}
+
+func (d gatewayDomain) validate() error {
+	if d.sid <= 0 {
+		return fmt.Errorf("网关授权 SID 必须为正整数: %d", d.sid)
+	}
+	if !service.ValidBroadcastColor(d.color) {
+		return fmt.Errorf("网关授权颜色无效: %q", d.color)
+	}
+	if !service.ValidStrictAuthZone(d.zone) {
+		return fmt.Errorf("网关授权 Zone 无效: %d", d.zone)
+	}
+	return nil
+}
+
+func newDomainGatewayService(
+	logger *slog.Logger,
+	domain gatewayDomain,
+	rt *router.RouteTable,
+	players playerv1.TunnelServiceClient,
+	rooms roomv1.TunnelServiceClient,
+	g *admission.Gate,
+	guildEnabled bool,
+) (*service.Service, error) {
+	if err := domain.validate(); err != nil {
+		return nil, err
+	}
+	if logger == nil {
+		logger = slog.New(slog.DiscardHandler)
+	}
+	label := &conf.Label{Color: domain.color, Zone: domain.zone, Encrypted: true}
+	svc, err := service.NewGatewayServiceForDomain(logger, label, rt, players, rooms, g, domain.sid, domain.color, domain.zone)
+	if err != nil {
+		return nil, err
+	}
+	svc.SetGuildEnabled(guildEnabled)
+	return svc, nil
+}
+
 func startGateway(ctx context.Context, rooms roomv1.TunnelServiceClient, players playerv1.TunnelServiceClient, directory *offlineDirectory, g *admission.Gate) (*tcp.Server, string, error) {
 	return startGatewayWithOptions(ctx, rooms, players, directory, g, players != nil && rooms != nil, slog.Default())
 }
 
 func startGuildGateway(ctx context.Context, rooms roomv1.TunnelServiceClient, directory *offlineDirectory, g *admission.Gate) (*tcp.Server, string, error) {
-	return startGatewayWithOptions(ctx, rooms, nil, directory, g, true, slog.New(slog.DiscardHandler))
+	return startGuildGatewayForDomain(ctx, rooms, directory, g, defaultGatewayDomain())
+}
+
+func startGuildGatewayForDomain(ctx context.Context, rooms roomv1.TunnelServiceClient, directory *offlineDirectory, g *admission.Gate, domain gatewayDomain) (*tcp.Server, string, error) {
+	return startGatewayForDomain(ctx, rooms, nil, directory, g, true, slog.New(slog.DiscardHandler), domain.sid, domain.color, domain.zone)
 }
 
 func startGatewayWithOptions(ctx context.Context, rooms roomv1.TunnelServiceClient, players playerv1.TunnelServiceClient, directory *offlineDirectory, g *admission.Gate, guildEnabled bool, logger *slog.Logger) (*tcp.Server, string, error) {
+	domain := defaultGatewayDomain()
+	return startGatewayForDomain(ctx, rooms, players, directory, g, guildEnabled, logger, domain.sid, domain.color, domain.zone)
+}
+
+func startGatewayForDomain(ctx context.Context, rooms roomv1.TunnelServiceClient, players playerv1.TunnelServiceClient, directory *offlineDirectory, g *admission.Gate, guildEnabled bool, logger *slog.Logger, sid int64, color string, zone uint32) (*tcp.Server, string, error) {
+	domain := gatewayDomain{sid: sid, color: color, zone: zone}
+	if err := domain.validate(); err != nil {
+		return nil, "", err
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, "", err
+	}
+	if logger == nil {
+		logger = slog.New(slog.DiscardHandler)
+	}
 	// Endpoint reports the configured literal :0. Let the OS choose a port,
 	// then require Fabrica to bind that exact address before sharing it.
 	probe, err := (&net.ListenConfig{}).Listen(ctx, "tcp4", "127.0.0.1:0")
@@ -104,9 +170,9 @@ func startGatewayWithOptions(ctx context.Context, rooms roomv1.TunnelServiceClie
 	if err := probe.Close(); err != nil {
 		return nil, "", err
 	}
-	svc := service.NewGatewayService(logger, &conf.Label{Encrypted: true}, &router.RouteTable{RouteTable: directory}, players, rooms, g)
-	if guildEnabled {
-		svc.SetGuildEnabled(true)
+	svc, err := newDomainGatewayService(logger, domain, &router.RouteTable{RouteTable: directory}, players, rooms, g, guildEnabled)
+	if err != nil {
+		return nil, "", err
 	}
 	cfg := netconf.Default()
 	cfg.Worker.WorkerSize = 1
@@ -115,6 +181,9 @@ func startGatewayWithOptions(ctx context.Context, rooms roomv1.TunnelServiceClie
 			return func(ctx context.Context, w xnet.Worker) error { return svc.RegisterPublication(ctx, w.Session()) }
 		}))
 	if err != nil {
+		return nil, "", err
+	}
+	if err := ctx.Err(); err != nil {
 		return nil, "", err
 	}
 	if err := srv.Start(ctx); err != nil {

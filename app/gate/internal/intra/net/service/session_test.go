@@ -51,7 +51,7 @@ func authenticate(t *testing.T, s *Service, ctx context.Context, uid int64, colo
 	if err != nil {
 		t.Fatal(err)
 	}
-	raw, err := c.Encrypt(encode(t, &gate.AuthToken{AccountId: uid, Color: color, ServerId: 5, Status: 1, Timeout: time.Now().Add(time.Minute).Unix()}))
+	raw, err := c.Encrypt(encode(t, &gate.AuthToken{AccountId: uid, Color: color, ServerId: 5, Location: 1, Status: 1, Timeout: time.Now().Add(time.Minute).Unix()}))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -98,7 +98,11 @@ func (s *sessionStream) RecvMsg(v any) error {
 }
 
 func sessionService(client *sessionClient) *Service {
-	return NewTCPService(slog.New(slog.DiscardHandler), &conf.Label{}, nil, client, new(captureClient))
+	s, err := NewGatewayServiceForDomain(slog.New(slog.DiscardHandler), &conf.Label{}, nil, client, new(captureClient), nil, 5, "blue", 1)
+	if err != nil {
+		panic(err)
+	}
+	return s
 }
 
 func openSession(t *testing.T, s *Service, ss xnet.Session) xnet.AppTunnel {
@@ -190,9 +194,13 @@ func TestConnectionIsolationAndReconnect(t *testing.T) {
 	}
 	old := connect(s, 17, "blue")
 	link := openSession(t, s, old)
+	green := s.routes.Authenticated(t.Context(), xnet.NewSession(17, "green", 1, xnet.WithSID(5)))
+	if err := s.OnConnected(t.Context(), green); err != nil {
+		t.Fatal(err)
+	}
 	neighbors := []xnet.AppTunnel{
 		openSession(t, s, connect(s, 82, "blue")),
-		openSession(t, s, connect(s, 17, "green")),
+		openSession(t, s, green),
 		openSession(t, other, connect(other, 17, "blue")),
 	}
 	lazy, err := s.CreateAppTunnel(t.Context(), old, int32(tunnels.RoomTunnelType), 1, routeWorker{})

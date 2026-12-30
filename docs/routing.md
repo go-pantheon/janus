@@ -1,6 +1,6 @@
 # 网关路由
 
-Janus 维护 TCP、WS 连接和认证会话。客户端只提供业务目标，不提供写权、boot 或命令身份。
+Janus 维护 TCP、WS 连接和认证会话。客户端只提供业务目标，不提供写权、boot 或命令身份。握手阶段按启动固定的实例授权域（`PANTHEON_SID`、`label.color`、`label.zone`）在 `Routes.Authenticated` 之前严格校验票据正 UID、`ONLINE_STATUS_GATE` 状态、颜色、区号与区服（`CSHandshake.ServerId` 为 `0` 或与票一致；旧零票仅在 `PANTHEON_SID` 未设置且 `CS=0/1` 时映射 `SID=1`），错票或错域拒绝不影响已有正常连接，下游隧道元数据始终携带规范正 `SID`。
 
 | 请求 | 客户端目标 | 内部 OID 和 Obj |
 | --- | --- | --- |

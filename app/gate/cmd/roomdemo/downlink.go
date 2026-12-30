@@ -14,6 +14,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -35,8 +36,13 @@ import (
 	mod "github.com/go-pantheon/janus/gen/api/client/module"
 	pkt "github.com/go-pantheon/janus/gen/api/client/packet"
 	seq "github.com/go-pantheon/janus/gen/api/client/sequence"
+	pushv1pb "github.com/go-pantheon/janus/gen/api/server/gate/service/push/v1"
 	"golang.org/x/sync/errgroup"
 	grpcgo "google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/metadata"
+	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -50,12 +56,15 @@ const (
 	downlinkSlowPartialLine = "DOWNLINK_SLOW_PARTIAL"
 	downlinkSlowOKLine      = "DOWNLINK_SLOW_OK"
 	downlinkTargetColor     = demoColor
-	downlinkTargetSID       = int64(1)
+	downlinkTargetSID       = demoSID
+	downlinkWrongColor      = "green"
+	downlinkWrongSID        = int64(2)
 	downlinkSlowWorkerCount = 16
 	downlinkSlowBaseUID     = int64(201)
 )
 
 type downlinkGateway struct {
+	domain   gatewayDomain
 	svc      *service.Service
 	tcpSrv   *tcp.Server
 	grpcSrv  *grpc.Server
@@ -67,6 +76,13 @@ type downlinkGateway struct {
 }
 
 func startDownlinkGateway(ctx context.Context, until time.Time) (*downlinkGateway, error) {
+	return startDownlinkGatewayForDomain(ctx, until, gatewayDomain{sid: downlinkTargetSID, color: downlinkTargetColor, zone: demoZone})
+}
+
+func startDownlinkGatewayForDomain(ctx context.Context, until time.Time, domain gatewayDomain) (*downlinkGateway, error) {
+	if err := domain.validate(); err != nil {
+		return nil, err
+	}
 	logger := slog.New(slog.DiscardHandler)
 	g, withdraw := probe.NewLoopbackGate("", "downlink", until)
 
@@ -84,7 +100,12 @@ func startDownlinkGateway(ctx context.Context, until time.Time) (*downlinkGatewa
 
 	directory := new(offlineDirectory)
 	rt := &router.RouteTable{RouteTable: directory}
-	svc := service.NewGatewayService(logger, &conf.Label{Encrypted: true}, rt, nil, nil, g)
+	svc, err := newDomainGatewayService(logger, domain, rt, nil, nil, g, false)
+	if err != nil {
+		_ = grpcLis.Close()
+		withdraw()
+		return nil, err
+	}
 
 	cfg := &conf.Server{
 		Tcp:  &conf.Server_TCP{Addr: tcpAddr},
@@ -121,6 +142,7 @@ func startDownlinkGateway(ctx context.Context, until time.Time) (*downlinkGatewa
 	}()
 
 	return &downlinkGateway{
+		domain:   domain,
 		svc:      svc,
 		tcpSrv:   tcpSrv,
 		grpcSrv:  grpcSrv,
@@ -439,14 +461,21 @@ func registerSlowBroadcastWorkers(
 		}
 	}
 
+	if err := gw.domain.validate(); err != nil {
+		return nil, nil, fmt.Errorf("慢端网关授权域无效: %w", err)
+	}
 	for i := range count {
 		uid := downlinkSlowBaseUID + int64(i)
-		ticket, err := creds.issueTicket(uid, 0, downlinkTargetColor)
+		ticket, err := creds.issuePositiveTicket(uid, gw.domain.sid, gw.domain.color)
 		if err != nil {
 			cleanup()
 			return nil, nil, fmt.Errorf("签发慢端 uid=%d 票据失败: %w", uid, err)
 		}
-		handshakePack, err := buildSignedHandshakePack(downlinkTargetSID, ticket, creds.clientKey)
+		csSID := int64(0)
+		if i%2 == 1 {
+			csSID = gw.domain.sid
+		}
+		handshakePack, err := buildSignedHandshakePack(csSID, ticket, creds.clientKey)
 		if err != nil {
 			cleanup()
 			return nil, nil, fmt.Errorf("构造慢端 uid=%d 握手失败: %w", uid, err)
@@ -457,6 +486,11 @@ func registerSlowBroadcastWorkers(
 			cancel()
 			cleanup()
 			return nil, nil, fmt.Errorf("慢端 uid=%d 认证失败: %w", uid, err)
+		}
+		if ss.Color() != gw.domain.color || ss.SID() != gw.domain.sid {
+			cancel()
+			cleanup()
+			return nil, nil, fmt.Errorf("慢端 uid=%d 认证域不符: got(%s,%d) want(%s,%d)", uid, ss.Color(), ss.SID(), gw.domain.color, gw.domain.sid)
 		}
 		if err := gw.svc.OnConnected(workerCtx, ss); err != nil {
 			cancel()
@@ -480,6 +514,52 @@ func registerSlowBroadcastWorkers(
 	return workers, cleanup, nil
 }
 
+func verifyWrongScopePush(ctx context.Context, grpcAddr, color string, sid int64, text string) error {
+	conn, err := grpcgo.NewClient(
+		"passthrough:///"+grpcAddr,
+		grpcgo.WithTransportCredentials(insecure.NewCredentials()),
+		grpcgo.WithNoProxy(),
+		grpcgo.WithDisableRetry(),
+	)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = conn.Close() }()
+
+	callCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	callCtx = metadata.NewOutgoingContext(callCtx, metadata.Pairs(
+		pushv1.MetadataColor, color,
+		pushv1.MetadataSID, strconv.FormatInt(sid, 10),
+	))
+
+	var tr metadata.MD
+	resp, err := pushv1pb.NewPushServiceClient(conn).Push(callCtx, &pushv1pb.PushRequest{
+		Body: &pushv1pb.PushBody{
+			Mod:         service.PublicNoticeMod,
+			Seq:         service.PublicNoticeSeq,
+			Obj:         0,
+			DataVersion: 0,
+			Data:        []byte(text),
+		},
+	}, grpcgo.Trailer(&tr))
+	if err != nil {
+		code := status.Code(err)
+		if (code == codes.PermissionDenied || code == codes.InvalidArgument) &&
+			len(tr.Get(pushv1.TrailerRejected)) == 1 && tr.Get(pushv1.TrailerRejected)[0] == "1" {
+			return nil
+		}
+		return fmt.Errorf("错域网关 %s 推送返回非预期错误: %w", grpcAddr, err)
+	}
+	qVals := tr.Get(pushv1.TrailerQueued)
+	fVals := tr.Get(pushv1.TrailerFailed)
+	if resp.GetPushed() || len(qVals) != 1 || len(fVals) != 1 || qVals[0] != "0" || fVals[0] != "0" || len(tr.Get(pushv1.TrailerRejected)) != 0 {
+		return fmt.Errorf("错域网关 %s 发生非预期投递: pushed=%t queued=%v failed=%v rejected=%v",
+			grpcAddr, resp.GetPushed(), qVals, fVals, tr.Get(pushv1.TrailerRejected))
+	}
+	return nil
+}
+
 func runDownlink(ctx context.Context) error {
 	invoker, err := siblingBroadcastInvoker()
 	if err != nil {
@@ -490,6 +570,91 @@ func runDownlink(ctx context.Context) error {
 		return err
 	}
 	return runDownlinkTo(ctx, creds, invoker, os.Stdout)
+}
+
+type downlinkTopology struct {
+	gw1          *downlinkGateway
+	gw2          *downlinkGateway
+	gwWrongColor *downlinkGateway
+	gwWrongSID   *downlinkGateway
+	c1           *downlinkClient
+	c2           *downlinkClient
+	cWrongColor  *downlinkClient
+	cWrongSID    *downlinkClient
+	closers      []func()
+}
+
+func (t *downlinkTopology) close() error {
+	for i := len(t.closers) - 1; i >= 0; i-- {
+		t.closers[i]()
+	}
+	var err error
+	for _, gw := range []*downlinkGateway{t.gwWrongSID, t.gwWrongColor, t.gw2, t.gw1} {
+		if gw != nil {
+			err = errors.Join(err, gw.stop())
+		}
+	}
+	return err
+}
+
+func startDownlinkTopology(ctx context.Context, until time.Time, creds *credentials) (*downlinkTopology, error) {
+	targetDomain := gatewayDomain{sid: downlinkTargetSID, color: downlinkTargetColor, zone: demoZone}
+	wrongColorDomain := gatewayDomain{sid: downlinkTargetSID, color: downlinkWrongColor, zone: demoZone}
+	wrongSIDDomain := gatewayDomain{sid: downlinkWrongSID, color: downlinkTargetColor, zone: demoZone}
+
+	topo := &downlinkTopology{}
+	ok := false
+	defer func() {
+		if !ok {
+			_ = topo.close()
+		}
+	}()
+
+	var err error
+	if topo.gw1, err = startDownlinkGatewayForDomain(ctx, until, targetDomain); err != nil {
+		return nil, fmt.Errorf("启动网关 1 失败: %w", err)
+	}
+	if topo.gw2, err = startDownlinkGatewayForDomain(ctx, until, targetDomain); err != nil {
+		return nil, fmt.Errorf("启动网关 2 失败: %w", err)
+	}
+	if topo.gwWrongColor, err = startDownlinkGatewayForDomain(ctx, until, wrongColorDomain); err != nil {
+		return nil, fmt.Errorf("启动错色网关失败: %w", err)
+	}
+	if topo.gwWrongSID, err = startDownlinkGatewayForDomain(ctx, until, wrongSIDDomain); err != nil {
+		return nil, fmt.Errorf("启动错服网关失败: %w", err)
+	}
+
+	// Cover both CSHandshake.ServerId=0 (authoritative ticket supplies SID) and matching CSHandshake.ServerId.
+	specs := []struct {
+		label string
+		gw    *downlinkGateway
+		uid   int64
+		csSID int64
+		dst   **downlinkClient
+	}{
+		{label: "网关 1 匹配客户端", gw: topo.gw1, uid: 17, csSID: 0, dst: &topo.c1},
+		{label: "网关 2 匹配客户端", gw: topo.gw2, uid: 82, csSID: targetDomain.sid, dst: &topo.c2},
+		{label: "错色客户端", gw: topo.gwWrongColor, uid: 101, csSID: 0, dst: &topo.cWrongColor},
+		{label: "错区客户端", gw: topo.gwWrongSID, uid: 102, csSID: wrongSIDDomain.sid, dst: &topo.cWrongSID},
+	}
+	for _, spec := range specs {
+		ticket, tErr := creds.issuePositiveTicket(spec.uid, spec.gw.domain.sid, spec.gw.domain.color)
+		if tErr != nil {
+			return nil, tErr
+		}
+		client, cleanup, dErr := dialDownlinkClient(ctx, spec.gw.tcpAddr, spec.uid, spec.csSID, ticket, creds.clientKey, creds.serverKey)
+		if dErr != nil {
+			return nil, fmt.Errorf("连接%s失败: %w", spec.label, dErr)
+		}
+		topo.closers = append(topo.closers, cleanup)
+		*spec.dst = client
+		if wErr := waitBroadcastSession(ctx, spec.gw.svc, spec.gw.domain.color, spec.gw.domain.sid); wErr != nil {
+			return nil, wErr
+		}
+	}
+
+	ok = true
+	return topo, nil
 }
 
 func runDownlinkTo(ctx context.Context, creds *credentials, invoke downlinkInvoker, out io.Writer) (err error) {
@@ -505,80 +670,19 @@ func runDownlinkTo(ctx context.Context, creds *credentials, invoke downlinkInvok
 		until = maxUntil
 	}
 
-	gw1, err := startDownlinkGateway(ctx, until)
+	topo, err := startDownlinkTopology(ctx, until, creds)
 	if err != nil {
-		return fmt.Errorf("启动网关 1 失败: %w", err)
+		return err
 	}
-	defer func() { err = errors.Join(err, gw1.stop()) }()
-
-	gw2, err := startDownlinkGateway(ctx, until)
-	if err != nil {
-		return fmt.Errorf("启动网关 2 失败: %w", err)
-	}
-	defer func() { err = errors.Join(err, gw2.stop()) }()
+	defer func() { err = errors.Join(err, topo.close()) }()
 
 	closedAddr, err := reserveLoopbackAddr(ctx)
 	if err != nil {
 		return fmt.Errorf("预留未开端口失败: %w", err)
 	}
 
-	// Mint tickets with ServerId=0 (Lares contract); SID comes from CSHandshake.ServerId.
-	t1, err := creds.issueTicket(17, 0, downlinkTargetColor)
-	if err != nil {
-		return err
-	}
-	t2, err := creds.issueTicket(82, 0, downlinkTargetColor)
-	if err != nil {
-		return err
-	}
-	tWrongColor, err := creds.issueTicket(101, 0, "green")
-	if err != nil {
-		return err
-	}
-	tWrongSID, err := creds.issueTicket(102, 0, downlinkTargetColor)
-	if err != nil {
-		return err
-	}
-
-	c1, closeC1, err := dialDownlinkClient(ctx, gw1.tcpAddr, 17, downlinkTargetSID, t1, creds.clientKey, creds.serverKey)
-	if err != nil {
-		return fmt.Errorf("连接网关 1 匹配客户端失败: %w", err)
-	}
-	defer closeC1()
-
-	c2, closeC2, err := dialDownlinkClient(ctx, gw2.tcpAddr, 82, downlinkTargetSID, t2, creds.clientKey, creds.serverKey)
-	if err != nil {
-		return fmt.Errorf("连接网关 2 匹配客户端失败: %w", err)
-	}
-	defer closeC2()
-
-	cWrongColor, closeWrongColor, err := dialDownlinkClient(ctx, gw1.tcpAddr, 101, downlinkTargetSID, tWrongColor, creds.clientKey, creds.serverKey)
-	if err != nil {
-		return fmt.Errorf("连接错色客户端失败: %w", err)
-	}
-	defer closeWrongColor()
-
-	cWrongSID, closeWrongSID, err := dialDownlinkClient(ctx, gw2.tcpAddr, 102, 2, tWrongSID, creds.clientKey, creds.serverKey)
-	if err != nil {
-		return fmt.Errorf("连接错区客户端失败: %w", err)
-	}
-	defer closeWrongSID()
-
-	if err := waitBroadcastSession(ctx, gw1.svc, downlinkTargetColor, downlinkTargetSID); err != nil {
-		return err
-	}
-	if err := waitBroadcastSession(ctx, gw1.svc, "green", downlinkTargetSID); err != nil {
-		return err
-	}
-	if err := waitBroadcastSession(ctx, gw2.svc, downlinkTargetColor, downlinkTargetSID); err != nil {
-		return err
-	}
-	if err := waitBroadcastSession(ctx, gw2.svc, downlinkTargetColor, 2); err != nil {
-		return err
-	}
-
-	// Step 1: dual-gateway public notice ("公告一") to blue SID 1.
-	bothGates := gw1.grpcAddr + "," + gw2.grpcAddr
+	// Step 1: dual-gateway public notice ("公告一") to blue SID 1, plus isolation checks on wrong color/SID gateways.
+	bothGates := topo.gw1.grpcAddr + "," + topo.gw2.grpcAddr
 	out1, err := invoke(ctx, "--downlink", bothGates)
 	if err != nil {
 		return err
@@ -586,15 +690,21 @@ func runDownlinkTo(ctx context.Context, creds *credentials, invoke downlinkInvok
 	if !hasStandaloneLine(out1, downlinkSentLine) {
 		return fmt.Errorf("兄弟程序未输出独立行 %s: %q", downlinkSentLine, strings.TrimSpace(out1))
 	}
-	if err := c1.readNotice(ctx, downlinkNoticeFirst); err != nil {
+	if err := verifyWrongScopePush(ctx, topo.gwWrongColor.grpcAddr, downlinkTargetColor, downlinkTargetSID, downlinkNoticeFirst); err != nil {
 		return err
 	}
-	if err := c2.readNotice(ctx, downlinkNoticeFirst); err != nil {
+	if err := verifyWrongScopePush(ctx, topo.gwWrongSID.grpcAddr, downlinkTargetColor, downlinkTargetSID, downlinkNoticeFirst); err != nil {
+		return err
+	}
+	if err := topo.c1.readNotice(ctx, downlinkNoticeFirst); err != nil {
+		return err
+	}
+	if err := topo.c2.readNotice(ctx, downlinkNoticeFirst); err != nil {
 		return err
 	}
 
 	// Step 2: partial failure ("公告二") with gate2 replaced by unopened port.
-	partialGates := gw1.grpcAddr + "," + closedAddr
+	partialGates := topo.gw1.grpcAddr + "," + closedAddr
 	out2, err := invoke(ctx, "--downlink-partial", partialGates)
 	if err != nil {
 		return err
@@ -602,12 +712,12 @@ func runDownlinkTo(ctx context.Context, creds *credentials, invoke downlinkInvok
 	if !hasStandaloneLine(out2, downlinkPartialLine) {
 		return fmt.Errorf("兄弟程序未输出独立行 %s: %q", downlinkPartialLine, strings.TrimSpace(out2))
 	}
-	if err := c1.readNotice(ctx, downlinkNoticeSecond); err != nil {
+	if err := topo.c1.readNotice(ctx, downlinkNoticeSecond); err != nil {
 		return err
 	}
 
 	// Step 3: same-gateway slow full-queue isolation ("公告三") on gw2 with 16 full-queue workers + real TCP c2.
-	return verifyDownlinkSlowIsolation(ctx, gw2, creds, invoke, bothGates, c1, c2, cWrongColor, cWrongSID, out)
+	return verifyDownlinkSlowIsolation(ctx, topo.gw2, creds, invoke, bothGates, topo.c1, topo.c2, topo.cWrongColor, topo.cWrongSID, out)
 }
 
 func verifyDownlinkSlowIsolation(

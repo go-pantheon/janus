@@ -15,6 +15,7 @@ import (
 
 	"github.com/go-pantheon/fabrica-kit/profile"
 	"github.com/go-pantheon/fabrica-net/tcp/frame"
+	tcp "github.com/go-pantheon/fabrica-net/tcp/server"
 	"github.com/go-pantheon/fabrica-net/xnet"
 	"github.com/go-pantheon/janus/app/gate/internal/client/probe"
 	"github.com/go-pantheon/janus/app/gate/internal/client/routing"
@@ -60,6 +61,27 @@ func validGuildPhase(phase string) bool {
 	}
 }
 
+func guildPhaseSIDs(phase string) ([]int64, error) {
+	switch phase {
+	case guildPhaseSetup:
+		return []int64{guildLeaderSID, guildApp1SID, guildApp2SID}, nil
+	case guildPhaseApprove:
+		return []int64{guildLeaderSID}, nil
+	case guildPhaseRestore:
+		return []int64{guildLeaderSID, guildApp1SID, guildApp2SID, guildGuestSID}, nil
+	default:
+		return nil, fmt.Errorf("未知公会演示阶段 %q", phase)
+	}
+}
+
+func guildAddrFor(addrs map[int64]string, sid int64) (string, error) {
+	addr, ok := addrs[sid]
+	if !ok || addr == "" {
+		return "", fmt.Errorf("缺少 SID=%d 对应授权网关地址", sid)
+	}
+	return addr, nil
+}
+
 func runGuildScenario(ctx context.Context, phase string, d staticService) error {
 	creds, err := issueCredentials()
 	if err != nil {
@@ -69,8 +91,12 @@ func runGuildScenario(ctx context.Context, phase string, d staticService) error 
 }
 
 func runGuildScenarioWith(ctx context.Context, phase string, d staticService, creds *credentials) error {
-	return withGuildGateway(ctx, d, func(addr string) error {
-		return playGuild(ctx, addr, phase, creds)
+	sids, err := guildPhaseSIDs(phase)
+	if err != nil {
+		return err
+	}
+	return withGuildGateways(ctx, d, sids, func(addrs map[int64]string) error {
+		return playGuild(ctx, addrs, phase, creds)
 	})
 }
 
@@ -83,12 +109,30 @@ func runGuildHealthScenario(ctx context.Context, d staticService, in io.Reader, 
 }
 
 func runGuildHealthScenarioWith(ctx context.Context, d staticService, creds *credentials, in io.Reader, out io.Writer) error {
-	return withGuildGateway(ctx, d, func(addr string) error {
+	return withGuildGateways(ctx, d, []int64{guildLeaderSID}, func(addrs map[int64]string) error {
+		addr, err := guildAddrFor(addrs, guildLeaderSID)
+		if err != nil {
+			return err
+		}
 		return playGuildHealth(ctx, addr, creds, in, out)
 	})
 }
 
-func withGuildGateway(ctx context.Context, d staticService, fn func(addr string) error) (err error) {
+func withGuildGateways(ctx context.Context, d staticService, sids []int64, fn func(addrs map[int64]string) error) (err error) {
+	if len(sids) == 0 {
+		return errors.New("公会演示至少需要一个授权 SID")
+	}
+	seen := make(map[int64]struct{}, len(sids))
+	for _, sid := range sids {
+		if sid <= 0 {
+			return fmt.Errorf("公会演示 SID 必须为正整数: %d", sid)
+		}
+		if _, dup := seen[sid]; dup {
+			return fmt.Errorf("公会演示存在重复 SID: %d", sid)
+		}
+		seen[sid] = struct{}{}
+	}
+
 	profile.Init("janus.gate.service", profile.ProfileDev, demoColor, 1, "demo", "janus-room")
 	profile.SetGRPCEndpoint(&url.URL{Scheme: "grpc", Host: "127.0.0.1:0"})
 
@@ -118,14 +162,26 @@ func withGuildGateway(ctx context.Context, d staticService, fn func(addr string)
 		return fmt.Errorf("房间服务 Room: %w", err)
 	}
 
-	directory := new(offlineDirectory)
-	srv, addr, err := startGuildGateway(ctx, roomv1.NewTunnelServiceClient(cc), directory, g)
-	if err != nil {
-		return err
-	}
-	defer func() { err = errors.Join(err, stopGateway(srv)) }()
+	rooms := roomv1.NewTunnelServiceClient(cc)
+	servers := make([]*tcp.Server, 0, len(sids))
+	addrs := make(map[int64]string, len(sids))
+	defer func() {
+		for i := len(servers) - 1; i >= 0; i-- {
+			err = errors.Join(err, stopGateway(servers[i]))
+		}
+	}()
 
-	return fn(addr)
+	for _, sid := range sids {
+		domain := gatewayDomain{sid: sid, color: demoColor, zone: demoZone}
+		srv, addr, startErr := startGuildGatewayForDomain(ctx, rooms, new(offlineDirectory), g, domain)
+		if startErr != nil {
+			return fmt.Errorf("启动公会网关 SID=%d 失败: %w", sid, startErr)
+		}
+		servers = append(servers, srv)
+		addrs[sid] = addr
+	}
+
+	return fn(addrs)
 }
 
 type guildClient struct {
@@ -140,17 +196,30 @@ func dialGuildClient(
 	color string,
 	creds *credentials,
 ) (*guildClient, func(), error) {
-	ticket, err := creds.issueTicket(uid, 0, color)
+	return dialGuildClientWithCSSID(ctx, addr, uid, sid, 0, color, creds)
+}
+
+func dialGuildClientWithCSSID(
+	ctx context.Context,
+	addr string,
+	uid, ticketSID, csSID int64,
+	color string,
+	creds *credentials,
+) (*guildClient, func(), error) {
+	if creds == nil {
+		return nil, nil, errors.New("公会演示凭据不能为空")
+	}
+	ticket, err := creds.issuePositiveTicket(uid, ticketSID, color)
 	if err != nil {
 		return nil, nil, err
 	}
-	return dialGuildClientWithTicket(ctx, addr, uid, sid, demoGuildID, ticket, creds.clientKey, creds.serverKey)
+	return dialGuildClientWithTicket(ctx, addr, uid, ticketSID, csSID, demoGuildID, ticket, creds.clientKey, creds.serverKey)
 }
 
 func dialGuildClientWithTicket(
 	ctx context.Context,
 	addr string,
-	uid, sid, guildID int64,
+	uid, sessionSID, csSID, guildID int64,
 	ticket string,
 	clientKey ed25519.PrivateKey,
 	serverKey ed25519.PublicKey,
@@ -171,11 +240,11 @@ func dialGuildClientWithTicket(
 		}
 	}
 	rc := &roomClient{uid: uid, roomID: guildID, codec: frame.New(conn), cipher: xnet.NewUnCryptor()}
-	if err := handshakeWithSID(ctx, rc, sid, ticket, clientKey, serverKey); err != nil {
+	if err := handshakeWithSID(ctx, rc, csSID, ticket, clientKey, serverKey); err != nil {
 		cleanup()
 		return nil, nil, err
 	}
-	return &guildClient{roomClient: rc, sid: sid}, cleanup, nil
+	return &guildClient{roomClient: rc, sid: sessionSID}, cleanup, nil
 }
 
 func (c *guildClient) guildCall(ctx context.Context, op int32, targetUID int64) (base.GuildReply, error) {
@@ -248,25 +317,39 @@ func checkGuildCode(got base.GuildReply, want byte) error {
 	return nil
 }
 
-func playGuild(ctx context.Context, addr, phase string, creds *credentials) error {
+func playGuild(ctx context.Context, addrs map[int64]string, phase string, creds *credentials) error {
 	switch phase {
 	case guildPhaseSetup:
-		return playGuildSetup(ctx, addr, creds)
+		return playGuildSetup(ctx, addrs, creds)
 	case guildPhaseApprove:
-		return playGuildApprove(ctx, addr, creds)
+		return playGuildApprove(ctx, addrs, creds)
 	case guildPhaseRestore:
-		return playGuildRestore(ctx, addr, creds)
+		return playGuildRestore(ctx, addrs, creds)
 	default:
 		return fmt.Errorf("未知公会演示阶段 %q", phase)
 	}
 }
 
-func playGuildSetup(ctx context.Context, addr string, creds *credentials) error {
+func playGuildSetup(ctx context.Context, addrs map[int64]string, creds *credentials) error {
 	leaderActor := base.GuildActor{UID: guildLeaderUID, SID: guildLeaderSID}
 	app1Actor := base.GuildActor{UID: guildApp1UID, SID: guildApp1SID}
 	app2Actor := base.GuildActor{UID: guildApp2UID, SID: guildApp2SID}
 
-	leader, closeLeader, err := dialGuildClient(ctx, addr, guildLeaderUID, guildLeaderSID, demoColor, creds)
+	leaderAddr, err := guildAddrFor(addrs, guildLeaderSID)
+	if err != nil {
+		return err
+	}
+	app1Addr, err := guildAddrFor(addrs, guildApp1SID)
+	if err != nil {
+		return err
+	}
+	app2Addr, err := guildAddrFor(addrs, guildApp2SID)
+	if err != nil {
+		return err
+	}
+
+	// Cover both CSHandshake.ServerId=0 (authoritative ticket supplies SID) and matching CSHandshake.ServerId.
+	leader, closeLeader, err := dialGuildClientWithCSSID(ctx, leaderAddr, guildLeaderUID, guildLeaderSID, 0, demoColor, creds)
 	if err != nil {
 		return fmt.Errorf("会长连接失败: %w", err)
 	}
@@ -276,13 +359,13 @@ func playGuildSetup(ctx context.Context, addr string, creds *credentials) error 
 		return err
 	}
 
-	app1, closeApp1, err := dialGuildClient(ctx, addr, guildApp1UID, guildApp1SID, demoColor, creds)
+	app1, closeApp1, err := dialGuildClientWithCSSID(ctx, app1Addr, guildApp1UID, guildApp1SID, 0, demoColor, creds)
 	if err != nil {
 		return fmt.Errorf("申请人 18 连接失败: %w", err)
 	}
 	defer closeApp1()
 
-	app2, closeApp2, err := dialGuildClient(ctx, addr, guildApp2UID, guildApp2SID, demoColor, creds)
+	app2, closeApp2, err := dialGuildClientWithCSSID(ctx, app2Addr, guildApp2UID, guildApp2SID, guildApp2SID, demoColor, creds)
 	if err != nil {
 		return fmt.Errorf("申请人 19 连接失败: %w", err)
 	}
@@ -403,14 +486,18 @@ func checkSameIDRoomIntact(ctx context.Context, leader *guildClient) error {
 	return nil
 }
 
-func playGuildApprove(ctx context.Context, addr string, creds *credentials) error {
+func playGuildApprove(ctx context.Context, addrs map[int64]string, creds *credentials) error {
 	leaderActor := base.GuildActor{UID: guildLeaderUID, SID: guildLeaderSID}
 	app1Actor := base.GuildActor{UID: guildApp1UID, SID: guildApp1SID}
 	app2Actor := base.GuildActor{UID: guildApp2UID, SID: guildApp2SID}
 	members := []base.GuildActor{leaderActor, app1Actor}
 	pending := []base.GuildActor{app2Actor}
 
-	leader, closeLeader, err := dialGuildClient(ctx, addr, guildLeaderUID, guildLeaderSID, demoColor, creds)
+	leaderAddr, err := guildAddrFor(addrs, guildLeaderSID)
+	if err != nil {
+		return err
+	}
+	leader, closeLeader, err := dialGuildClientWithCSSID(ctx, leaderAddr, guildLeaderUID, guildLeaderSID, guildLeaderSID, demoColor, creds)
 	if err != nil {
 		return fmt.Errorf("审批阶段会长连接失败: %w", err)
 	}
@@ -453,14 +540,31 @@ func playGuildApprove(ctx context.Context, addr string, creds *credentials) erro
 	return nil
 }
 
-func playGuildRestore(ctx context.Context, addr string, creds *credentials) error {
+func playGuildRestore(ctx context.Context, addrs map[int64]string, creds *credentials) error {
 	leaderActor := base.GuildActor{UID: guildLeaderUID, SID: guildLeaderSID}
 	app1Actor := base.GuildActor{UID: guildApp1UID, SID: guildApp1SID}
 	app2Actor := base.GuildActor{UID: guildApp2UID, SID: guildApp2SID}
 	members := []base.GuildActor{leaderActor, app1Actor}
 	pending := []base.GuildActor{app2Actor}
 
-	leader, closeLeader, err := dialGuildClient(ctx, addr, guildLeaderUID, guildLeaderSID, demoColor, creds)
+	leaderAddr, err := guildAddrFor(addrs, guildLeaderSID)
+	if err != nil {
+		return err
+	}
+	app1Addr, err := guildAddrFor(addrs, guildApp1SID)
+	if err != nil {
+		return err
+	}
+	app2Addr, err := guildAddrFor(addrs, guildApp2SID)
+	if err != nil {
+		return err
+	}
+	guestAddr, err := guildAddrFor(addrs, guildGuestSID)
+	if err != nil {
+		return err
+	}
+
+	leader, closeLeader, err := dialGuildClientWithCSSID(ctx, leaderAddr, guildLeaderUID, guildLeaderSID, 0, demoColor, creds)
 	if err != nil {
 		return fmt.Errorf("冷恢复会长连接失败: %w", err)
 	}
@@ -475,19 +579,19 @@ func playGuildRestore(ctx context.Context, addr string, creds *credentials) erro
 		return fmt.Errorf("冷恢复会长详情核对失败: %w", err)
 	}
 
-	member, closeMember, err := dialGuildClient(ctx, addr, guildApp1UID, guildApp1SID, demoColor, creds)
+	member, closeMember, err := dialGuildClientWithCSSID(ctx, app1Addr, guildApp1UID, guildApp1SID, guildApp1SID, demoColor, creds)
 	if err != nil {
 		return fmt.Errorf("冷恢复成员 18 连接失败: %w", err)
 	}
 	defer closeMember()
 
-	applicant, closeApplicant, err := dialGuildClient(ctx, addr, guildApp2UID, guildApp2SID, demoColor, creds)
+	applicant, closeApplicant, err := dialGuildClientWithCSSID(ctx, app2Addr, guildApp2UID, guildApp2SID, 0, demoColor, creds)
 	if err != nil {
 		return fmt.Errorf("冷恢复待审 19 连接失败: %w", err)
 	}
 	defer closeApplicant()
 
-	guest, closeGuest, err := dialGuildClient(ctx, addr, guildGuestUID, guildGuestSID, demoColor, creds)
+	guest, closeGuest, err := dialGuildClientWithCSSID(ctx, guestAddr, guildGuestUID, guildGuestSID, guildGuestSID, demoColor, creds)
 	if err != nil {
 		return fmt.Errorf("冷恢复访客 20 连接失败: %w", err)
 	}

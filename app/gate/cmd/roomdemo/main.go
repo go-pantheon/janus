@@ -39,12 +39,16 @@ func run(args []string) error {
 	guildPhase := flags.String("guild", "", "公会演示阶段：setup|approve|restore")
 	guildHealth := flags.Bool("guild-health", false, "验证公会独立健康探针降级与恢复")
 	clientFrames := flags.Bool("client-frames", false, "对照权威样例校验公告与公会客户端帧")
+	sidMode := flags.Bool("sid", false, "通过真实加密 TCP 验证 PANTHEON_SID 域隔离与重取票重连")
 	d := staticService{name: roomService}
 	flags.StringVar(&d.addr, "addr", "", "下游服务回环地址")
 	flags.StringVar(&d.boot, "boot", "", "下游服务 boot ID")
 	room := staticService{name: roomService}
 	flags.StringVar(&room.addr, "room-addr", "", "玩家旅程追加的 Room 回环地址（固定房间 72）")
 	flags.StringVar(&room.boot, "room-boot", "", "玩家旅程追加的 Room boot ID")
+	wrong := staticService{name: playerService}
+	flags.StringVar(&wrong.addr, "wrong-addr", "", "错服 Player 回环地址")
+	flags.StringVar(&wrong.boot, "wrong-boot", "", "错服 Player boot ID")
 	if err := flags.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			flags.SetOutput(os.Stdout)
@@ -65,6 +69,10 @@ func run(args []string) error {
 	if hasFlag(flags, "guild") {
 		return runGuildCommand(flags, *guildPhase, d)
 	}
+	if *sidMode {
+		d.name = playerService
+		return sidRunCommand(flags, d, wrong, os.Stdin, os.Stdout)
+	}
 	return runLegacyCommand(flags, *raw, *resume, *journey, d, room)
 }
 
@@ -79,6 +87,12 @@ func hasFlag(flags *flag.FlagSet, name string) bool {
 }
 
 func runLegacyCommand(flags *flag.FlagSet, raw string, resume, journey bool, d, room staticService) error {
+	if hasFlag(flags, "sid") {
+		return errors.New("--sid 不能与普通模式同用")
+	}
+	if hasFlag(flags, "wrong-addr") || hasFlag(flags, "wrong-boot") {
+		return errors.New("--wrong-addr 和 --wrong-boot 仅用于 --sid")
+	}
 	id, err := strconv.ParseInt(raw, 10, 64)
 	if err != nil || id <= 0 || flags.NArg() != 0 {
 		return errors.New("用法: janus-room --room 正整数 --addr 127.0.0.1:端口 --boot ID [--resume]")

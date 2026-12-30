@@ -27,10 +27,19 @@ etcd 使用受信且地址稳定的同一集群。自定义部署要求启动时
 默认不启用公开公告直推，独立 `PushService.Push` 返回 `Unimplemented`，HTTP `POST /push` 永久返回 501。启用时通过 `PANTHEON_GATE_BROADCAST_CALLERS` 配置逗号分隔的唯一规范直连 IPv4 清单（显式空值、空白、重复或非 IPv4 拒绝启动），仅放行匹配直连 TCP 对端 IPv4 的 gRPC 调用，不信任任何转发头。
 
 - 下行封包号已在顶层 `api/api-client` 正式登记并定向生成（保留 `api/client` gitlink、`Packet` 及 `1..6` 模块不变）：`ModuleID_Announcement=7`、`AnnouncementSeq_PublicNotice=1`、`obj=0`、`data_version=0`，`data` 为 `1..1024` 字节合法 UTF-8 纯文本且不含控制字符。
-- 调用方通过单值 gRPC metadata `x-pantheon-color`（`[a-z][a-z0-9-]{0,31}`）与 `x-pantheon-sid`（规范正 `int64`）指定广播范围；Lares 颁发票据 `ServerId=0`，SID 仅作公开公告选服范围。
+- 调用方通过单值 gRPC metadata `x-pantheon-color`（`[a-z][a-z0-9-]{0,31}`）与 `x-pantheon-sid`（规范正 `int64`）指定广播范围；会话 SID 由网关启动授权域及票据校验固定。
 - Janus 仅在 TCP 接入的 `afterConnect`/`afterDisconnect` 登记与按 Worker 引用注销会话，不改动 WS/KCP。单连接入队使用既有 `PushGuarded`，锁等待与队列入队共享有界期限，并与 `Connect` 换代串行，重查换代后绝不向旧连接入队，写前 `BeforeWrite` 再次核对会话有效；排空期间拒绝入队，不承诺实收、不补发。
 - 正常执行完返回 gRPC `OK`，`PushResponse.pushed` 仅在 `queued>0 && failed==0` 时为 `true`，trailer 以单值非负整数返回 `x-pantheon-queued` 与 `x-pantheon-failed`；入队前显式拒绝以单值 `x-pantheon-rejected=1` 配 `PermissionDenied` 或 `InvalidArgument`。
 - 独立包双网关演示入口为 `janus-room --downlink`（纯回环，调用同目录 `roma-broadcast`）。回退顺序：先停止上游直发，再关闭 Janus 接收白名单。
+
+## 网关区服授权域（PANTHEON_SID）
+
+网关在启动时通过 `PANTHEON_SID` 与 `label.color`、`label.zone` 固定实例级授权域，运行期间不可变：
+
+- `PANTHEON_SID` 未设置时默认区服为 `1`（非显式兼容模式）；显式设置（含显式 `"1"`）必须为无符号、无空白、无前导零的正十进制 `int64`，非法值在启动 `config_required` 阶段拒绝且不回显原文。
+- `label.color` 须符合 `[a-z][a-z0-9-]{0,31}`（模板与本地默认 `local`），`label.zone` 须在 `0..2147483647` 内（保留既有省略 `zone` 默认 `0` 的兼容，模板与正式配置使用 `zone: 1`）。
+- 握手认证 `Service.Auth` 在进入准入计数和 `Routes.Authenticated` 之前完成完整校验：票据须成功解密且未过期（`Timeout > 0`），`AccountId > 0`，`Status == ONLINE_STATUS_GATE`，`Color == label.color`，`Location == int32(label.zone)`；正票 `ServerId` 须等于本服 SID 且客户端 `CSHandshake.ServerId` 须为 `0` 或与票一致；旧零票（`ServerId == 0`）仅在 `PANTHEON_SID` 未设置且 `CSHandshake.ServerId` 为 `0` 或 `1` 时放行并映射会话 `SID = 1`，显式 `PANTHEON_SID=1` 或非 `1` 服均拒绝旧零票。校验失败直接返回错误，不登记认证状态、不推进换代计数、不影响同账号既有正常连接。
+- 正式服务通过 `service.NewGatewayServiceFromEnv` 经 Wire 注入实例域；测试与演示入口可通过统一显式严格接口 `service.NewGatewayServiceForDomain(logger, label, gateRT, playerClient, roomClient, gate, sid, color, zone)` 注入正 `sid`、合法 `color` 与正 `zone`（显式严格域，拒绝旧零票）；原有 6 参 `NewGatewayService` 与 `NewTCPService` 保留兼容包装并在域配置非法时 fail-closed。
 
 ## 跨服公会独立域（Room 同宿）
 

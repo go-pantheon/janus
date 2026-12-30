@@ -72,3 +72,14 @@ func TestGuildStartupFlag(t *testing.T) {
 	_, err := service.GuildEnabled()
 	require.Error(t, err)
 }
+
+func TestServerIDStartupFlag(t *testing.T) {
+	t.Setenv(service.ServerIDEnv, "01")
+	_, err := service.ResolveServerIDFromEnv()
+	require.Error(t, err)
+
+	t.Setenv(service.ServerIDEnv, "7")
+	cfg, err := service.ResolveServerIDFromEnv()
+	require.NoError(t, err)
+	require.Equal(t, service.ServerIDConfig{ID: 7, Explicit: true}, cfg)
+}

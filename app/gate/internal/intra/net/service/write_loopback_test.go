@@ -133,7 +133,7 @@ func (s *loopSession) handshake(t *testing.T) {
 	t.Helper()
 	c, err := tokenCipher()
 	require.NoError(t, err)
-	token, err := c.Encrypt(encode(t, &gate.AuthToken{AccountId: 17, Color: "blue", Status: 1, Timeout: time.Now().Add(time.Minute).Unix()}))
+	token, err := c.Encrypt(encode(t, &gate.AuthToken{AccountId: 17, Color: "blue", ServerId: 1, Location: 1, Status: 1, Timeout: time.Now().Add(time.Minute).Unix()}))
 	require.NoError(t, err)
 	private, pub, err := ecdh.GenKeyPair()
 	require.NoError(t, err)
@@ -216,7 +216,11 @@ func testGateway(p *loopPlayer) *Service {
 	for _, check := range []admission.Check{admission.Registration, admission.Player, admission.Room, admission.Publication} {
 		g.Report(check, true)
 	}
-	return NewGatewayService(slog.New(slog.DiscardHandler), &conf.Label{Encrypted: true}, rt, p, nil, g)
+	svc, err := NewGatewayServiceForDomain(slog.New(slog.DiscardHandler), &conf.Label{Encrypted: true}, rt, p, nil, g, 1, "blue", 1)
+	if err != nil {
+		panic(err)
+	}
+	return svc
 }
 
 func TestEncryptedDrainHeartbeat(t *testing.T) {

@@ -1,3 +1,6 @@
+# 服务区服号由环境变量 PANTHEON_SID 在启动时固定：未设置默认 1（仅未设且 CS=0/1 兼容旧零票映射 1）；
+# 显式设置（含显式 1）必须为无符号、无空白、无前导零的正十进制 int64，非法值在启动阶段拒绝。
+# 授权域同时绑定 label.color（[a-z][a-z0-9-]{0,31}，默认 local）与 label.zone（0..2147483647，模板默认 1，与票据 Location 严格一致）。
 label:
   service: "${SERVICE:janus.gate.interface}"
   profile: "${PROFILE:DEV}"

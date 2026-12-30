@@ -32,7 +32,8 @@ func TestTCPDrainLoopback(t *testing.T) {
 	t.Parallel()
 	g := admission.New()
 	rt := &router.RouteTable{RouteTable: routetable.NewMasterRouteTable(nil, "test", routetable.WithTTL(time.Hour))}
-	svc := NewGatewayService(slog.New(slog.DiscardHandler), &conf.Label{}, rt, nil, nil, g)
+	svc, err := NewGatewayServiceForDomain(slog.New(slog.DiscardHandler), &conf.Label{}, rt, nil, nil, g, 1, "blue", 1)
+	require.NoError(t, err)
 	reserved, err := (&net.ListenConfig{}).Listen(t.Context(), "tcp4", "127.0.0.1:0")
 	require.NoError(t, err)
 	addr := reserved.Addr().String()
@@ -45,7 +46,7 @@ func TestTCPDrainLoopback(t *testing.T) {
 	defer func() { require.NoError(t, srv.Stop(ctx)) }()
 	cipher, err := tokenCipher()
 	require.NoError(t, err)
-	token, err := cipher.Encrypt(encode(t, &gate.AuthToken{AccountId: 17, Color: "blue", Status: 1, Timeout: time.Now().Add(time.Minute).Unix()}))
+	token, err := cipher.Encrypt(encode(t, &gate.AuthToken{AccountId: 17, Color: "blue", ServerId: 1, Location: 1, Status: 1, Timeout: time.Now().Add(time.Minute).Unix()}))
 	require.NoError(t, err)
 	dial := func(allowed bool) (net.Conn, xnet.Codec) {
 		t.Helper()
