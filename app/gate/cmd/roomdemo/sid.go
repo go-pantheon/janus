@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/ed25519"
 	"crypto/rand"
+	"crypto/sha256"
 	"crypto/x509/pkix"
 	"encoding/base64"
 	"encoding/json"
@@ -18,6 +19,7 @@ import (
 	"os/signal"
 	"slices"
 	"strconv"
+	"strings"
 	"sync"
 	"syscall"
 	"time"
@@ -25,6 +27,7 @@ import (
 	"github.com/go-pantheon/fabrica-kit/profile"
 	"github.com/go-pantheon/fabrica-kit/xcontext"
 	tcp "github.com/go-pantheon/fabrica-net/tcp/server"
+	"github.com/go-pantheon/fabrica-net/xnet"
 	"github.com/go-pantheon/fabrica-util/security/aes"
 	"github.com/go-pantheon/fabrica-util/security/certificate"
 	"github.com/go-pantheon/fabrica-util/xid"
@@ -594,13 +597,160 @@ func sidIsWrongServerReject(err error) bool {
 	return ok && st.Code() == codes.PermissionDenied && st.Message() == sidWrongServerRejectReason
 }
 
+type sidAuthRejectKind uint8
+
+const (
+	sidAuthRejectNone sidAuthRejectKind = iota
+	sidAuthRejectAccepted
+	sidAuthRejectTokenDecrypt
+	sidAuthRejectTokenSIDMismatch
+	sidAuthRejectClientSIDMismatch
+	sidAuthRejectLegacyZeroSID
+	sidAuthRejectLegacyClientSIDMismatch
+	sidAuthRejectOther
+)
+
+func (k sidAuthRejectKind) String() string {
+	switch k {
+	case sidAuthRejectNone:
+		return "none"
+	case sidAuthRejectAccepted:
+		return "accepted"
+	case sidAuthRejectTokenDecrypt:
+		return "token_decrypt_failed"
+	case sidAuthRejectTokenSIDMismatch:
+		return "token_sid_mismatch"
+	case sidAuthRejectClientSIDMismatch:
+		return "client_sid_mismatch"
+	case sidAuthRejectLegacyZeroSID:
+		return "legacy_zero_sid_forbidden"
+	case sidAuthRejectLegacyClientSIDMismatch:
+		return "legacy_client_sid_mismatch"
+	default:
+		return "other"
+	}
+}
+
+func classifySIDAuthError(err error) sidAuthRejectKind {
+	if err == nil {
+		return sidAuthRejectAccepted
+	}
+	errMsg := err.Error()
+	switch {
+	case strings.Contains(errMsg, "token decrypt failed"):
+		return sidAuthRejectTokenDecrypt
+	case errMsg == "[net.auth] token server id does not match gateway domain":
+		return sidAuthRejectTokenSIDMismatch
+	case errMsg == "[net.auth] client server id does not match token server id":
+		return sidAuthRejectClientSIDMismatch
+	case errMsg == "[net.auth] legacy zero server id ticket is forbidden":
+		return sidAuthRejectLegacyZeroSID
+	case errMsg == "[net.auth] client server id does not match legacy default server":
+		return sidAuthRejectLegacyClientSIDMismatch
+	default:
+		return sidAuthRejectOther
+	}
+}
+
+type sidAuthProbeResult struct {
+	matched bool
+	count   int
+	kind    sidAuthRejectKind
+}
+
+// sidAuthObserver records only the matched flag, hit count, and classified enum
+// for the currently armed serial handshake probe using an ephemeral frame digest.
+// It never stores tickets, keys, raw packets, or raw errors.
+type sidAuthObserver struct {
+	mu         sync.Mutex
+	armed      bool
+	wantDigest [32]byte
+	matched    bool
+	count      int
+	kind       sidAuthRejectKind
+}
+
+func (o *sidAuthObserver) arm(digest [32]byte) error {
+	if o == nil {
+		return errors.New("未配置鉴权旁观器")
+	}
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	if o.armed {
+		return errors.New("鉴权旁观器已存在未结束的串行探针")
+	}
+	o.armed = true
+	o.wantDigest = digest
+	o.matched = false
+	o.count = 0
+	o.kind = sidAuthRejectNone
+	return nil
+}
+
+func (o *sidAuthObserver) observe(in xnet.Pack, err error) {
+	if o == nil {
+		return
+	}
+	digest := sha256.Sum256(in)
+	kind := classifySIDAuthError(err)
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	if !o.armed || digest != o.wantDigest {
+		return
+	}
+	o.matched = true
+	o.count++
+	o.kind = kind
+}
+
+func (o *sidAuthObserver) finish(digest [32]byte) sidAuthProbeResult {
+	if o == nil {
+		return sidAuthProbeResult{}
+	}
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	if !o.armed || o.wantDigest != digest {
+		return sidAuthProbeResult{}
+	}
+	res := sidAuthProbeResult{
+		matched: o.matched,
+		count:   o.count,
+		kind:    o.kind,
+	}
+	o.armed = false
+	o.wantDigest = [32]byte{}
+	o.matched = false
+	o.count = 0
+	o.kind = sidAuthRejectNone
+	return res
+}
+
 func sidStartGateway(
 	ctx context.Context,
 	domain sidDomain,
 	players playerv1.TunnelServiceClient,
 	g *admission.Gate,
+	authObserver *sidAuthObserver,
 ) (*tcp.Server, string, error) {
-	return startGatewayForDomain(
+	if domain.explicit {
+		return startGatewayForDomainWithAuthObserver(
+			ctx,
+			nil,
+			players,
+			new(offlineDirectory),
+			g,
+			false,
+			slog.New(slog.DiscardHandler),
+			domain.id,
+			sidExpectedColor,
+			uint32(sidExpectedZone),
+			authObserver,
+		)
+	}
+	if domain.id != sidDefaultID {
+		return nil, "", fmt.Errorf("未显式配置 %s 时仅允许默认域 %d，收到 %d", sidEnvName, sidDefaultID, domain.id)
+	}
+	return startEnvGatewayWithAuthObserver(
 		ctx,
 		nil,
 		players,
@@ -608,9 +758,10 @@ func sidStartGateway(
 		g,
 		false,
 		slog.New(slog.DiscardHandler),
-		domain.id,
 		sidExpectedColor,
 		uint32(sidExpectedZone),
+		domain.id,
+		authObserver,
 	)
 }
 
@@ -688,7 +839,8 @@ func sidRunWithCredentials(
 	}
 	defer func() { err = errors.Join(err, wrongCC.Close()) }()
 
-	goodSrv, goodAddr, err := sidStartGateway(ctx, domain, goodObs, goodGate)
+	goodAuthObs := new(sidAuthObserver)
+	goodSrv, goodAddr, err := sidStartGateway(ctx, domain, goodObs, goodGate, goodAuthObs)
 	if err != nil {
 		return err
 	}
@@ -699,7 +851,8 @@ func sidRunWithCredentials(
 		}
 	}()
 
-	wrongSrv, wrongAddr, err := sidStartGateway(ctx, domain, wrongObs, wrongGate)
+	wrongAuthObs := new(sidAuthObserver)
+	wrongSrv, wrongAddr, err := sidStartGateway(ctx, domain, wrongObs, wrongGate, wrongAuthObs)
 	if err != nil {
 		return err
 	}
@@ -710,7 +863,7 @@ func sidRunWithCredentials(
 		}
 	}()
 
-	if err := sidVerifyScenario(ctx, goodAddr, wrongAddr, goodObs, wrongObs, domain, input, creds); err != nil {
+	if err := sidVerifyScenario(ctx, goodAddr, wrongAddr, goodAuthObs, goodObs, wrongObs, domain, input, creds); err != nil {
 		return err
 	}
 	goodStopped = true
@@ -728,6 +881,7 @@ func sidRunWithCredentials(
 func sidVerifyScenario(
 	ctx context.Context,
 	goodAddr, wrongAddr string,
+	goodAuthObs *sidAuthObserver,
 	goodObs, wrongObs *sidObservedPlayer,
 	domain sidDomain,
 	input *sidInput,
@@ -749,7 +903,7 @@ func sidVerifyScenario(
 		return fmt.Errorf("首次心跳失败: %w", err)
 	}
 
-	if err := sidVerifyAuthRejections(ctx, goodAddr, domain, input, creds); err != nil {
+	if err := sidVerifyAuthRejections(ctx, goodAddr, goodAuthObs, domain, input, creds); err != nil {
 		return err
 	}
 	if err := sidVerifyWrongServer(ctx, wrongAddr, wrongObs, domain, input, creds); err != nil {
@@ -796,6 +950,7 @@ func sidVerifyScenario(
 func sidVerifyAuthRejections(
 	ctx context.Context,
 	goodAddr string,
+	authObs *sidAuthObserver,
 	domain sidDomain,
 	input *sidInput,
 	creds *sidCredentials,
@@ -804,12 +959,12 @@ func sidVerifyAuthRejections(
 	if err != nil {
 		return err
 	}
-	if err := sidExpectAuthRejected(ctx, goodAddr, input.uid, 0, tampered, creds, "篡改票据"); err != nil {
+	if err := sidExpectAuthRejected(ctx, goodAddr, authObs, input.uid, 0, tampered, creds, sidAuthRejectTokenDecrypt, "篡改票据"); err != nil {
 		return err
 	}
 
 	wrongSID := sidAlternateID(domain.id)
-	if err := sidExpectAuthRejected(ctx, goodAddr, input.uid, wrongSID, input.loginToken, creds, "错客户端 SID"); err != nil {
+	if err := sidExpectAuthRejected(ctx, goodAddr, authObs, input.uid, wrongSID, input.loginToken, creds, sidAuthRejectClientSIDMismatch, "错客户端 SID"); err != nil {
 		return err
 	}
 
@@ -817,10 +972,10 @@ func sidVerifyAuthRejections(
 	if err != nil {
 		return err
 	}
-	if err := sidExpectAuthRejected(ctx, goodAddr, input.uid, 0, wrongTicket, creds, "错服票据 CS=0"); err != nil {
+	if err := sidExpectAuthRejected(ctx, goodAddr, authObs, input.uid, 0, wrongTicket, creds, sidAuthRejectTokenSIDMismatch, "错服票据 CS=0"); err != nil {
 		return err
 	}
-	if err := sidExpectAuthRejected(ctx, goodAddr, input.uid, wrongSID, wrongTicket, creds, "错服票据 CS=错服"); err != nil {
+	if err := sidExpectAuthRejected(ctx, goodAddr, authObs, input.uid, wrongSID, wrongTicket, creds, sidAuthRejectTokenSIDMismatch, "错服票据 CS=错服"); err != nil {
 		return err
 	}
 
@@ -829,14 +984,14 @@ func sidVerifyAuthRejections(
 		return err
 	}
 	if domain.explicit || domain.id != sidDefaultID {
-		if err := sidExpectAuthRejected(ctx, goodAddr, input.uid, 0, zeroTicket, creds, "旧零票 CS=0"); err != nil {
+		if err := sidExpectAuthRejected(ctx, goodAddr, authObs, input.uid, 0, zeroTicket, creds, sidAuthRejectLegacyZeroSID, "旧零票 CS=0"); err != nil {
 			return err
 		}
-		if err := sidExpectAuthRejected(ctx, goodAddr, input.uid, domain.id, zeroTicket, creds, "旧零票 CS=本服"); err != nil {
+		if err := sidExpectAuthRejected(ctx, goodAddr, authObs, input.uid, domain.id, zeroTicket, creds, sidAuthRejectLegacyZeroSID, "旧零票 CS=本服"); err != nil {
 			return err
 		}
 	} else {
-		if err := sidExpectAuthRejected(ctx, goodAddr, input.uid, wrongSID, zeroTicket, creds, "旧零票错客户端 SID"); err != nil {
+		if err := sidExpectAuthRejected(ctx, goodAddr, authObs, input.uid, wrongSID, zeroTicket, creds, sidAuthRejectLegacyClientSIDMismatch, "旧零票错客户端 SID"); err != nil {
 			return err
 		}
 	}
@@ -846,20 +1001,84 @@ func sidVerifyAuthRejections(
 func sidExpectAuthRejected(
 	ctx context.Context,
 	addr string,
+	authObs *sidAuthObserver,
 	uid, csSID int64,
 	ticket string,
 	creds *sidCredentials,
+	wantKind sidAuthRejectKind,
 	label string,
 ) error {
-	dialCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	return sidExpectAuthRejectedWithTimeout(ctx, addr, authObs, uid, csSID, ticket, creds, wantKind, label, 3*time.Second)
+}
+
+func sidExpectAuthRejectedWithTimeout(
+	ctx context.Context,
+	addr string,
+	authObs *sidAuthObserver,
+	uid, csSID int64,
+	ticket string,
+	creds *sidCredentials,
+	wantKind sidAuthRejectKind,
+	label string,
+	timeout time.Duration,
+) error {
+	if authObs == nil {
+		return fmt.Errorf("%s 缺少网关鉴权旁观器", label)
+	}
+	if wantKind == sidAuthRejectNone || wantKind == sidAuthRejectAccepted || wantKind == sidAuthRejectOther {
+		return fmt.Errorf("%s 预期拒绝类别无效: %s", label, wantKind)
+	}
+	if err := ctx.Err(); err != nil {
+		return fmt.Errorf("%s 握手检验被取消: %w", label, err)
+	}
+	dialCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
-	_, cleanup, err := dialRoomClientWithSID(dialCtx, addr, uid, csSID, 0, ticket, creds.clientKey, creds.serverKey)
+
+	var (
+		armed       bool
+		probeDigest [32]byte
+	)
+	defer func() {
+		if armed {
+			_ = authObs.finish(probeDigest)
+		}
+	}()
+
+	_, cleanup, err := dialRoomClientWithSIDHook(dialCtx, addr, uid, csSID, 0, ticket, creds.clientKey, creds.serverKey, func(wire []byte) error {
+		digest := sha256.Sum256(wire)
+		if armErr := authObs.arm(digest); armErr != nil {
+			return armErr
+		}
+		probeDigest = digest
+		armed = true
+		return nil
+	})
 	if err == nil {
 		cleanup()
 		return fmt.Errorf("%s 预期握手被拒绝，实际成功", label)
 	}
 	if ctx.Err() != nil {
 		return fmt.Errorf("%s 握手检验被取消: %w", label, ctx.Err())
+	}
+	if dialCtx.Err() != nil {
+		return fmt.Errorf("%s 握手超时或被取消: %w", label, dialCtx.Err())
+	}
+	if !armed {
+		return fmt.Errorf("%s 未进入正式鉴权阶段（拨号或初始化失败）: %w", label, err)
+	}
+	res := authObs.finish(probeDigest)
+	armed = false
+	if !res.matched {
+		return fmt.Errorf("%s 未观测到匹配的正式 Auth 拒绝（客户端错误=%w）", label, err)
+	}
+	if res.count != 1 {
+		return fmt.Errorf("%s 观测到异常次数 %d 次正式 Auth 判定", label, res.count)
+	}
+	if res.kind == sidAuthRejectAccepted {
+		return fmt.Errorf("%s 正式 Auth 已放行，不允许将客户端后续失败视为错票拒绝", label)
+	}
+	if res.kind != wantKind {
+		return fmt.Errorf("%s 正式 Auth 拒绝类别不符: 期望 %s，实际 %s", label, wantKind, res.kind)
 	}
 	return nil
 }

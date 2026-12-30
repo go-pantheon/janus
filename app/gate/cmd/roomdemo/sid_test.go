@@ -3,6 +3,9 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/ed25519"
+	"crypto/rand"
+	"crypto/sha256"
 	"fmt"
 	"io"
 	"log/slog"
@@ -234,9 +237,11 @@ func TestSIDStartGatewayRejectsInvalidDomain(t *testing.T) {
 	defer cancel()
 	g, withdraw := probe.NewLoopbackGate("p7", "", time.Now().Add(5*time.Second))
 	defer withdraw()
-	_, _, err := sidStartGateway(ctx, sidDomain{id: 0, explicit: true}, nil, g)
+	_, _, err := sidStartGateway(ctx, sidDomain{id: 0, explicit: true}, nil, g, new(sidAuthObserver))
 	require.Error(t, err)
-	_, _, err = sidStartGateway(ctx, sidDomain{id: -1, explicit: true}, nil, g)
+	_, _, err = sidStartGateway(ctx, sidDomain{id: -1, explicit: true}, nil, g, new(sidAuthObserver))
+	require.Error(t, err)
+	_, _, err = sidStartGateway(ctx, sidDomain{id: 7, explicit: false}, nil, g, new(sidAuthObserver))
 	require.Error(t, err)
 }
 
@@ -409,11 +414,12 @@ func sidTestStartRealGateway(
 	domain sidDomain,
 	players playerv1.TunnelServiceClient,
 	g *admission.Gate,
-) (string, func()) {
+) (string, *sidAuthObserver, func()) {
 	t.Helper()
-	srv, addr, err := sidStartGateway(ctx, domain, players, g)
+	authObs := new(sidAuthObserver)
+	srv, addr, err := sidStartGateway(ctx, domain, players, g, authObs)
 	require.NoError(t, err)
-	return addr, func() {
+	return addr, authObs, func() {
 		require.NoError(t, sidStopGateway(srv))
 	}
 }
@@ -503,12 +509,12 @@ func TestSIDScenarioFullEnforcementAndNegatives(t *testing.T) {
 		require.NoError(t, err)
 		defer func() { require.NoError(t, wrongCC.Close()) }()
 
-		goodAddr, stopGoodGW := sidTestStartRealGateway(t, ctx, domain, goodObs, goodGate)
+		goodAddr, goodAuthObs, stopGoodGW := sidTestStartRealGateway(t, ctx, domain, goodObs, goodGate)
 		defer stopGoodGW()
-		wrongAddr, stopWrongGW := sidTestStartRealGateway(t, ctx, domain, wrongObs, wrongGate)
+		wrongAddr, _, stopWrongGW := sidTestStartRealGateway(t, ctx, domain, wrongObs, wrongGate)
 		defer stopWrongGW()
 
-		require.NoError(t, sidVerifyScenario(ctx, goodAddr, wrongAddr, goodObs, wrongObs, domain, input, creds))
+		require.NoError(t, sidVerifyScenario(ctx, goodAddr, wrongAddr, goodAuthObs, goodObs, wrongObs, domain, input, creds))
 		goodActs, _, goodName := goodBackend.snapshot()
 		wrongActs, wrongWrites, _ := wrongBackend.snapshot()
 		require.Equal(t, 2, goodActs)
@@ -531,7 +537,7 @@ func TestSIDScenarioFullEnforcementAndNegatives(t *testing.T) {
 		require.NoError(t, err)
 		defer func() { require.NoError(t, wrongCC.Close()) }()
 
-		wrongAddr, stopWrongGW := sidTestStartRealGateway(t, ctx, domain, wrongObs, wrongGate)
+		wrongAddr, _, stopWrongGW := sidTestStartRealGateway(t, ctx, domain, wrongObs, wrongGate)
 		defer stopWrongGW()
 
 		require.ErrorContains(t, sidVerifyWrongServer(ctx, wrongAddr, wrongObs, domain, input, creds), "预期拒绝登录")
@@ -551,7 +557,7 @@ func TestSIDScenarioFullEnforcementAndNegatives(t *testing.T) {
 		require.NoError(t, err)
 		defer func() { require.NoError(t, wrongCC.Close()) }()
 
-		wrongAddr, stopWrongGW := sidTestStartRealGateway(t, ctx, domain, wrongObs, wrongGate)
+		wrongAddr, _, stopWrongGW := sidTestStartRealGateway(t, ctx, domain, wrongObs, wrongGate)
 		defer stopWrongGW()
 
 		require.ErrorContains(t, sidVerifyWrongServer(ctx, wrongAddr, wrongObs, domain, input, creds), "未证明下游显式拒绝")
@@ -583,7 +589,7 @@ func TestSIDScenarioFullEnforcementAndNegatives(t *testing.T) {
 			require.NoError(t, err)
 			defer func() { require.NoError(t, wrongCC.Close()) }()
 
-			wrongAddr, stopWrongGW := sidTestStartRealGateway(t, ctx, domain, wrongObs, wrongGate)
+			wrongAddr, _, stopWrongGW := sidTestStartRealGateway(t, ctx, domain, wrongObs, wrongGate)
 			defer stopWrongGW()
 
 			require.ErrorContains(t, sidVerifyWrongServer(ctx, wrongAddr, wrongObs, domain, input, creds), "未证明下游显式拒绝")
@@ -613,12 +619,12 @@ func TestSIDScenarioFullEnforcementAndNegatives(t *testing.T) {
 		require.NoError(t, err)
 		defer func() { require.NoError(t, wrongCC.Close()) }()
 
-		goodAddr, stopGoodGW := sidTestStartRealGateway(t, ctx, domain, goodObs, goodGate)
+		goodAddr, goodAuthObs, stopGoodGW := sidTestStartRealGateway(t, ctx, domain, goodObs, goodGate)
 		defer stopGoodGW()
-		wrongAddr, stopWrongGW := sidTestStartRealGateway(t, ctx, domain, wrongObs, wrongGate)
+		wrongAddr, _, stopWrongGW := sidTestStartRealGateway(t, ctx, domain, wrongObs, wrongGate)
 		defer stopWrongGW()
 
-		require.ErrorContains(t, sidVerifyScenario(ctx, goodAddr, wrongAddr, goodObs, wrongObs, domain, input, creds), "重连重读昵称")
+		require.ErrorContains(t, sidVerifyScenario(ctx, goodAddr, wrongAddr, goodAuthObs, goodObs, wrongObs, domain, input, creds), "重连重读昵称")
 	})
 
 	t.Run("same_activation_id_fails", func(t *testing.T) {
@@ -644,12 +650,12 @@ func TestSIDScenarioFullEnforcementAndNegatives(t *testing.T) {
 		require.NoError(t, err)
 		defer func() { require.NoError(t, wrongCC.Close()) }()
 
-		goodAddr, stopGoodGW := sidTestStartRealGateway(t, ctx, domain, goodObs, goodGate)
+		goodAddr, goodAuthObs, stopGoodGW := sidTestStartRealGateway(t, ctx, domain, goodObs, goodGate)
 		defer stopGoodGW()
-		wrongAddr, stopWrongGW := sidTestStartRealGateway(t, ctx, domain, wrongObs, wrongGate)
+		wrongAddr, _, stopWrongGW := sidTestStartRealGateway(t, ctx, domain, wrongObs, wrongGate)
 		defer stopWrongGW()
 
-		require.ErrorContains(t, sidVerifyScenario(ctx, goodAddr, wrongAddr, goodObs, wrongObs, domain, input, creds), "相同 activation_id")
+		require.ErrorContains(t, sidVerifyScenario(ctx, goodAddr, wrongAddr, goodAuthObs, goodObs, wrongObs, domain, input, creds), "相同 activation_id")
 	})
 
 	t.Run("verifier_detects_accepted_bad_auth", func(t *testing.T) {
@@ -667,9 +673,148 @@ func TestSIDScenarioFullEnforcementAndNegatives(t *testing.T) {
 		defer func() { require.NoError(t, goodCC.Close()) }()
 
 		// A valid token with CS=0 succeeds; sidExpectAuthRejected MUST fail when handshake succeeds.
-		goodAddr, stopGoodGW := sidTestStartRealGateway(t, ctx, domain, goodObs, goodGate)
+		goodAddr, goodAuthObs, stopGoodGW := sidTestStartRealGateway(t, ctx, domain, goodObs, goodGate)
 		defer stopGoodGW()
-		require.ErrorContains(t, sidExpectAuthRejected(ctx, goodAddr, input.uid, 0, input.loginToken, creds, "放行检测"), "预期握手被拒绝")
+		require.ErrorContains(t, sidExpectAuthRejected(ctx, goodAddr, goodAuthObs, input.uid, 0, input.loginToken, creds, sidAuthRejectTokenSIDMismatch, "放行检测"), "预期握手被拒绝")
+	})
+
+	t.Run("auth_observer_rejects_false_positives", func(t *testing.T) {
+		t.Setenv(sidEnvName, "7")
+		tampered, err := sidTamperTicket(input.loginToken)
+		require.NoError(t, err)
+		wrongColorTok, err := creds.issueTicket(input.uid, 7, "green")
+		require.NoError(t, err)
+
+		checkNoLeak := func(checkErr error) {
+			require.Error(t, checkErr)
+			require.NotContains(t, checkErr.Error(), sidTestHexKey)
+			require.NotContains(t, checkErr.Error(), input.loginToken)
+			require.NotContains(t, checkErr.Error(), tampered)
+		}
+
+		// 1. Dial refused (closed port) must not pass.
+		closedProbe, err := (&net.ListenConfig{}).Listen(t.Context(), "tcp4", "127.0.0.1:0")
+		require.NoError(t, err)
+		closedAddr := closedProbe.Addr().String()
+		require.NoError(t, closedProbe.Close())
+		dialErr := sidExpectAuthRejected(t.Context(), closedAddr, new(sidAuthObserver), input.uid, 0, tampered, creds, sidAuthRejectTokenDecrypt, "拨号失败")
+		checkNoLeak(dialErr)
+		require.ErrorContains(t, dialErr, "未进入正式鉴权阶段")
+
+		// 2. Handshake timeout (accept then stall silently) must not pass.
+		stallLis, err := (&net.ListenConfig{}).Listen(t.Context(), "tcp4", "127.0.0.1:0")
+		require.NoError(t, err)
+		stallDone := make(chan struct{})
+		go func() {
+			defer close(stallDone)
+			conn, aErr := stallLis.Accept()
+			if aErr == nil {
+				defer func() { _ = conn.Close() }()
+				_, _ = io.Copy(io.Discard, conn)
+			}
+		}()
+		defer func() {
+			_ = stallLis.Close()
+			<-stallDone
+		}()
+		stallErr := sidExpectAuthRejectedWithTimeout(t.Context(), stallLis.Addr().String(), new(sidAuthObserver), input.uid, 0, tampered, creds, sidAuthRejectTokenDecrypt, "握手挂起", 150*time.Millisecond)
+		checkNoLeak(stallErr)
+		require.ErrorIs(t, stallErr, context.DeadlineExceeded)
+
+		// 3. Premature TCP disconnect without calling formal Service.Auth must not pass.
+		eofLis, err := (&net.ListenConfig{}).Listen(t.Context(), "tcp4", "127.0.0.1:0")
+		require.NoError(t, err)
+		eofDone := make(chan struct{})
+		go func() {
+			defer close(eofDone)
+			for {
+				conn, aErr := eofLis.Accept()
+				if aErr != nil {
+					return
+				}
+				_ = conn.Close()
+			}
+		}()
+		defer func() {
+			_ = eofLis.Close()
+			<-eofDone
+		}()
+		eofErr := sidExpectAuthRejected(t.Context(), eofLis.Addr().String(), new(sidAuthObserver), input.uid, 0, tampered, creds, sidAuthRejectTokenDecrypt, "提前断连")
+		checkNoLeak(eofErr)
+		require.ErrorContains(t, eofErr, "未观测到匹配的正式 Auth 拒绝")
+
+		// 4. Canceled context must not pass.
+		canceledCtx, cancelNow := context.WithCancel(t.Context())
+		cancelNow()
+		cancelErr := sidExpectAuthRejected(canceledCtx, eofLis.Addr().String(), new(sidAuthObserver), input.uid, 0, tampered, creds, sidAuthRejectTokenDecrypt, "上下文取消")
+		checkNoLeak(cancelErr)
+		require.ErrorIs(t, cancelErr, context.Canceled)
+
+		// Start real gateway instances for formal-auth negative checks.
+		goodBackend := &sidTestPlayerServer{wantSID: 7, boot: "p7-obs"}
+		goodSvc, stopGoodRPC := sidTestStartPlayerGRPC(t, goodBackend)
+		defer stopGoodRPC()
+
+		ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+		defer cancel()
+		goodGate, withdrawGood := probe.NewLoopbackGate(goodSvc.boot, "", time.Now().Add(10*time.Second))
+		defer withdrawGood()
+		goodCC, goodObs, err := sidDialPlayer(ctx, goodSvc, goodGate, "good")
+		require.NoError(t, err)
+		defer func() { require.NoError(t, goodCC.Close()) }()
+
+		goodAddr, goodAuthObs, stopGoodGW := sidTestStartRealGateway(t, ctx, domain, goodObs, goodGate)
+		defer stopGoodGW()
+
+		// 5. Unexpected formal auth rejection kind (tampered != TokenSIDMismatch; wrong color -> other) must not pass.
+		wrongKindErr := sidExpectAuthRejected(ctx, goodAddr, goodAuthObs, input.uid, 0, tampered, creds, sidAuthRejectTokenSIDMismatch, "错因拒绝")
+		checkNoLeak(wrongKindErr)
+		require.ErrorContains(t, wrongKindErr, "拒绝类别不符")
+
+		wrongColorErr := sidExpectAuthRejected(ctx, goodAddr, goodAuthObs, input.uid, 0, wrongColorTok, creds, sidAuthRejectTokenSIDMismatch, "错色非预期拒绝")
+		checkNoLeak(wrongColorErr)
+		require.ErrorContains(t, wrongColorErr, "拒绝类别不符")
+
+		// 6. Cross-instance observer isolation: armed observer belongs to another gateway instance.
+		otherAddr, otherAuthObs, stopOtherGW := sidTestStartRealGateway(t, ctx, domain, goodObs, goodGate)
+		defer stopOtherGW()
+		crossErr := sidExpectAuthRejected(ctx, otherAddr, goodAuthObs, input.uid, 0, tampered, creds, sidAuthRejectTokenDecrypt, "跨实例旁观器")
+		checkNoLeak(crossErr)
+		require.ErrorContains(t, crossErr, "未观测到匹配的正式 Auth 拒绝")
+
+		// 7. Stale/late event from previous round must not satisfy a subsequent probe.
+		require.NoError(t, sidExpectAuthRejected(ctx, goodAddr, goodAuthObs, input.uid, 0, tampered, creds, sidAuthRejectTokenDecrypt, "前序有效拒绝"))
+		staleErr := sidExpectAuthRejected(ctx, eofLis.Addr().String(), goodAuthObs, input.uid, 0, tampered, creds, sidAuthRejectTokenDecrypt, "旧事件不可复用")
+		checkNoLeak(staleErr)
+		require.ErrorContains(t, staleErr, "未观测到匹配的正式 Auth 拒绝")
+
+		// 8. Formal Service.Auth accepts, but client handshake fails (wrong serverKey) -> MUST NOT pass.
+		wrongSvrPub, _, err := ed25519.GenerateKey(rand.Reader)
+		require.NoError(t, err)
+		badClientCreds := &sidCredentials{
+			clientKey: creds.clientKey,
+			serverKey: wrongSvrPub,
+			cipher:    creds.cipher,
+		}
+		acceptClientFailErr := sidExpectAuthRejected(ctx, goodAddr, goodAuthObs, input.uid, 0, input.loginToken, badClientCreds, sidAuthRejectTokenSIDMismatch, "正式放行但客户端失败")
+		checkNoLeak(acceptClientFailErr)
+		require.ErrorContains(t, acceptClientFailErr, "正式 Auth 已放行")
+
+		// 9. Admission closed (gate withdrawn -> admission.ErrClosed -> other) must not pass.
+		withdrawGood()
+		closedGateErr := sidExpectAuthRejected(ctx, otherAddr, otherAuthObs, input.uid, 0, tampered, creds, sidAuthRejectTokenDecrypt, "准入关闭")
+		checkNoLeak(closedGateErr)
+		require.ErrorContains(t, closedGateErr, "拒绝类别不符")
+
+		// 10. Serial observer rejects concurrent arm and ignores late mismatched digest.
+		obs := new(sidAuthObserver)
+		d1 := sha256.Sum256([]byte("frame-1"))
+		require.NoError(t, obs.arm(d1))
+		require.Error(t, obs.arm(sha256.Sum256([]byte("frame-2"))))
+		obs.observe([]byte("stale-frame"), status.Error(codes.PermissionDenied, "irrelevant"))
+		res := obs.finish(d1)
+		require.False(t, res.matched)
+		require.Zero(t, res.count)
 	})
 }
 
@@ -709,10 +854,23 @@ func TestSIDDefaultDomainLegacyZeroTicketRules(t *testing.T) {
 	require.NoError(t, err)
 	defer func() { require.NoError(t, goodCC.Close()) }()
 
-	goodAddr, stopGoodGW := sidTestStartRealGateway(t, ctx, domain, goodObs, goodGate)
+	goodAddr, goodAuthObs, stopGoodGW := sidTestStartRealGateway(t, ctx, domain, goodObs, goodGate)
 	defer stopGoodGW()
 
-	require.NoError(t, sidVerifyAuthRejections(ctx, goodAddr, domain, input, creds))
+	// Unset PANTHEON_SID uses service.NewGatewayServiceFromEnv: legacy zero-SID ticket
+	// succeeds for CS=0 and CS=1 over real encrypted TCP, and fails with legacy-client-SID mismatch for CS=2.
+	zeroTicket, err := creds.issueTicket(sidExpectedUID, 0, sidExpectedColor)
+	require.NoError(t, err)
+	for _, csSID := range []int64{0, 1} {
+		client, closeClient, dialErr := dialRoomClientWithSID(ctx, goodAddr, sidExpectedUID, csSID, 0, zeroTicket, creds.clientKey, creds.serverKey)
+		require.NoError(t, dialErr, "default domain zero ticket csSID=%d", csSID)
+		require.NoError(t, client.heartbeat(ctx, 0, msg.SCHeartbeat_Succeeded))
+		closeClient()
+	}
+
+	require.NoError(t, sidVerifyAuthRejections(ctx, goodAddr, goodAuthObs, domain, input, creds))
+	// Confirm default domain rejects CS=2 with legacy_client_sid_mismatch, NOT strict legacy_zero_sid_forbidden.
+	require.ErrorContains(t, sidExpectAuthRejected(ctx, goodAddr, goodAuthObs, sidExpectedUID, 2, zeroTicket, creds, sidAuthRejectLegacyZeroSID, "默认域原因区分"), "拒绝类别不符")
 }
 
 func TestSIDInitCredentialsSubprocess(t *testing.T) {
@@ -1002,16 +1160,21 @@ func TestSIDRealServiceAuthEnforcement(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, int64(7), ss.SID())
 
+	tampered7, err := sidTamperTicket(tok7)
+	require.NoError(t, err)
+	_, err = authCall(svc7, 0, tampered7)
+	require.Equal(t, sidAuthRejectTokenDecrypt, classifySIDAuthError(err))
+
 	_, err = authCall(svc7, 1, tok7)
-	require.Error(t, err)
+	require.Equal(t, sidAuthRejectClientSIDMismatch, classifySIDAuthError(err))
 	_, err = authCall(svc7, 0, tok1)
-	require.Error(t, err)
+	require.Equal(t, sidAuthRejectTokenSIDMismatch, classifySIDAuthError(err))
 	_, err = authCall(svc7, 0, tok0)
-	require.Error(t, err)
+	require.Equal(t, sidAuthRejectLegacyZeroSID, classifySIDAuthError(err))
 	_, err = authCall(svc7, 7, tok0)
-	require.Error(t, err)
+	require.Equal(t, sidAuthRejectLegacyZeroSID, classifySIDAuthError(err))
 	_, err = authCall(svc7, 0, tokGreen)
-	require.Error(t, err)
+	require.Equal(t, sidAuthRejectOther, classifySIDAuthError(err))
 
 	// Unset PANTHEON_SID defaults to non-explicit 1: legacy zero ticket allowed only for CS=0/1 -> SID=1.
 	require.NoError(t, os.Unsetenv(sidEnvName))
@@ -1019,22 +1182,68 @@ func TestSIDRealServiceAuthEnforcement(t *testing.T) {
 	require.NoError(t, err)
 	ss, err = authCall(svcDefault, 0, tok0)
 	require.NoError(t, err)
+	require.Equal(t, sidAuthRejectAccepted, classifySIDAuthError(err))
 	require.Equal(t, int64(1), ss.SID())
 	ss, err = authCall(svcDefault, 1, tok0)
 	require.NoError(t, err)
 	require.Equal(t, int64(1), ss.SID())
 	_, err = authCall(svcDefault, 2, tok0)
-	require.Error(t, err)
+	require.Equal(t, sidAuthRejectLegacyClientSIDMismatch, classifySIDAuthError(err))
 
 	// Explicit PANTHEON_SID=1 forbids legacy zero tickets.
 	t.Setenv(sidEnvName, "1")
 	svcExplicit1, err := service.NewGatewayServiceFromEnv(logger, &conf.Label{Color: sidExpectedColor, Zone: uint32(sidExpectedZone), Encrypted: true}, rt, nil, nil, g)
 	require.NoError(t, err)
 	_, err = authCall(svcExplicit1, 0, tok0)
-	require.Error(t, err)
+	require.Equal(t, sidAuthRejectLegacyZeroSID, classifySIDAuthError(err))
 	_, err = authCall(svcExplicit1, 1, tok0)
-	require.Error(t, err)
+	require.Equal(t, sidAuthRejectLegacyZeroSID, classifySIDAuthError(err))
 	ss, err = authCall(svcExplicit1, 0, tok1)
 	require.NoError(t, err)
 	require.Equal(t, int64(1), ss.SID())
+
+	// Verify demoGateway.Auth forwards formal Service.Auth verbatim and feeds sidAuthObserver
+	// with exact frame digest correlation, cross-instance isolation, and no stale reuse.
+	obs1 := new(sidAuthObserver)
+	obs2 := new(sidAuthObserver)
+	gw1 := demoGateway{Service: svc7, player: true, authObserver: obs1}
+	gw2 := demoGateway{Service: svc7, player: true, authObserver: obs2}
+
+	packOK, err := buildSignedHandshakePack(0, tok7, creds.clientKey)
+	require.NoError(t, err)
+	dOK := sha256.Sum256(packOK)
+	require.NoError(t, obs1.arm(dOK))
+	out1, ss1, err := gw1.Auth(t.Context(), packOK)
+	require.NoError(t, err)
+	require.NotEmpty(t, out1)
+	require.Equal(t, int64(7), ss1.SID())
+	resOK := obs1.finish(dOK)
+	require.True(t, resOK.matched)
+	require.Equal(t, 1, resOK.count)
+	require.Equal(t, sidAuthRejectAccepted, resOK.kind)
+
+	packBad, err := buildSignedHandshakePack(0, tok1, creds.clientKey)
+	require.NoError(t, err)
+	dBad := sha256.Sum256(packBad)
+	require.NoError(t, obs1.arm(dBad))
+	// Event on a different gateway/observer instance or different frame digest must not satisfy obs1.
+	_, _, _ = gw2.Auth(t.Context(), packBad)
+	_, _, _ = gw1.Auth(t.Context(), packOK)
+	resCross := obs1.finish(dBad)
+	require.False(t, resCross.matched)
+	require.Zero(t, resCross.count)
+
+	require.NoError(t, obs1.arm(dBad))
+	_, _, err = gw1.Auth(t.Context(), packBad)
+	require.Error(t, err)
+	resBad := obs1.finish(dBad)
+	require.True(t, resBad.matched)
+	require.Equal(t, 1, resBad.count)
+	require.Equal(t, sidAuthRejectTokenSIDMismatch, resBad.kind)
+
+	// Withdrawn admission gate yields admission.ErrClosed -> classified as Other.
+	withdraw()
+	_, err = authCall(svc7, 0, tok7)
+	require.ErrorIs(t, err, admission.ErrClosed)
+	require.Equal(t, sidAuthRejectOther, classifySIDAuthError(err))
 }

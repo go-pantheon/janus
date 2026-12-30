@@ -30,6 +30,10 @@ func dialRoomClient(ctx context.Context, addr string, uid, roomID int64, ticket 
 }
 
 func dialRoomClientWithSID(ctx context.Context, addr string, uid, sid, roomID int64, ticket string, clientKey ed25519.PrivateKey, serverKey ed25519.PublicKey) (*roomClient, func(), error) {
+	return dialRoomClientWithSIDHook(ctx, addr, uid, sid, roomID, ticket, clientKey, serverKey, nil)
+}
+
+func dialRoomClientWithSIDHook(ctx context.Context, addr string, uid, sid, roomID int64, ticket string, clientKey ed25519.PrivateKey, serverKey ed25519.PublicKey, beforeHandshakeSend func([]byte) error) (*roomClient, func(), error) {
 	endpoint, err := netip.ParseAddrPort(addr)
 	if err != nil || endpoint.Addr() != netip.AddrFrom4([4]byte{127, 0, 0, 1}) || endpoint.Port() == 0 {
 		return nil, nil, errors.New("网关必须使用 127.0.0.1 回环地址和非零端口")
@@ -46,7 +50,7 @@ func dialRoomClientWithSID(ctx context.Context, addr string, uid, sid, roomID in
 		}
 	}
 	c := &roomClient{uid: uid, roomID: roomID, codec: frame.New(conn), cipher: xnet.NewUnCryptor()}
-	if err := handshakeWithSID(ctx, c, sid, ticket, clientKey, serverKey); err != nil {
+	if err := handshakeWithSIDHook(ctx, c, sid, ticket, clientKey, serverKey, beforeHandshakeSend); err != nil {
 		cleanup()
 		return nil, nil, err
 	}
@@ -62,12 +66,16 @@ func (c *roomClient) call(ctx context.Context, op seq.RoomSeq, in, out proto.Mes
 	return nil
 }
 
-func (c *roomClient) exchange(ctx context.Context, q *pkt.Packet, target int64, in, out proto.Message) error {
-	return c.exchangeWithPush(ctx, q, target, in, out, 0)
+func (c *roomClient) exchangeWithHook(ctx context.Context, q *pkt.Packet, target int64, in, out proto.Message, beforeSend func([]byte) error) error {
+	return c.exchangeWithPushAndHook(ctx, q, target, in, out, 0, beforeSend)
 }
 
 func (c *roomClient) exchangeWithPush(ctx context.Context, q *pkt.Packet, target int64, in, out proto.Message, remaining int) error {
-	if err := c.sendPacket(ctx, q, in); err != nil {
+	return c.exchangeWithPushAndHook(ctx, q, target, in, out, remaining, nil)
+}
+
+func (c *roomClient) exchangeWithPushAndHook(ctx context.Context, q *pkt.Packet, target int64, in, out proto.Message, remaining int, beforeSend func([]byte) error) error {
+	if err := c.sendPacketWithHook(ctx, q, in, beforeSend); err != nil {
 		return err
 	}
 	for {
@@ -93,6 +101,10 @@ func (c *roomClient) exchangeWithPush(ctx context.Context, q *pkt.Packet, target
 }
 
 func (c *roomClient) sendPacket(ctx context.Context, q *pkt.Packet, in proto.Message) error {
+	return c.sendPacketWithHook(ctx, q, in, nil)
+}
+
+func (c *roomClient) sendPacketWithHook(ctx context.Context, q *pkt.Packet, in proto.Message, beforeSend func([]byte) error) error {
 	var err error
 	q.Data, err = proto.Marshal(in)
 	if err != nil {
@@ -108,6 +120,11 @@ func (c *roomClient) sendPacket(ctx context.Context, q *pkt.Packet, in proto.Mes
 	}
 	if err := ctx.Err(); err != nil {
 		return err
+	}
+	if beforeSend != nil {
+		if err := beforeSend(wire); err != nil {
+			return err
+		}
 	}
 	return c.codec.Encode(wire)
 }

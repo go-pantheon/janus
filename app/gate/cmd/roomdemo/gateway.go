@@ -32,6 +32,15 @@ import (
 type demoGateway struct {
 	*service.Service
 	player, room, guild bool
+	authObserver        *sidAuthObserver
+}
+
+func (s demoGateway) Auth(ctx context.Context, in xnet.Pack) (xnet.Pack, xnet.Session, error) {
+	out, ss, err := s.Service.Auth(ctx, in)
+	if s.authObserver != nil {
+		s.authObserver.observe(in, err)
+	}
+	return out, ss, err
 }
 
 // Service.Handle internally calls its own TunnelType, so check the module before dispatch.
@@ -150,10 +159,51 @@ func startGatewayWithOptions(ctx context.Context, rooms roomv1.TunnelServiceClie
 }
 
 func startGatewayForDomain(ctx context.Context, rooms roomv1.TunnelServiceClient, players playerv1.TunnelServiceClient, directory *offlineDirectory, g *admission.Gate, guildEnabled bool, logger *slog.Logger, sid int64, color string, zone uint32) (*tcp.Server, string, error) {
+	return startGatewayForDomainWithAuthObserver(ctx, rooms, players, directory, g, guildEnabled, logger, sid, color, zone, nil)
+}
+
+func startGatewayForDomainWithAuthObserver(ctx context.Context, rooms roomv1.TunnelServiceClient, players playerv1.TunnelServiceClient, directory *offlineDirectory, g *admission.Gate, guildEnabled bool, logger *slog.Logger, sid int64, color string, zone uint32, authObserver *sidAuthObserver) (*tcp.Server, string, error) {
 	domain := gatewayDomain{sid: sid, color: color, zone: zone}
 	if err := domain.validate(); err != nil {
 		return nil, "", err
 	}
+	if err := ctx.Err(); err != nil {
+		return nil, "", err
+	}
+	if logger == nil {
+		logger = slog.New(slog.DiscardHandler)
+	}
+	svc, err := newDomainGatewayService(logger, domain, &router.RouteTable{RouteTable: directory}, players, rooms, g, guildEnabled)
+	if err != nil {
+		return nil, "", err
+	}
+	return startGatewayWithService(ctx, svc, players != nil, rooms != nil, guildEnabled, logger, authObserver)
+}
+
+func startEnvGatewayWithAuthObserver(ctx context.Context, rooms roomv1.TunnelServiceClient, players playerv1.TunnelServiceClient, directory *offlineDirectory, g *admission.Gate, guildEnabled bool, logger *slog.Logger, color string, zone uint32, wantSID int64, authObserver *sidAuthObserver) (*tcp.Server, string, error) {
+	domain := gatewayDomain{sid: wantSID, color: color, zone: zone}
+	if err := domain.validate(); err != nil {
+		return nil, "", err
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, "", err
+	}
+	if logger == nil {
+		logger = slog.New(slog.DiscardHandler)
+	}
+	label := &conf.Label{Color: color, Zone: zone, Encrypted: true}
+	svc, err := service.NewGatewayServiceFromEnv(logger, label, &router.RouteTable{RouteTable: directory}, players, rooms, g)
+	if err != nil {
+		return nil, "", err
+	}
+	if svc.ServerID() != wantSID || svc.AuthColor() != color || svc.AuthZone() != zone {
+		return nil, "", fmt.Errorf("环境网关授权域不符: sid=%d color=%q zone=%d", svc.ServerID(), svc.AuthColor(), svc.AuthZone())
+	}
+	svc.SetGuildEnabled(guildEnabled)
+	return startGatewayWithService(ctx, svc, players != nil, rooms != nil, guildEnabled, logger, authObserver)
+}
+
+func startGatewayWithService(ctx context.Context, svc *service.Service, player, room, guild bool, logger *slog.Logger, authObserver *sidAuthObserver) (*tcp.Server, string, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, "", err
 	}
@@ -170,13 +220,9 @@ func startGatewayForDomain(ctx context.Context, rooms roomv1.TunnelServiceClient
 	if err := probe.Close(); err != nil {
 		return nil, "", err
 	}
-	svc, err := newDomainGatewayService(logger, domain, &router.RouteTable{RouteTable: directory}, players, rooms, g, guildEnabled)
-	if err != nil {
-		return nil, "", err
-	}
 	cfg := netconf.Default()
 	cfg.Worker.WorkerSize = 1
-	srv, err := tcp.NewServer(addr, demoGateway{Service: svc, player: players != nil, room: rooms != nil, guild: guildEnabled}, server.WithConf(cfg), server.WithLogger(logger),
+	srv, err := tcp.NewServer(addr, demoGateway{Service: svc, player: player, room: room, guild: guild, authObserver: authObserver}, server.WithConf(cfg), server.WithLogger(logger),
 		server.WithAfterConnect(func(_ server.InspectorFunc) server.InspectorFunc {
 			return func(ctx context.Context, w xnet.Worker) error { return svc.RegisterPublication(ctx, w.Session()) }
 		}))

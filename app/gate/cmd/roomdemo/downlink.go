@@ -226,6 +226,18 @@ func handshakeWithSID(
 	clientKey ed25519.PrivateKey,
 	serverKey ed25519.PublicKey,
 ) error {
+	return handshakeWithSIDHook(ctx, c, sid, ticket, clientKey, serverKey, nil)
+}
+
+func handshakeWithSIDHook(
+	ctx context.Context,
+	c *roomClient,
+	sid int64,
+	ticket string,
+	clientKey ed25519.PrivateKey,
+	serverKey ed25519.PublicKey,
+	beforeSend func([]byte) error,
+) error {
 	private, public, err := ecdh.GenKeyPair()
 	if err != nil {
 		return err
@@ -243,7 +255,7 @@ func handshakeWithSID(
 		ServerId:  sid,
 	}
 	var reply msg.SCHandshake
-	if err := c.exchange(ctx, q, 0, hello, &reply); err != nil {
+	if err := c.exchangeWithHook(ctx, q, 0, hello, &reply, beforeSend); err != nil {
 		return err
 	}
 	if !certificate.Verify(serverKey, reply.Pub, reply.Sign) {
