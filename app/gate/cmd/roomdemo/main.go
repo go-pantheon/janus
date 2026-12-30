@@ -35,7 +35,8 @@ func run(args []string) error {
 	raw := flags.String("room", "72", "正整数房间 ID")
 	resume := flags.Bool("resume", false, "回收后仅重读两名成员的房间详情")
 	journey := flags.Bool("player-journey", false, "通过 TCP 验证玩家存档与业务时间")
-	downlink := flags.Bool("downlink", false, "通过双网关验证 TCP/WS/KCP 公开公告直推下行")
+	flags.Bool("downlink", false, "通过双网关验证 TCP/WS/KCP 公开公告直推下行")
+	flags.Bool("downlink-discovery", false, "通过双网关与动态发现验证 TCP/WS/KCP 公开公告直推下行")
 	guildPhase := flags.String("guild", "", "公会演示阶段：setup|approve|restore")
 	guildHealth := flags.Bool("guild-health", false, "验证公会独立健康探针降级与恢复")
 	clientFrames := flags.Bool("client-frames", false, "对照权威样例校验公告与公会客户端帧")
@@ -64,8 +65,11 @@ func run(args []string) error {
 	if *clientFrames {
 		return runClientFramesCommand(flags, os.Stdin, os.Stdout)
 	}
-	if *downlink {
-		return runDownlinkCommand(flags)
+	if hasFlag(flags, "downlink-discovery") {
+		return runDownlinkDiscoveryCommand(args, flags)
+	}
+	if hasFlag(flags, "downlink") {
+		return runDownlinkCommand(args, flags)
 	}
 	if *guildHealth {
 		return runGuildHealthCommand(flags, d)
@@ -157,24 +161,43 @@ func runLegacyCommand(flags *flag.FlagSet, raw string, resume, journey bool, d, 
 	return err
 }
 
-func runDownlinkCommand(flags *flag.FlagSet) error {
+func validateCanonicalSingleFlag(args []string, flags *flag.FlagSet, flagName string) error {
 	var mixErr error
 	flags.Visit(func(f *flag.Flag) {
-		if f.Name != "downlink" {
-			mixErr = fmt.Errorf("--downlink 不能与 --%s 同用", f.Name)
+		if f.Name != flagName {
+			mixErr = fmt.Errorf("--%s 不能与 --%s 同用", flagName, f.Name)
 		}
 	})
 	if mixErr != nil {
 		return mixErr
 	}
-	if flags.NArg() != 0 {
-		return errors.New("用法: janus-room --downlink")
+	canonical := "--" + flagName
+	if flags.NArg() != 0 || len(args) != 1 || args[0] != canonical {
+		return fmt.Errorf("用法: janus-room %s", canonical)
+	}
+	return nil
+}
+
+func runDownlinkCommand(args []string, flags *flag.FlagSet) error {
+	if err := validateCanonicalSingleFlag(args, flags, "downlink"); err != nil {
+		return err
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	ctx, cancel := context.WithTimeout(ctx, 18*time.Second)
 	defer cancel()
 	return runDownlink(ctx)
+}
+
+func runDownlinkDiscoveryCommand(args []string, flags *flag.FlagSet) error {
+	if err := validateCanonicalSingleFlag(args, flags, "downlink-discovery"); err != nil {
+		return err
+	}
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	ctx, cancel := context.WithTimeout(ctx, 18*time.Second)
+	defer cancel()
+	return runDownlinkDiscovery(ctx)
 }
 
 func runGuildCommand(flags *flag.FlagSet, phase string, d staticService) error {

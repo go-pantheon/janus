@@ -67,3 +67,12 @@ etcd 使用受信且地址稳定的同一集群。自定义部署要求启动时
   - 多服模式（`PANTHEON_MULTI_SID=1`）禁用 Broadcaster HTTP 业务入口；受信内部 gRPC 调用使用独立单值元数据头 `pantheon-broadcaster-sid`，仅由官方仓内客户端负责附带受信 `SID` 并按同 `color` + `SID` 发现目标 Broadcaster，服务端严格校验单值规范正 `int64` 与本服 `SID` 一致。
   - 旧静态公开广播直连（`PANTHEON_BROADCAST_GATES` / `PANTHEON_GATE_BROADCAST_CALLERS`）保持既有直连 IPv4 白名单、作用域匹配（`x-pantheon-color`/`x-pantheon-sid`）、单服语义与按网关回执约束不变。
   - 信任边界限定于受信隔离内网，由上游完成业务鉴权，不宣称可防御已沦陷内网中的伪造调用。
+
+## 动态发现公开公告直推（R76）
+
+动态发现公开公告直推默认关闭，仅在上游显式设置 `PANTHEON_BROADCAST_DISCOVERY=1` 时启用；非法值、显式空值或与静态 `PANTHEON_BROADCAST_GATES` 并存均在依赖初始化前拒绝；两者均未设置时沿用既有 Redis 路径。
+
+- **网关注册与协议契约不变**：Janus 保留原有 6 键注册元数据（`svc`、`ver`、`node`、`profile`、`color`、`pantheon.boot`）、6 个注册端点、部署配置以及客户端/服务端协议不变；发现层不承诺按 `SID` 过滤。
+- **每批一致快照与投递边界**：上游每次正式 `Broadcast` 经既有 etcd 客户端以有界 `clientv3.Get` 完整读取 `janus.gate.interface` 快照，严格校验身份与唯一规范 IPv4 gRPC 地址，对目标坏行、重复/冲突、超过 16 项、空集或超时均拒绝且无有效 trailer、不回退 Redis，按 `pantheon.boot` 稳定排序；动态模式仅接受本进程 `profile` 与本色合法正公告 `SID`（多服同时强制路由头及公告 `SID` 等于自身），保留既有 HTTP 与排空准入约束。批内并发每网关 3s 无代理无重试单推一次并在批末关闭连接，单网关失联（`unknown`）不拖垮健康网关，下一批重新读取快照。
+- **同域信任与异服隔离边界**：必须部署在受信同域内网，同色网关共享调用方直连 IPv4 白名单（`PANTHEON_GATE_BROADCAST_CALLERS`）；动态发现下同色异服网关可能收到公开公告 `Push` RPC，因本地无匹配 `(color, sid)` 会话而返回 `empty`（`pushed=false`、`x-pantheon-queued=0`、`x-pantheon-failed=0`），绝不向异服会话发包。
+- **独立演示入口与回退**：独立回环演示入口为 `janus-room --downlink-discovery`（保留 `janus-room --downlink` 静态三标记行为不变，两项均仅接受规范单一参数）；复用 R75 回环网关与 TCP/WS/KCP 三传输拓扑，单次调用同目录存活兄弟进程 `roma-broadcast --downlink-discovery <A_grpc> <B_grpc> <D_addr>`（宿主不拼投递清单、不代发、不造回执），在单进程内经真实 Publisher → Broadcaster → Dispatcher 与内存快照源顺序覆盖 7 批（`A` → `A+B` → `B` → 空集 → `A′` 同址换 boot + 失联 `D` → 发现失败 → `A′`），验证网关 A 三传输顺序实收 `发现1`/`发现2`/`发现5`/`发现7`、网关 B 仅收 `发现2`/`发现3` 且注销后不再收、错色与错服网关全程零收，仅在全部清理成功后输出唯一 `DOWNLINK_DISCOVERY_OK`。回退至 R75（关闭 `PANTHEON_BROADCAST_DISCOVERY`，恢复静态网关清单或 Redis 路径），不涉及 P10。

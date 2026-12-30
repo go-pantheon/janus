@@ -19,6 +19,34 @@ func TestInvalidRoomArgs(t *testing.T) {
 	require.ErrorContains(t, run([]string{"--downlink", "--resume"}), "--downlink")
 	require.ErrorContains(t, run([]string{"--downlink", "extra"}), "用法")
 	require.ErrorContains(t, run([]string{"--downlink", "--unexpected"}), "unexpected")
+	for _, badDownlink := range [][]string{
+		{"-downlink"},
+		{"--downlink=true"},
+		{"--downlink=false"},
+		{"--downlink=1"},
+		{"--downlink", "--downlink"},
+		{"--downlink", "--"},
+	} {
+		require.ErrorContains(t, run(badDownlink), "用法: janus-room --downlink", "args=%v", badDownlink)
+	}
+
+	require.ErrorContains(t, run([]string{"--downlink-discovery", "--room", "72"}), "--downlink-discovery")
+	require.ErrorContains(t, run([]string{"--downlink-discovery", "--resume"}), "--downlink-discovery")
+	require.ErrorContains(t, run([]string{"--downlink-discovery", "--downlink"}), "--downlink-discovery")
+	require.ErrorContains(t, run([]string{"--downlink", "--downlink-discovery"}), "--downlink-discovery")
+	require.ErrorContains(t, run([]string{"--downlink-discovery", "--guild", "setup", "--addr", "127.0.0.1:1", "--boot", "demo"}), "--downlink-discovery")
+	require.ErrorContains(t, run([]string{"--downlink-discovery", "extra"}), "用法")
+	require.ErrorContains(t, run([]string{"--downlink-discovery", "--unexpected"}), "unexpected")
+	for _, badDiscovery := range [][]string{
+		{"-downlink-discovery"},
+		{"--downlink-discovery=true"},
+		{"--downlink-discovery=false"},
+		{"--downlink-discovery=1"},
+		{"--downlink-discovery", "--downlink-discovery"},
+		{"--downlink-discovery", "--"},
+	} {
+		require.ErrorContains(t, run(badDiscovery), "用法: janus-room --downlink-discovery", "args=%v", badDiscovery)
+	}
 
 	require.NoError(t, run([]string{"--help"}))
 	require.ErrorContains(t, run([]string{"--guild", "invalid", "--addr", "127.0.0.1:1", "--boot", "demo"}), "setup|approve|restore")
@@ -38,6 +66,7 @@ func TestInvalidRoomArgs(t *testing.T) {
 
 	require.ErrorContains(t, run([]string{"--client-frames", "--room", "72"}), "--client-frames")
 	require.ErrorContains(t, run([]string{"--client-frames", "--downlink"}), "--client-frames")
+	require.ErrorContains(t, run([]string{"--client-frames", "--downlink-discovery"}), "--client-frames")
 	require.ErrorContains(t, run([]string{"--client-frames", "--guild", "setup", "--addr", "127.0.0.1:1", "--boot", "demo"}), "--client-frames")
 	require.ErrorContains(t, run([]string{"--client-frames", "--guild-health", "--addr", "127.0.0.1:1", "--boot", "demo"}), "--client-frames")
 	require.ErrorContains(t, run([]string{"--client-frames", "extra"}), "用法")
@@ -47,5 +76,11 @@ func TestInvalidRoomArgs(t *testing.T) {
 func TestDownlinkMissingSiblingFailsFast(t *testing.T) {
 	t.Parallel()
 	err := run([]string{"--downlink"})
+	require.ErrorContains(t, err, downlinkSiblingName)
+}
+
+func TestDownlinkDiscoveryMissingSiblingFailsFast(t *testing.T) {
+	t.Parallel()
+	err := run([]string{"--downlink-discovery"})
 	require.ErrorContains(t, err, downlinkSiblingName)
 }
