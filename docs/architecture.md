@@ -39,7 +39,7 @@ etcd 使用受信且地址稳定的同一集群。自定义部署要求启动时
 - `PANTHEON_SID` 未设置时默认区服为 `1`（非显式兼容模式）；显式设置（含显式 `"1"`）必须为无符号、无空白、无前导零的正十进制 `int64`，非法值在启动 `config_required` 阶段拒绝且不回显原文。
 - `label.color` 须符合 `[a-z][a-z0-9-]{0,31}`（模板与本地默认 `local`），`label.zone` 须在 `0..2147483647` 内（保留既有省略 `zone` 默认 `0` 的兼容，模板与正式配置使用 `zone: 1`）。
 - 握手认证 `Service.Auth` 在进入准入计数和 `Routes.Authenticated` 之前完成完整校验：票据须成功解密且未过期（`Timeout > 0`），`AccountId > 0`，`Status == ONLINE_STATUS_GATE`，`Color == label.color`，`Location == int32(label.zone)`；正票 `ServerId` 须等于本服 SID 且客户端 `CSHandshake.ServerId` 须为 `0` 或与票一致；旧零票（`ServerId == 0`）仅在 `PANTHEON_SID` 未设置且 `CSHandshake.ServerId` 为 `0` 或 `1` 时放行并映射会话 `SID = 1`，显式 `PANTHEON_SID=1` 或非 `1` 服均拒绝旧零票。校验失败直接返回错误，不登记认证状态、不推进换代计数、不影响同账号既有正常连接。
-- 正式服务通过 `service.NewGatewayServiceFromEnv` 经 Wire 注入实例域；测试与演示入口可通过统一显式严格接口 `service.NewGatewayServiceForDomain(logger, label, gateRT, playerClient, roomClient, gate, sid, color, zone)` 注入正 `sid`、合法 `color` 与正 `zone`（显式严格域，拒绝旧零票）；原有 6 参 `NewGatewayService` 与 `NewTCPService` 保留兼容包装并在域配置非法时 fail-closed。
+- 正式服务通过 `service.NewWiredGatewayService` 经 Wire 注入实例域与跨服只读客户端；测试与演示入口可通过统一显式严格接口 `service.NewGatewayServiceForDomain(logger, label, gateRT, playerClient, roomClient, gate, sid, color, zone)`（及扩展跨服只读配置的 `NewGatewayServiceForDomainWithCrossProfile`）注入正 `sid`、合法 `color` 与正 `zone`（显式严格域，拒绝旧零票）；原有 6 参 `NewGatewayServiceFromEnv` 保留为委托 `NewWiredGatewayService`（不含跨服只读客户端）的兼容包装，6 参 `NewGatewayService` 与 5 参 `NewTCPService` 保留兼容包装并在域配置非法时 fail-closed。
 
 ## 跨服公会独立域（Room 同宿）
 
