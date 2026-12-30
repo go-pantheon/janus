@@ -6,6 +6,7 @@ import (
 	"crypto/ed25519"
 	"crypto/rand"
 	"crypto/sha256"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -166,47 +167,183 @@ func TestSIDParseInput(t *testing.T) {
 	require.Equal(t, parsed, parsed2)
 
 	badCases := []struct {
-		name  string
-		input string
-		sid   int64
+		name    string
+		input   string
+		sid     int64
+		wantErr error
+		noEcho  string
 	}{
-		{"empty", "", 7},
-		{"no_trailing_lf", sidTestHexKey + "\n" + validJSON, 7},
-		{"crlf", sidTestHexKey + "\r\n" + validJSON + "\r\n", 7},
-		{"single_line", sidTestHexKey + "\n", 7},
-		{"three_lines", sidTestHexKey + "\n" + validJSON + "\nextra\n", 7},
-		{"uppercase_hex_key", strings.ToUpper(sidTestHexKey) + "\n" + validJSON + "\n", 7},
-		{"short_key", sidTestHexKey[:31] + "\n" + validJSON + "\n", 7},
-		{"long_key", sidTestHexKey + "0\n" + validJSON + "\n", 7},
-		{"non_hex_key", strings.Replace(sidTestHexKey, "b", "g", 1) + "\n" + validJSON + "\n", 7},
-		{"invalid_json", sidTestHexKey + "\n{bad}\n", 7},
-		{"array_json", sidTestHexKey + "\n[]\n", 7},
-		{"trailing_json", sidTestHexKey + "\n" + validJSON + "{}\n", 7},
-		{"duplicate_field", sidTestHexKey + "\n" + fmt.Sprintf(`{"uid":%d,"uid":%d,"color":"blue","sid":7,"login_token":%q,"reissued_token":%q}`, sidExpectedUID, sidExpectedUID, loginTok, reissuedTok) + "\n", 7},
-		{"unknown_field", sidTestHexKey + "\n" + fmt.Sprintf(`{"uid":%d,"color":"blue","sid":7,"login_token":%q,"reissued_token":%q,"extra":1}`, sidExpectedUID, loginTok, reissuedTok) + "\n", 7},
-		{"missing_reissued", sidTestHexKey + "\n" + fmt.Sprintf(`{"uid":%d,"color":"blue","sid":7,"login_token":%q}`, sidExpectedUID, loginTok) + "\n", 7},
-		{"wrong_uid", sidTestHexKey + "\n" + fmt.Sprintf(`{"uid":17,"color":"blue","sid":7,"login_token":%q,"reissued_token":%q}`, loginTok, reissuedTok) + "\n", 7},
-		{"wrong_color", sidTestHexKey + "\n" + fmt.Sprintf(`{"uid":%d,"color":"red","sid":7,"login_token":%q,"reissued_token":%q}`, sidExpectedUID, loginTok, reissuedTok) + "\n", 7},
-		{"sid_mismatch", validStdin, 1},
-		{"float_sid", sidTestHexKey + "\n" + fmt.Sprintf(`{"uid":%d,"color":"blue","sid":7.0,"login_token":%q,"reissued_token":%q}`, sidExpectedUID, loginTok, reissuedTok) + "\n", 7},
-		{"zero_sid", sidTestHexKey + "\n" + fmt.Sprintf(`{"uid":%d,"color":"blue","sid":0,"login_token":%q,"reissued_token":%q}`, sidExpectedUID, loginTok, reissuedTok) + "\n", 7},
-		{"empty_login_token", sidTestHexKey + "\n" + fmt.Sprintf(`{"uid":%d,"color":"blue","sid":7,"login_token":"","reissued_token":%q}`, sidExpectedUID, reissuedTok) + "\n", 7},
-		{"whitespace_token", sidTestHexKey + "\n" + fmt.Sprintf(`{"uid":%d,"color":"blue","sid":7,"login_token":"bad token","reissued_token":%q}`, sidExpectedUID, reissuedTok) + "\n", 7},
-		{"identical_tokens", sidTestHexKey + "\n" + fmt.Sprintf(`{"uid":%d,"color":"blue","sid":7,"login_token":%q,"reissued_token":%q}`, sidExpectedUID, loginTok, loginTok) + "\n", 7},
-		{"invalid_want_sid", validStdin, 0},
-		{"oversized", sidTestHexKey + "\n" + strings.Repeat("a", sidMaxInputBytes) + "\n", 7},
+		{"empty", "", 7, errSIDStdinInvalidFormat, ""},
+		{"no_trailing_lf", sidTestHexKey + "\n" + validJSON, 7, errSIDStdinInvalidFormat, ""},
+		{"crlf", sidTestHexKey + "\r\n" + validJSON + "\r\n", 7, errSIDStdinInvalidFormat, ""},
+		{"single_line", sidTestHexKey + "\n", 7, errSIDStdinInvalidFormat, ""},
+		{"three_lines", sidTestHexKey + "\n" + validJSON + "\nextra\n", 7, errSIDStdinInvalidFormat, "extra"},
+		{"uppercase_hex_key", strings.ToUpper(sidTestHexKey) + "\n" + validJSON + "\n", 7, errSIDStdinInvalidFormat, ""},
+		{"short_key", sidTestHexKey[:31] + "\n" + validJSON + "\n", 7, errSIDStdinInvalidFormat, ""},
+		{"long_key", sidTestHexKey + "0\n" + validJSON + "\n", 7, errSIDStdinInvalidFormat, ""},
+		{"non_hex_key", strings.Replace(sidTestHexKey, "b", "g", 1) + "\n" + validJSON + "\n", 7, errSIDStdinInvalidFormat, ""},
+		{"invalid_json", sidTestHexKey + "\n{bad}\n", 7, errSIDStdinInvalidFormat, "bad"},
+		{"array_json", sidTestHexKey + "\n[]\n", 7, errSIDStdinInvalidFormat, ""},
+		{"trailing_json", sidTestHexKey + "\n" + validJSON + "{}\n", 7, errSIDStdinInvalidFormat, ""},
+		{"duplicate_field", sidTestHexKey + "\n" + fmt.Sprintf(`{"uid":%d,"uid":%d,"color":"blue","sid":7,"login_token":%q,"reissued_token":%q}`, sidExpectedUID, sidExpectedUID, loginTok, reissuedTok) + "\n", 7, errSIDStdinInvalidFormat, "uid"},
+		{"duplicate_sensitive_key", sidTestHexKey + "\n" + fmt.Sprintf(`{"SECRET_DUP_KEY":1,"SECRET_DUP_KEY":2,"uid":%d,"color":"blue","sid":7,"login_token":%q,"reissued_token":%q}`, sidExpectedUID, loginTok, reissuedTok) + "\n", 7, errSIDStdinInvalidFormat, "SECRET_DUP_KEY"},
+		{"unknown_field", sidTestHexKey + "\n" + fmt.Sprintf(`{"uid":%d,"color":"blue","sid":7,"login_token":%q,"reissued_token":%q,"SECRET_UNKNOWN_KEY":1}`, sidExpectedUID, loginTok, reissuedTok) + "\n", 7, errSIDStdinInvalidFormat, "SECRET_UNKNOWN_KEY"},
+		{"missing_reissued", sidTestHexKey + "\n" + fmt.Sprintf(`{"uid":%d,"color":"blue","sid":7,"login_token":%q}`, sidExpectedUID, loginTok) + "\n", 7, errSIDStdinInvalidFormat, ""},
+		{"wrong_uid", sidTestHexKey + "\n" + fmt.Sprintf(`{"uid":17,"color":"blue","sid":7,"login_token":%q,"reissued_token":%q}`, loginTok, reissuedTok) + "\n", 7, errSIDStdinDomainMismatch, "17"},
+		{"wrong_color", sidTestHexKey + "\n" + fmt.Sprintf(`{"uid":%d,"color":"red","sid":7,"login_token":%q,"reissued_token":%q}`, sidExpectedUID, loginTok, reissuedTok) + "\n", 7, errSIDStdinDomainMismatch, "red"},
+		{"sid_mismatch", sidTestHexKey + "\n" + fmt.Sprintf(`{"uid":%d,"color":"blue","sid":987654321,"login_token":%q,"reissued_token":%q}`, sidExpectedUID, loginTok, reissuedTok) + "\n", 7, errSIDStdinDomainMismatch, "987654321"},
+		{"float_sid", sidTestHexKey + "\n" + fmt.Sprintf(`{"uid":%d,"color":"blue","sid":7.0,"login_token":%q,"reissued_token":%q}`, sidExpectedUID, loginTok, reissuedTok) + "\n", 7, errSIDStdinInvalidFormat, "7.0"},
+		{"zero_sid", sidTestHexKey + "\n" + fmt.Sprintf(`{"uid":%d,"color":"blue","sid":0,"login_token":%q,"reissued_token":%q}`, sidExpectedUID, loginTok, reissuedTok) + "\n", 7, errSIDStdinInvalidFormat, ""},
+		{"empty_login_token", sidTestHexKey + "\n" + fmt.Sprintf(`{"uid":%d,"color":"blue","sid":7,"login_token":"","reissued_token":%q}`, sidExpectedUID, reissuedTok) + "\n", 7, errSIDStdinInvalidFormat, ""},
+		{"whitespace_token", sidTestHexKey + "\n" + fmt.Sprintf(`{"uid":%d,"color":"blue","sid":7,"login_token":"bad token","reissued_token":%q}`, sidExpectedUID, reissuedTok) + "\n", 7, errSIDStdinInvalidFormat, "bad token"},
+		{"identical_tokens", sidTestHexKey + "\n" + fmt.Sprintf(`{"uid":%d,"color":"blue","sid":7,"login_token":%q,"reissued_token":%q}`, sidExpectedUID, loginTok, loginTok) + "\n", 7, errSIDStdinInvalidFormat, ""},
+		{"invalid_want_sid", validStdin, 0, errSIDStdinDomainMismatch, ""},
+		{"oversized", sidTestHexKey + "\n" + strings.Repeat("a", sidMaxInputBytes) + "\n", 7, errSIDStdinInvalidFormat, ""},
 	}
 
 	for _, tc := range badCases {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			_, err := sidParseInput(strings.NewReader(tc.input), tc.sid)
-			require.Error(t, err)
+			require.ErrorIs(t, err, tc.wantErr)
+			require.Equal(t, tc.wantErr.Error(), err.Error())
 			require.NotContains(t, err.Error(), sidTestHexKey)
 			require.NotContains(t, err.Error(), loginTok)
 			require.NotContains(t, err.Error(), reissuedTok)
+			if tc.noEcho != "" {
+				require.NotContains(t, err.Error(), tc.noEcho)
+			}
 		})
 	}
+}
+
+type sidTestErrReader struct {
+	err error
+}
+
+func (r sidTestErrReader) Read([]byte) (int, error) {
+	return 0, r.err
+}
+
+func TestSIDStdinSafetyAndInterruptibility(t *testing.T) {
+	t.Parallel()
+
+	const (
+		loginTok    = "SECRET_LOGIN_TOKEN_PIPE"
+		reissuedTok = "SECRET_REISSUED_TOKEN_PIPE"
+	)
+	validJSON := fmt.Sprintf(`{"uid":%d,"color":"blue","sid":7,"login_token":%q,"reissued_token":%q}`, sidExpectedUID, loginTok, reissuedTok)
+	validStdin := sidTestHexKey + "\n" + validJSON + "\n"
+
+	t.Run("underlying_read_error_converged", func(t *testing.T) {
+		t.Parallel()
+		_, err := sidParseInput(sidTestErrReader{err: errors.New("secret-io-path: permission denied")}, 7)
+		require.ErrorIs(t, err, errSIDStdinRead)
+		require.Equal(t, errSIDStdinRead.Error(), err.Error())
+		require.NotContains(t, err.Error(), "secret-io-path")
+		require.NotContains(t, err.Error(), "permission denied")
+	})
+
+	t.Run("regular_file_compat", func(t *testing.T) {
+		t.Parallel()
+		f, err := os.CreateTemp(t.TempDir(), "sid-stdin-*")
+		require.NoError(t, err)
+		defer func() { require.NoError(t, f.Close()) }()
+		_, err = f.WriteString(validStdin)
+		require.NoError(t, err)
+		_, err = f.Seek(0, io.SeekStart)
+		require.NoError(t, err)
+
+		ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+		defer cancel()
+		parsed, err := sidParseInputContext(ctx, f, 7)
+		require.NoError(t, err)
+		require.Equal(t, int64(7), parsed.sid)
+		require.Equal(t, loginTok, parsed.loginToken)
+	})
+
+	t.Run("pre_canceled_ctx", func(t *testing.T) {
+		t.Parallel()
+		ctx, cancel := context.WithCancel(t.Context())
+		cancel()
+		_, err := sidParseInputContext(ctx, strings.NewReader(validStdin), 7)
+		require.ErrorIs(t, err, errSIDStdinCanceled)
+		require.Equal(t, errSIDStdinCanceled.Error(), err.Error())
+	})
+
+	t.Run("pipe_unclosed_writer_timeout_no_residual_reader", func(t *testing.T) {
+		t.Parallel()
+		pr, pw, err := os.Pipe()
+		require.NoError(t, err)
+		defer func() {
+			_ = pw.Close()
+			_ = pr.Close()
+		}()
+		_, err = pw.WriteString(validStdin)
+		require.NoError(t, err)
+
+		ctx, cancel := context.WithTimeout(t.Context(), 80*time.Millisecond)
+		defer cancel()
+		_, err = sidParseInputContext(ctx, pr, 7)
+		require.ErrorIs(t, err, errSIDStdinTimeout)
+		require.Equal(t, errSIDStdinTimeout.Error(), err.Error())
+
+		// Verify no residual reader is still draining pr after timeout returns.
+		const proof = "NO_RESIDUAL_READER_PROOF"
+		_, err = pw.WriteString(proof)
+		require.NoError(t, err)
+		buf := make([]byte, len(proof))
+		require.NoError(t, pr.SetReadDeadline(time.Now().Add(time.Second)))
+		_, err = io.ReadFull(pr, buf)
+		require.NoError(t, err)
+		require.Equal(t, proof, string(buf))
+	})
+
+	t.Run("pipe_eof_and_cancel_no_residual_reader", func(t *testing.T) {
+		t.Parallel()
+		// Cancel mid-wait on an unclosed pipe must interrupt promptly without leaving a residual reader.
+		pr, pw, err := os.Pipe()
+		require.NoError(t, err)
+		defer func() {
+			_ = pw.Close()
+			_ = pr.Close()
+		}()
+		_, err = pw.WriteString(validStdin)
+		require.NoError(t, err)
+
+		ctx, cancel := context.WithCancel(t.Context())
+		go func() {
+			time.Sleep(60 * time.Millisecond)
+			cancel()
+		}()
+		_, err = sidParseInputContext(ctx, pr, 7)
+		require.ErrorIs(t, err, errSIDStdinCanceled)
+		require.Equal(t, errSIDStdinCanceled.Error(), err.Error())
+
+		const proof = "CANCEL_PROOF"
+		_, err = pw.WriteString(proof)
+		require.NoError(t, err)
+		buf := make([]byte, len(proof))
+		require.NoError(t, pr.SetReadDeadline(time.Now().Add(time.Second)))
+		_, err = io.ReadFull(pr, buf)
+		require.NoError(t, err)
+		require.Equal(t, proof, string(buf))
+
+		// Valid two lines + EOF through pipe poll path succeeds.
+		pr2, pw2, err := os.Pipe()
+		require.NoError(t, err)
+		defer func() { _ = pr2.Close() }()
+		_, err = pw2.WriteString(validStdin)
+		require.NoError(t, err)
+		require.NoError(t, pw2.Close())
+
+		ctx2, cancel2 := context.WithTimeout(t.Context(), 2*time.Second)
+		defer cancel2()
+		parsed, err := sidParseInputContext(ctx2, pr2, 7)
+		require.NoError(t, err)
+		require.Equal(t, int64(7), parsed.sid)
+		require.Equal(t, loginTok, parsed.loginToken)
+	})
 }
 
 func TestSIDTamperTicket(t *testing.T) {
@@ -931,6 +1068,214 @@ func TestSIDInitCredentialsHelper(t *testing.T) {
 		require.Equal(t, int32(sidExpectedZone), auth.Location)
 		require.Equal(t, sidExpectedColor, auth.Color)
 	}
+}
+
+func sidTestBuildCLISubprocess(ctx context.Context, cliArgs []string, timeoutMS int) *exec.Cmd {
+	cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestSIDCLISubprocessHelper$") //nolint:gosec // test re-execs its own compiled binary
+	env := append(os.Environ(),
+		"GO_WANT_SID_CLI_HELPER=1",
+		sidEnvName+"=7",
+		"GO_SID_CLI_ARGS="+strings.Join(cliArgs, "\n"),
+	)
+	if timeoutMS > 0 {
+		env = append(env, "GO_SID_TEST_TIMEOUT_MS="+strconv.Itoa(timeoutMS))
+	}
+	cmd.Env = env
+	return cmd
+}
+
+func TestSIDCLISubprocessStdinSafety(t *testing.T) {
+	t.Parallel()
+
+	cipher, err := aes.NewAESCipher([]byte(sidTestHexKey))
+	require.NoError(t, err)
+	tmpCreds := &sidCredentials{cipher: cipher}
+	loginTok, err := tmpCreds.issueTicket(sidExpectedUID, 7, sidExpectedColor)
+	require.NoError(t, err)
+	reissuedTok, err := tmpCreds.issueTicket(sidExpectedUID, 7, sidExpectedColor)
+	require.NoError(t, err)
+
+	baseArgs := []string{
+		"--sid",
+		"--addr", "127.0.0.1:10001",
+		"--boot", "player-7",
+		"--wrong-addr", "127.0.0.1:10002",
+		"--wrong-boot", "player-1",
+	}
+
+	const sensitiveField = "SENSITIVE_UNKNOWN_FIELD_9F3A"
+	const wrongSIDStr = "987654321"
+
+	cases := []struct {
+		name         string
+		payload      string
+		closeWriter  bool
+		timeoutMS    int
+		wantStderr   string
+		forbiddenOut []string
+	}{
+		{
+			name:        "unknown_sensitive_field",
+			payload:     fmt.Sprintf("%s\n{\"uid\":%d,\"color\":\"blue\",\"sid\":7,\"login_token\":%q,\"reissued_token\":%q,%q:1}\n", sidTestHexKey, sidExpectedUID, loginTok, reissuedTok, sensitiveField),
+			closeWriter: true,
+			timeoutMS:   2000,
+			wantStderr:  "janus-room: " + errSIDStdinInvalidFormat.Error() + "\n",
+			forbiddenOut: []string{
+				sensitiveField,
+				sidTestHexKey,
+				loginTok,
+				reissuedTok,
+			},
+		},
+		{
+			name:        "wrong_sid",
+			payload:     fmt.Sprintf("%s\n{\"uid\":%d,\"color\":\"blue\",\"sid\":%s,\"login_token\":%q,\"reissued_token\":%q}\n", sidTestHexKey, sidExpectedUID, wrongSIDStr, loginTok, reissuedTok),
+			closeWriter: true,
+			timeoutMS:   2000,
+			wantStderr:  "janus-room: " + errSIDStdinDomainMismatch.Error() + "\n",
+			forbiddenOut: []string{
+				wrongSIDStr,
+				sidTestHexKey,
+				loginTok,
+				reissuedTok,
+			},
+		},
+		{
+			name:        "complete_two_lines_writer_stays_open",
+			payload:     fmt.Sprintf("%s\n{\"uid\":%d,\"color\":\"blue\",\"sid\":7,\"login_token\":%q,\"reissued_token\":%q}\n", sidTestHexKey, sidExpectedUID, loginTok, reissuedTok),
+			closeWriter: false,
+			timeoutMS:   250,
+			wantStderr:  "janus-room: " + errSIDStdinTimeout.Error() + "\n",
+			forbiddenOut: []string{
+				sidTestHexKey,
+				loginTok,
+				reissuedTok,
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+
+			cmd := sidTestBuildCLISubprocess(ctx, baseArgs, tc.timeoutMS)
+			stdinPipe, pipeErr := cmd.StdinPipe()
+			require.NoError(t, pipeErr)
+			var stdout, stderr bytes.Buffer
+			cmd.Stdout = &stdout
+			cmd.Stderr = &stderr
+
+			require.NoError(t, cmd.Start())
+			_, writeErr := io.WriteString(stdinPipe, tc.payload)
+			require.NoError(t, writeErr)
+			if tc.closeWriter {
+				require.NoError(t, stdinPipe.Close())
+			} else {
+				defer func() { _ = stdinPipe.Close() }()
+			}
+
+			waitErr := cmd.Wait()
+			require.Error(t, waitErr)
+			var exitErr *exec.ExitError
+			require.ErrorAs(t, waitErr, &exitErr)
+			require.NotZero(t, exitErr.ExitCode())
+			require.NoError(t, ctx.Err(), "child must exit on its own timeout, not parent deadline")
+			stdoutText := stdout.String()
+			stderrText := stderr.String()
+			require.True(t, stdoutText == "", "failure stdout must be empty")
+			require.True(t, stderrText == tc.wantStderr, "failure stderr must match exact fixed safe classification")
+			for _, secret := range tc.forbiddenOut {
+				require.False(t, strings.Contains(stderrText, secret), "stderr must not leak sensitive input")
+				require.False(t, strings.Contains(stdoutText, secret), "stdout must not leak sensitive input")
+			}
+		})
+	}
+}
+
+func TestSIDCLISubprocessNormalEOF(t *testing.T) {
+	t.Parallel()
+
+	cipher, err := aes.NewAESCipher([]byte(sidTestHexKey))
+	require.NoError(t, err)
+	tmpCreds := &sidCredentials{cipher: cipher}
+	loginTok, err := tmpCreds.issueTicket(sidExpectedUID, 7, sidExpectedColor)
+	require.NoError(t, err)
+	reissuedTok, err := tmpCreds.issueTicket(sidExpectedUID, 7, sidExpectedColor)
+	require.NoError(t, err)
+
+	goodBackend := &sidTestPlayerServer{wantSID: 7, boot: "cli-p7"}
+	wrongBackend := &sidTestPlayerServer{wantSID: 1, boot: "cli-p1"}
+	goodSvc, stopGoodRPC := sidTestStartPlayerGRPC(t, goodBackend)
+	defer stopGoodRPC()
+	wrongSvc, stopWrongRPC := sidTestStartPlayerGRPC(t, wrongBackend)
+	defer stopWrongRPC()
+
+	ctx, cancel := context.WithTimeout(t.Context(), 12*time.Second)
+	defer cancel()
+
+	args := []string{
+		"--sid",
+		"--addr", goodSvc.addr,
+		"--boot", goodSvc.boot,
+		"--wrong-addr", wrongSvc.addr,
+		"--wrong-boot", wrongSvc.boot,
+	}
+	cmd := sidTestBuildCLISubprocess(ctx, args, 0)
+	stdinPipe, err := cmd.StdinPipe()
+	require.NoError(t, err)
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+
+	require.NoError(t, cmd.Start())
+	payload := fmt.Sprintf("%s\n{\"uid\":%d,\"color\":\"blue\",\"sid\":7,\"login_token\":%q,\"reissued_token\":%q}\n",
+		sidTestHexKey, sidExpectedUID, loginTok, reissuedTok)
+	_, err = io.WriteString(stdinPipe, payload)
+	require.NoError(t, err)
+	require.NoError(t, stdinPipe.Close())
+
+	err = cmd.Wait()
+	require.NoError(t, err)
+	stdoutText := stdout.String()
+	stderrText := stderr.String()
+	require.True(t, stdoutText == "SID_OK 7\n", "normal EOF stdout must be exact single SID_OK 7 line")
+	require.False(t, strings.Contains(stderrText, sidTestHexKey), "stderr must not leak AES key")
+	require.False(t, strings.Contains(stderrText, loginTok), "stderr must not leak login token")
+	require.False(t, strings.Contains(stderrText, reissuedTok), "stderr must not leak reissued token")
+	require.False(t, strings.Contains(stderrText, "panic:"), "stderr must not contain panic")
+	require.False(t, strings.Contains(stderrText, "DATA RACE"), "stderr must not contain data race")
+	require.False(t, strings.Contains(stderrText, "janus-room:"), "stderr must not contain CLI error")
+
+	goodActs, _, goodName := goodBackend.snapshot()
+	wrongActs, wrongWrites, _ := wrongBackend.snapshot()
+	require.Equal(t, 2, goodActs)
+	require.Equal(t, sidUpdatedName, goodName)
+	require.Zero(t, wrongActs)
+	require.Zero(t, wrongWrites)
+}
+
+func TestSIDCLISubprocessHelper(t *testing.T) {
+	t.Parallel()
+	if os.Getenv("GO_WANT_SID_CLI_HELPER") != "1" {
+		return
+	}
+	if rawMS := os.Getenv("GO_SID_TEST_TIMEOUT_MS"); rawMS != "" {
+		ms, err := strconv.Atoi(rawMS)
+		require.NoError(t, err)
+		sidCommandTimeout = time.Duration(ms) * time.Millisecond
+	}
+	rawArgs := os.Getenv("GO_SID_CLI_ARGS")
+	var args []string
+	if rawArgs != "" {
+		args = strings.Split(rawArgs, "\n")
+	}
+	if err := run(args); err != nil {
+		fmt.Fprintln(os.Stderr, "janus-room:", err)
+		os.Exit(1)
+	}
+	os.Exit(0)
 }
 
 type sidTestStubClient struct {

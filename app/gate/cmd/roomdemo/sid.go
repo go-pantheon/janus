@@ -14,6 +14,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"math"
 	"net/url"
 	"os"
 	"os/signal"
@@ -42,6 +43,7 @@ import (
 	seq "github.com/go-pantheon/janus/gen/api/client/sequence"
 	gate "github.com/go-pantheon/janus/gen/api/server/gate/intra/v1"
 	playerv1 "github.com/go-pantheon/janus/gen/api/server/player/intra/v1"
+	"golang.org/x/sys/unix"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	grpcmd "google.golang.org/grpc/metadata"
@@ -61,7 +63,17 @@ const (
 	sidWrongServerRejectReason       = "invalid player server identity"
 	sidKeyLen                        = 32
 	sidMaxInputBytes                 = 64 << 10
-	sidCommandTimeout                = 18 * time.Second
+	sidPollSliceMS                   = 25
+)
+
+var (
+	sidCommandTimeout = 18 * time.Second
+
+	errSIDStdinTimeout        = errors.New("stdin 读取超时")
+	errSIDStdinCanceled       = errors.New("stdin 读取已取消")
+	errSIDStdinRead           = errors.New("stdin 读取失败")
+	errSIDStdinInvalidFormat  = errors.New("stdin 格式非法")
+	errSIDStdinDomainMismatch = errors.New("stdin 域不匹配")
 )
 
 type sidDomain struct {
@@ -112,14 +124,14 @@ func sidRunCommand(flags *flag.FlagSet, good, wrong staticService, in io.Reader,
 	if err != nil {
 		return err
 	}
-	input, err := sidParseInput(in, domain.id)
-	if err != nil {
-		return err
-	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	ctx, cancel := context.WithTimeout(ctx, sidCommandTimeout)
 	defer cancel()
+	input, err := sidParseInputContext(ctx, in, domain.id)
+	if err != nil {
+		return err
+	}
 	return sidRun(ctx, domain, good, wrong, input, out)
 }
 
@@ -194,40 +206,225 @@ func sidValidTokenString(raw string) bool {
 }
 
 func sidParseInput(in io.Reader, wantSID int64) (*sidInput, error) {
+	return sidParseInputContext(context.Background(), in, wantSID)
+}
+
+func sidParseInputContext(ctx context.Context, in io.Reader, wantSID int64) (*sidInput, error) {
 	if wantSID <= 0 {
-		return nil, errors.New("预期服务域 ID 必须为正整数")
+		return nil, errSIDStdinDomainMismatch
 	}
 	expectedUID, err := xid.BuildUID(sidExpectedGameID, sidExpectedZone)
 	if err != nil || expectedUID != sidExpectedUID {
-		return nil, errors.New("固定 UID 校验失败")
+		return nil, errSIDStdinDomainMismatch
 	}
-	raw, err := io.ReadAll(io.LimitReader(in, sidMaxInputBytes+1))
+	if in == nil {
+		return nil, errSIDStdinRead
+	}
+	raw, err := sidReadInputContext(ctx, in)
 	if err != nil {
-		return nil, fmt.Errorf("读取 stdin 失败: %w", err)
+		return nil, err
 	}
-	if len(raw) == 0 {
-		return nil, errors.New("stdin 输入为空")
+	return sidParseInputBytes(raw, wantSID)
+}
+
+func sidContextReadErr(ctx context.Context) error {
+	if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+		return errSIDStdinTimeout
 	}
-	if len(raw) > sidMaxInputBytes {
-		return nil, errors.New("stdin 输入超过上限")
+	return errSIDStdinCanceled
+}
+
+func sidReadInputContext(ctx context.Context, in io.Reader) ([]byte, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, sidContextReadErr(ctx)
+	}
+	if f, ok := in.(*os.File); ok {
+		return sidReadFileContext(ctx, f)
+	}
+	return sidReadSync(ctx, in)
+}
+
+func sidReadFileContext(ctx context.Context, f *os.File) ([]byte, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, sidContextReadErr(ctx)
+	}
+	fi, err := f.Stat()
+	if err != nil {
+		return nil, errSIDStdinRead
+	}
+	if fi.Mode().IsRegular() || ctx.Done() == nil {
+		return sidReadSync(ctx, f)
+	}
+	return sidReadPollFile(ctx, f)
+}
+
+func sidPollTimeoutMS(ctx context.Context) int {
+	deadline, ok := ctx.Deadline()
+	if !ok {
+		return sidPollSliceMS
+	}
+	rem := time.Until(deadline)
+	if rem <= 0 {
+		return 0
+	}
+	ms := int(rem / time.Millisecond)
+	if ms <= 0 {
+		return 1
+	}
+	if ms > sidPollSliceMS {
+		return sidPollSliceMS
+	}
+	return ms
+}
+
+func sidAppendInputChunk(out *bytes.Buffer, chunk []byte) error {
+	if len(chunk) == 0 {
+		return nil
+	}
+	if len(chunk) > sidMaxInputBytes-out.Len() {
+		return errSIDStdinInvalidFormat
+	}
+	out.Write(chunk)
+	return nil
+}
+
+func sidPollWaitReadable(ctx context.Context, fd int) (bool, error) {
+	fds := []unix.PollFd{{Fd: int32(fd), Events: unix.POLLIN}} //nolint:gosec // fd range verified by caller
+	for {
+		if ctx.Err() != nil {
+			return false, sidContextReadErr(ctx)
+		}
+		fds[0].Revents = 0
+		n, err := unix.Poll(fds, sidPollTimeoutMS(ctx))
+		if err != nil {
+			if errors.Is(err, unix.EINTR) {
+				continue
+			}
+			return false, errSIDStdinRead
+		}
+		if n == 0 {
+			continue
+		}
+		revents := fds[0].Revents
+		if revents&unix.POLLNVAL != 0 {
+			return false, errSIDStdinRead
+		}
+		if revents&(unix.POLLIN|unix.POLLHUP|unix.POLLERR) != 0 {
+			return true, nil
+		}
+	}
+}
+
+func sidReadPollFD(ctx context.Context, fd int) ([]byte, error) {
+	var out bytes.Buffer
+	var chunk [4096]byte
+	for {
+		ready, err := sidPollWaitReadable(ctx, fd)
+		if err != nil {
+			return nil, err
+		}
+		if !ready {
+			continue
+		}
+		nr, rErr := unix.Read(fd, chunk[:])
+		if nr > 0 {
+			if err := sidAppendInputChunk(&out, chunk[:nr]); err != nil {
+				return nil, err
+			}
+			continue
+		}
+		if rErr == nil {
+			return out.Bytes(), nil
+		}
+		if errors.Is(rErr, unix.EINTR) || errors.Is(rErr, unix.EAGAIN) || errors.Is(rErr, unix.EWOULDBLOCK) {
+			continue
+		}
+		return nil, errSIDStdinRead
+	}
+}
+
+func sidReadPollFile(ctx context.Context, f *os.File) ([]byte, error) {
+	rc, err := f.SyscallConn()
+	if err != nil {
+		return nil, errSIDStdinRead
+	}
+	var (
+		data  []byte
+		readE error
+	)
+	if ctrlErr := rc.Control(func(rawFD uintptr) {
+		if rawFD > math.MaxInt32 {
+			readE = errSIDStdinRead
+			return
+		}
+		data, readE = sidReadPollFD(ctx, int(rawFD))
+	}); ctrlErr != nil {
+		return nil, errSIDStdinRead
+	}
+	if readE != nil {
+		return nil, readE
+	}
+	return data, nil
+}
+
+func sidReadSync(ctx context.Context, r io.Reader) ([]byte, error) {
+	var out bytes.Buffer
+	var chunk [4096]byte
+	zeroReads := 0
+	for {
+		if err := ctx.Err(); err != nil {
+			return nil, sidContextReadErr(ctx)
+		}
+		n, err := r.Read(chunk[:])
+		if n > 0 {
+			zeroReads = 0
+			remaining := sidMaxInputBytes + 1 - out.Len()
+			if n > remaining {
+				return nil, errSIDStdinInvalidFormat
+			}
+			out.Write(chunk[:n])
+			if out.Len() > sidMaxInputBytes {
+				return nil, errSIDStdinInvalidFormat
+			}
+		} else if err == nil {
+			zeroReads++
+			if zeroReads > 100 {
+				return nil, errSIDStdinRead
+			}
+		}
+		if err != nil {
+			if errors.Is(err, io.EOF) {
+				return out.Bytes(), nil
+			}
+			if ctx.Err() != nil {
+				return nil, sidContextReadErr(ctx)
+			}
+			if errors.Is(err, os.ErrDeadlineExceeded) {
+				return nil, errSIDStdinTimeout
+			}
+			return nil, errSIDStdinRead
+		}
+	}
+}
+
+func sidParseInputBytes(raw []byte, wantSID int64) (*sidInput, error) {
+	if len(raw) == 0 || len(raw) > sidMaxInputBytes {
+		return nil, errSIDStdinInvalidFormat
 	}
 	if bytes.IndexByte(raw, '\r') >= 0 {
-		return nil, errors.New("stdin 不允许包含 CR 字符")
+		return nil, errSIDStdinInvalidFormat
 	}
 	if raw[len(raw)-1] != '\n' {
-		return nil, errors.New("stdin 必须以 LF 结尾")
+		return nil, errSIDStdinInvalidFormat
 	}
 	body := raw[:len(raw)-1]
 	split := bytes.IndexByte(body, '\n')
-	if split < 0 {
-		return nil, errors.New("stdin 必须包含两行（密钥与 JSON）")
-	}
-	if bytes.IndexByte(body[split+1:], '\n') >= 0 {
-		return nil, errors.New("stdin 仅允许两行（密钥与 JSON）")
+	if split < 0 || bytes.IndexByte(body[split+1:], '\n') >= 0 {
+		return nil, errSIDStdinInvalidFormat
 	}
 	keyLine := string(body[:split])
 	if !sidValidLowerHexKey(keyLine) {
-		return nil, errors.New("stdin 第一行必须为 32 个小写十六进制字符")
+		return nil, errSIDStdinInvalidFormat
 	}
 	jsonLine := body[split+1:]
 	parsed, err := sidParseJSONLine(jsonLine)
@@ -235,50 +432,38 @@ func sidParseInput(in io.Reader, wantSID int64) (*sidInput, error) {
 		return nil, err
 	}
 	parsed.aesKey = keyLine
-	if parsed.uid != sidExpectedUID {
-		return nil, fmt.Errorf("stdin JSON uid 必须为 %d", sidExpectedUID)
+	if parsed.uid != sidExpectedUID || parsed.color != sidExpectedColor || parsed.sid != wantSID {
+		return nil, errSIDStdinDomainMismatch
 	}
-	if parsed.color != sidExpectedColor {
-		return nil, fmt.Errorf("stdin JSON color 必须为 %s", sidExpectedColor)
-	}
-	if parsed.sid != wantSID {
-		return nil, fmt.Errorf("stdin JSON sid (%d) 与服务域 %s (%d) 不一致", parsed.sid, sidEnvName, wantSID)
-	}
-	if !sidValidTokenString(parsed.loginToken) {
-		return nil, errors.New("stdin JSON login_token 无效")
-	}
-	if !sidValidTokenString(parsed.reissuedToken) {
-		return nil, errors.New("stdin JSON reissued_token 无效")
-	}
-	if parsed.reissuedToken == parsed.loginToken {
-		return nil, errors.New("stdin JSON reissued_token 不能与 login_token 相同")
+	if !sidValidTokenString(parsed.loginToken) || !sidValidTokenString(parsed.reissuedToken) || parsed.reissuedToken == parsed.loginToken {
+		return nil, errSIDStdinInvalidFormat
 	}
 	return parsed, nil
 }
 
 func sidParseJSONLine(line []byte) (*sidInput, error) {
 	if len(line) == 0 || !json.Valid(line) {
-		return nil, errors.New("stdin 第二行不是合法 JSON")
+		return nil, errSIDStdinInvalidFormat
 	}
 	dec := json.NewDecoder(bytes.NewReader(line))
 	dec.UseNumber()
 	tok, err := dec.Token()
 	if err != nil || tok != json.Delim('{') {
-		return nil, errors.New("stdin 第二行必须为 JSON 对象")
+		return nil, errSIDStdinInvalidFormat
 	}
 	out := new(sidInput)
 	seen := make(map[string]struct{}, 5)
 	for dec.More() {
 		keyTok, err := dec.Token()
 		if err != nil {
-			return nil, errors.New("stdin JSON 键解析失败")
+			return nil, errSIDStdinInvalidFormat
 		}
 		key, ok := keyTok.(string)
 		if !ok {
-			return nil, errors.New("stdin JSON 键必须为字符串")
+			return nil, errSIDStdinInvalidFormat
 		}
 		if _, dup := seen[key]; dup {
-			return nil, fmt.Errorf("stdin JSON 存在重复字段 %q", key)
+			return nil, errSIDStdinInvalidFormat
 		}
 		seen[key] = struct{}{}
 		if err := sidDecodeJSONField(dec, key, out); err != nil {
@@ -287,13 +472,13 @@ func sidParseJSONLine(line []byte) (*sidInput, error) {
 	}
 	endTok, err := dec.Token()
 	if err != nil || endTok != json.Delim('}') {
-		return nil, errors.New("stdin JSON 对象未正常结束")
+		return nil, errSIDStdinInvalidFormat
 	}
 	if _, err := dec.Token(); !errors.Is(err, io.EOF) {
-		return nil, errors.New("stdin JSON 后存在多余内容")
+		return nil, errSIDStdinInvalidFormat
 	}
 	if len(seen) != 5 {
-		return nil, errors.New("stdin JSON 缺少必需字段")
+		return nil, errSIDStdinInvalidFormat
 	}
 	return out, nil
 }
@@ -301,65 +486,65 @@ func sidParseJSONLine(line []byte) (*sidInput, error) {
 func sidDecodeJSONField(dec *json.Decoder, key string, out *sidInput) error {
 	switch key {
 	case "uid":
-		v, err := sidDecodePositiveInt64(dec, key)
+		v, err := sidDecodePositiveInt64(dec)
 		if err != nil {
 			return err
 		}
 		out.uid = v
 	case "sid":
-		v, err := sidDecodePositiveInt64(dec, key)
+		v, err := sidDecodePositiveInt64(dec)
 		if err != nil {
 			return err
 		}
 		out.sid = v
 	case "color":
-		v, err := sidDecodeStringField(dec, key)
+		v, err := sidDecodeStringField(dec)
 		if err != nil {
 			return err
 		}
 		out.color = v
 	case "login_token":
-		v, err := sidDecodeStringField(dec, key)
+		v, err := sidDecodeStringField(dec)
 		if err != nil {
 			return err
 		}
 		out.loginToken = v
 	case "reissued_token":
-		v, err := sidDecodeStringField(dec, key)
+		v, err := sidDecodeStringField(dec)
 		if err != nil {
 			return err
 		}
 		out.reissuedToken = v
 	default:
-		return fmt.Errorf("stdin JSON 包含未知字段 %q", key)
+		return errSIDStdinInvalidFormat
 	}
 	return nil
 }
 
-func sidDecodePositiveInt64(dec *json.Decoder, key string) (int64, error) {
+func sidDecodePositiveInt64(dec *json.Decoder) (int64, error) {
 	tok, err := dec.Token()
 	if err != nil {
-		return 0, fmt.Errorf("stdin JSON 字段 %q 解析失败", key)
+		return 0, errSIDStdinInvalidFormat
 	}
 	num, ok := tok.(json.Number)
 	if !ok {
-		return 0, fmt.Errorf("stdin JSON 字段 %q 必须为正整数", key)
+		return 0, errSIDStdinInvalidFormat
 	}
 	v, err := sidParseCanonicalPositiveInt64(num.String())
 	if err != nil {
-		return 0, fmt.Errorf("stdin JSON 字段 %q 必须为规范正整数", key)
+		return 0, errSIDStdinInvalidFormat
 	}
 	return v, nil
 }
 
-func sidDecodeStringField(dec *json.Decoder, key string) (string, error) {
+func sidDecodeStringField(dec *json.Decoder) (string, error) {
 	tok, err := dec.Token()
 	if err != nil {
-		return "", fmt.Errorf("stdin JSON 字段 %q 解析失败", key)
+		return "", errSIDStdinInvalidFormat
 	}
 	s, ok := tok.(string)
 	if !ok {
-		return "", fmt.Errorf("stdin JSON 字段 %q 必须为字符串", key)
+		return "", errSIDStdinInvalidFormat
 	}
 	return s, nil
 }
