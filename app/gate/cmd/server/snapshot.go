@@ -40,7 +40,10 @@ import (
 	"google.golang.org/protobuf/proto"
 )
 
-var snapshotPlaceholderRegexp = regexp.MustCompile(`\${(.*?)}`)
+var (
+	snapshotPlaceholderRegexp  = regexp.MustCompile(`\${(.*?)}`)
+	errSnapshotNullPlaceholder = errors.New("config placeholder references null value")
+)
 
 // snapshotConfig loads Kratos config sources synchronously once without calling
 // Watch, spawning background watcher goroutines, or emitting Kratos logs.
@@ -86,7 +89,9 @@ func (c *snapshotConfig) Load() error {
 			mergeSnapshotMap(merged, nextMap)
 		}
 	}
-	resolveSnapshotMap(merged, merged)
+	if err := resolveSnapshotMap(merged, merged); err != nil {
+		return err
+	}
 	c.values = merged
 	c.loaded = true
 	return nil
@@ -202,53 +207,76 @@ func cloneSnapshotValue(v any) any {
 	}
 }
 
-func resolveSnapshotMap(sub, root map[string]any) {
+func resolveSnapshotMap(sub, root map[string]any) error {
 	for k, v := range sub {
 		switch vt := v.(type) {
 		case string:
-			sub[k] = expandSnapshotString(vt, root)
+			expanded, err := expandSnapshotString(vt, root)
+			if err != nil {
+				return err
+			}
+			sub[k] = expanded
 		case map[string]any:
-			resolveSnapshotMap(vt, root)
+			if err := resolveSnapshotMap(vt, root); err != nil {
+				return err
+			}
 		case []any:
-			resolveSnapshotSlice(vt, root)
+			if err := resolveSnapshotSlice(vt, root); err != nil {
+				return err
+			}
 		}
 	}
+	return nil
 }
 
-func resolveSnapshotSlice(items []any, root map[string]any) {
+func resolveSnapshotSlice(items []any, root map[string]any) error {
 	for i, item := range items {
 		switch it := item.(type) {
 		case string:
-			items[i] = expandSnapshotString(it, root)
+			expanded, err := expandSnapshotString(it, root)
+			if err != nil {
+				return err
+			}
+			items[i] = expanded
 		case map[string]any:
-			resolveSnapshotMap(it, root)
+			if err := resolveSnapshotMap(it, root); err != nil {
+				return err
+			}
 		}
 	}
+	return nil
 }
 
-func expandSnapshotString(s string, root map[string]any) string {
+func expandSnapshotString(s string, root map[string]any) (string, error) {
 	matches := snapshotPlaceholderRegexp.FindAllStringSubmatch(s, -1)
 	for _, match := range matches {
 		if len(match) != 2 {
 			continue
 		}
-		s = strings.ReplaceAll(s, match[0], lookupSnapshotPlaceholder(root, match[1]))
+		replacement, err := lookupSnapshotPlaceholder(root, match[1])
+		if err != nil {
+			return "", err
+		}
+		s = strings.ReplaceAll(s, match[0], replacement)
 	}
-	return s
+	return s, nil
 }
 
-func lookupSnapshotPlaceholder(root map[string]any, expr string) string {
+func lookupSnapshotPlaceholder(root map[string]any, expr string) (string, error) {
 	args := strings.SplitN(strings.TrimSpace(expr), ":", 2)
 	if val, ok := readSnapshotValue(root, args[0]); ok {
-		if s, ok := formatSnapshotScalar(val); ok {
-			return s
+		if val == nil {
+			return "", errSnapshotNullPlaceholder
 		}
-		return ""
+		if s, ok := formatSnapshotScalar(val); ok {
+			return s, nil
+		}
+		return "", nil
 	}
 	if len(args) > 1 {
-		return args[1]
+		return args[1], nil
 	}
-	return ""
+	return "", nil
 }
 
 func readSnapshotValue(values map[string]any, path string) (any, bool) {

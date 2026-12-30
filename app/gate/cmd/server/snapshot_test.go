@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"errors"
+	"io"
 	"log"
 	"log/slog"
 	"os"
@@ -10,11 +11,15 @@ import (
 	"runtime"
 	"testing"
 
+	"github.com/go-kratos/kratos/v3"
 	"github.com/go-kratos/kratos/v3/config"
 	"github.com/go-kratos/kratos/v3/config/env"
 	"github.com/go-kratos/kratos/v3/config/file"
 	"github.com/go-pantheon/fabrica-kit/profile"
+	"github.com/go-pantheon/fabrica-net/http/health"
+	"github.com/go-pantheon/janus/app/gate/internal/admission"
 	"github.com/go-pantheon/janus/app/gate/internal/conf"
+	"github.com/go-pantheon/janus/app/gate/internal/server"
 	"github.com/stretchr/testify/require"
 )
 
@@ -225,6 +230,209 @@ matrix:
 		}, got["matrix"])
 		require.Zero(t, src.watchCalls.Load())
 	})
+}
+
+//nolint:paralleltest // mutates process-wide env and default loggers to verify silent config_load rejection
+func TestSnapshotConfigNullPlaceholderRejectionAndContrasts(t *testing.T) {
+	clearGateStartupEnv(t)
+
+	var slogBuf, stdBuf bytes.Buffer
+	prevSlog := slog.Default()
+	prevStd := log.Writer()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&slogBuf, nil)))
+	log.SetOutput(&stdBuf)
+	t.Cleanup(func() {
+		slog.SetDefault(prevSlog)
+		log.SetOutput(prevStd)
+	})
+
+	const (
+		envSentinel      = "ENV_REDIS_SENTINEL_9988"
+		fallbackSentinel = "FALLBACK_REDIS_SENTINEL_7766"
+	)
+
+	rejectCases := []struct {
+		name string
+		env  map[string]string
+		yaml string
+	}{
+		{
+			name: "top-level null with default",
+			yaml: "REDIS_PASSWORD: null\ndata:\n  redis:\n    password: \"${REDIS_PASSWORD:" + fallbackSentinel + "}\"\n",
+		},
+		{
+			name: "top-level null without default",
+			yaml: "REDIS_PASSWORD: null\ndata:\n  redis:\n    password: \"${REDIS_PASSWORD}\"\n",
+		},
+		{
+			name: "top-level null overriding env value",
+			env:  map[string]string{"PANTHEON_REDIS_PASSWORD": envSentinel},
+			yaml: "REDIS_PASSWORD: null\ndata:\n  redis:\n    password: \"${REDIS_PASSWORD:" + fallbackSentinel + "}\"\n",
+		},
+		{
+			name: "nested null with default",
+			yaml: "nested:\n  password: null\ndata:\n  redis:\n    password: \"${nested.password:" + fallbackSentinel + "}\"\n",
+		},
+		{
+			name: "nested null without default",
+			yaml: "nested:\n  password: null\ndata:\n  redis:\n    password: \"${nested.password}\"\n",
+		},
+		{
+			name: "sequence string element referencing null",
+			yaml: "ETCD_ADDR: null\netcd:\n  endpoints:\n    - \"${ETCD_ADDR:127.0.0.1:2379}\"\n",
+		},
+		{
+			name: "sequence map element referencing null",
+			yaml: "ITEM_VALUE: null\nitems:\n  - password: \"${ITEM_VALUE:" + fallbackSentinel + "}\"\n",
+		},
+	}
+
+	for _, tc := range rejectCases {
+		t.Run(tc.name, func(t *testing.T) {
+			for k, v := range tc.env {
+				t.Setenv(k, v)
+			}
+			dir := t.TempDir()
+			require.NoError(t, os.WriteFile(filepath.Join(dir, "config.yaml"), []byte(tc.yaml), 0o600))
+
+			_, stage, err := loadGateConfig(dir)
+			require.ErrorIs(t, err, errSnapshotNullPlaceholder)
+			require.Equal(t, stageConfigLoad, stage)
+			require.NotContains(t, err.Error(), envSentinel)
+			require.NotContains(t, err.Error(), fallbackSentinel)
+			require.Empty(t, slogBuf.String())
+			require.Empty(t, stdBuf.String())
+		})
+	}
+
+	// Production startGate path must stop early at config_load before validation, listen, or dependency_init.
+	t.Run("startGate stops at config_load on null overriding env", func(t *testing.T) {
+		t.Setenv("PANTHEON_REDIS_PASSWORD", envSentinel)
+		dir := t.TempDir()
+		require.NoError(t, os.WriteFile(filepath.Join(dir, "config.yaml"), []byte(`
+REDIS_PASSWORD: null
+label:
+  service: "janus.gate.interface"
+  profile: "DEV"
+  color: "local"
+  language: "en"
+trace:
+  endpoint: localhost:4318
+log:
+  type: zap
+  level: info
+compress:
+  weak: 1024
+  strong: 2048
+server:
+  health: "127.0.0.1:8000"
+  tcp: { addr: "127.0.0.1:7001" }
+  ws: { addr: "127.0.0.1:7002", path: "/ws" }
+  kcp: { addr: "127.0.0.1:7003" }
+  http: { addr: "127.0.0.1:8100" }
+  grpc: { addr: "127.0.0.1:9100" }
+data:
+  redis:
+    addr: "127.0.0.1:6379"
+    password: "${REDIS_PASSWORD:`+fallbackSentinel+`}"
+`), 0o600))
+		require.NoError(t, os.WriteFile(filepath.Join(dir, "registry.yaml"), []byte("etcd:\n  endpoints:\n    - 127.0.0.1:2379\n"), 0o600))
+		require.NoError(t, os.WriteFile(filepath.Join(dir, "secret.yaml"), []byte("account_aes_key: k\nserver_cert_private_key: p\nclient_cert: c\n"), 0o600))
+
+		listenCalls := 0
+		deps := startupDeps{
+			loadConfig:   loadGateConfig,
+			initSecurity: func(*conf.Secret) error { t.Fatal("initSecurity must not run"); return nil },
+			initTrace:    func(string, string, string, string) error { t.Fatal("initTrace must not run"); return nil },
+			initXLog:     func(string, string, string, string, string, string, string) *slog.Logger { return slog.Default() },
+			listen: func(*admission.Gate) (io.Closer, error) {
+				listenCalls++
+				t.Fatal("listen must not run on config_load failure")
+				return nil, nil
+			},
+			buildApp: func(*conf.Server, *conf.Label, *conf.Registry, *conf.Data, *slog.Logger, *health.Server, *admission.Gate, *server.Deployment) (*kratos.App, func(), error) {
+				t.Fatal("buildApp must not run on config_load failure")
+				return nil, nil, nil
+			},
+		}
+
+		_, stage, err := startGate([]string{"-conf", dir}, deps)
+		require.ErrorIs(t, err, errSnapshotNullPlaceholder)
+		require.Equal(t, stageConfigLoad, stage)
+		require.Zero(t, listenCalls)
+		require.NotContains(t, err.Error(), envSentinel)
+		require.NotContains(t, err.Error(), fallbackSentinel)
+		require.Empty(t, slogBuf.String())
+		require.Empty(t, stdBuf.String())
+	})
+
+	// Contrast cases: unreferenced null, missing keys, explicit empty strings, valid values,
+	// sequences, and non-recursive nested sequences continue to work as before.
+	t.Run("unreferenced null missing empty valid and nested sequence succeed", func(t *testing.T) {
+		t.Setenv("PANTHEON_EMPTY_ENV", "")
+		t.Setenv("PANTHEON_VALID_ENV", "from-env")
+
+		dir := t.TempDir()
+		require.NoError(t, os.WriteFile(filepath.Join(dir, "config.yaml"), []byte(`
+UNUSED_NULL: null
+nested_unused:
+  val: null
+EMPTY_YAML: ""
+VALID_YAML: "from-yaml"
+NULL_FOR_NESTED_LIST: null
+resolved:
+  missing_with_default: "${MISSING_KEY:fallback-val}"
+  missing_no_default: "${MISSING_NO_DEFAULT}"
+  empty_yaml_with_default: "${EMPTY_YAML:should-not-use}"
+  empty_yaml_no_default: "${EMPTY_YAML}"
+  empty_env_with_default: "${EMPTY_ENV:should-not-use}"
+  valid_env: "${VALID_ENV:fallback}"
+  valid_yaml: "${VALID_YAML:fallback}"
+  seq:
+    - "${VALID_ENV:fallback}"
+    - "${MISSING_SEQ:seq-default}"
+    - "${EMPTY_YAML:unused}"
+    - item: "${VALID_YAML:fallback}"
+  nested_seq:
+    - - "${NULL_FOR_NESTED_LIST:kept-literal}"
+`), 0o600))
+
+		c := newSnapshotConfig(
+			env.NewSource(profile.OrgPrefix),
+			file.NewSource(dir),
+		)
+		require.NoError(t, c.Load())
+		var raw map[string]any
+		require.NoError(t, c.Scan(&raw))
+		require.NoError(t, c.Close())
+
+		resolved, ok := raw["resolved"].(map[string]any)
+		require.True(t, ok)
+		require.Equal(t, "fallback-val", resolved["missing_with_default"])
+		require.Empty(t, resolved["missing_no_default"])
+		require.Empty(t, resolved["empty_yaml_with_default"])
+		require.Empty(t, resolved["empty_yaml_no_default"])
+		require.Empty(t, resolved["empty_env_with_default"])
+		require.Equal(t, "from-env", resolved["valid_env"])
+		require.Equal(t, "from-yaml", resolved["valid_yaml"])
+		require.Equal(t, []any{
+			"from-env",
+			"seq-default",
+			"",
+			map[string]any{"item": "from-yaml"},
+		}, resolved["seq"])
+		require.Equal(t, []any{
+			[]any{"${NULL_FOR_NESTED_LIST:kept-literal}"},
+		}, resolved["nested_seq"])
+		require.Empty(t, slogBuf.String())
+		require.Empty(t, stdBuf.String())
+	})
+
+	// Loggers must be restored after silent rejection and contrast checks.
+	slog.Info("post-null-check-slog")
+	log.Print("post-null-check-stdlog")
+	require.Contains(t, slogBuf.String(), "post-null-check-slog")
+	require.Contains(t, stdBuf.String(), "post-null-check-stdlog")
 }
 
 //nolint:paralleltest // mutates process-wide default loggers to verify zero late watcher writes
