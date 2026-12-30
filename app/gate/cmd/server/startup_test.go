@@ -222,7 +222,7 @@ data:
 
 	// Close failure -> stage=config_close.
 	h := &fakeConfigHandle{closeErr: errors.New("close failed")}
-	_, stage, err = loadGateConfigWith(func() configHandle { return h })
+	_, stage, err = loadGateConfigHandle(h)
 	require.Error(t, err)
 	require.Equal(t, stageConfigClose, stage)
 	require.True(t, h.closed)
@@ -244,7 +244,6 @@ func TestStartGateValidationBeforeControlListener(t *testing.T) {
 	listenCalls := 0
 	deps := startupDeps{
 		loadConfig:   loadGateConfig,
-		initTime:     func(string) error { return nil },
 		initSecurity: func(*conf.Secret) error { return nil },
 		initTrace:    func(string, string, string, string) error { return nil },
 		initXLog:     func(string, string, string, string, string, string, string) *slog.Logger { return slog.Default() },
@@ -258,16 +257,16 @@ func TestStartGateValidationBeforeControlListener(t *testing.T) {
 		},
 	}
 
-	_, _, _, _, _, _, stage, err := startGate([]string{"-conf", emptyDir}, deps)
+	_, stage, err := startGate([]string{"-conf", emptyDir}, deps)
 	require.Error(t, err)
 	require.Equal(t, stageConfigRequired, stage)
 	require.Zero(t, listenCalls, "control listener must not start before config validation")
 
-	// Invalid deployment / security must also fail before control listen.
+	// Invalid security must also fail before control listen while keeping logs silent.
 	snap := validTestSnapshot()
 	deps.loadConfig = func(string) (*gateSnapshot, string, error) { return snap, "", nil }
 	deps.initSecurity = func(*conf.Secret) error { return errors.New("bad secret key") }
-	_, _, _, _, _, _, stage, err = startGate(nil, deps)
+	_, stage, err = startGate(nil, deps)
 	require.Error(t, err)
 	require.Equal(t, stageConfigRequired, stage)
 	require.Zero(t, listenCalls)
@@ -291,7 +290,6 @@ func TestStartGateDependencyInitPanicAndRuntimeLogRestore(t *testing.T) {
 	baseDeps := func() startupDeps {
 		return startupDeps{
 			loadConfig:   func(string) (*gateSnapshot, string, error) { return snap, "", nil },
-			initTime:     func(string) error { return nil },
 			initSecurity: func(*conf.Secret) error { return nil },
 			initTrace:    func(string, string, string, string) error { return nil },
 			initXLog: func(string, string, string, string, string, string, string) *slog.Logger {
@@ -334,6 +332,32 @@ func TestStartGateDependencyInitPanicAndRuntimeLogRestore(t *testing.T) {
 	require.ErrorIs(t, err, errStartupPanic)
 	require.Equal(t, stageStartupPanic, stage)
 	require.Equal(t, int32(1), ctrl2.closed.Load())
+	require.Empty(t, slogBuf.String())
+	require.Empty(t, stdBuf.String())
+
+	// 2b. Panic during logger installation after buildApp succeeds must clean up app + control silently and restore loggers.
+	var cleanup2b atomic.Int32
+	ctrl2b := &fakeCloser{onCall: func() {
+		slog.Error("ctrl-cleanup-secret-444")
+		log.Print("ctrl-cleanup-std-444")
+	}}
+	deps2b := baseDeps()
+	deps2b.listen = func(*admission.Gate) (io.Closer, error) { return ctrl2b, nil }
+	deps2b.buildApp = func(*conf.Server, *conf.Label, *conf.Registry, *conf.Data, *slog.Logger, *health.Server, *admission.Gate, *server.Deployment) (*kratos.App, func(), error) {
+		return kratos.New(), func() {
+			cleanup2b.Add(1)
+			slog.Error("app-cleanup-secret-444")
+			log.Print("app-cleanup-std-444")
+		}, nil
+	}
+	deps2b.initXLog = func(string, string, string, string, string, string, string) *slog.Logger {
+		panic("XLOG_INIT_PANIC_SECRET_444")
+	}
+	stage, err = runGate(nil, deps2b)
+	require.ErrorIs(t, err, errStartupPanic)
+	require.Equal(t, stageStartupPanic, stage)
+	require.Equal(t, int32(1), cleanup2b.Load(), "app cleanup must run if logger install panics")
+	require.Equal(t, int32(1), ctrl2b.closed.Load(), "control listener must close if logger install panics")
 	require.Empty(t, slogBuf.String())
 	require.Empty(t, stdBuf.String())
 

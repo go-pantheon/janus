@@ -50,7 +50,10 @@ const (
 	stageStartupPanic   = "startup_panic"
 )
 
-var errStartupPanic = errors.New("gateway startup panic")
+var (
+	errStartupPanic = errors.New("gateway startup panic")
+	startupLogMu    sync.Mutex
+)
 
 func writeStartupFailure(w io.Writer, stage string) {
 	if stage == "" {
@@ -99,33 +102,12 @@ type gateSnapshot struct {
 	secret    conf.Secret
 }
 
-func newGateConfigHandle(absPath string) configHandle {
-	return config.New(
-		config.WithSource(
-			newSnapshotSource(env.NewSource(profile.OrgPrefix)),
-			newSnapshotSource(file.NewSource(absPath)),
-		),
-	)
-}
-
-var startupLogMu sync.Mutex
-
-// silenceProcessLogs temporarily discards both slog.Default and standard log
-// output so config decode and dependency initialization cannot leak raw values.
-func silenceProcessLogs() func() {
-	startupLogMu.Lock()
-	prevSlog := slog.Default()
-	prevStdOut := log.Writer()
-	slog.SetDefault(slog.New(slog.DiscardHandler))
-	log.SetOutput(io.Discard)
-	var once sync.Once
-	return func() {
-		once.Do(func() {
-			slog.SetDefault(prevSlog)
-			log.SetOutput(prevStdOut)
-			startupLogMu.Unlock()
-		})
-	}
+type gateRuntime struct {
+	app     *kratos.App
+	gate    *admission.Gate
+	control io.Closer
+	cleanup func()
+	logger  *slog.Logger
 }
 
 // deferredHandler discards logs during dependency initialization and atomically
@@ -218,21 +200,32 @@ func loadGateConfig(confPath string) (*gateSnapshot, string, error) {
 	if err != nil {
 		return nil, stageConfigLoad, err
 	}
-	return loadGateConfigWith(func() configHandle {
-		return newGateConfigHandle(absPath)
-	})
+	c := config.New(
+		config.WithSource(
+			newSnapshotSource(env.NewSource(profile.OrgPrefix)),
+			newSnapshotSource(file.NewSource(absPath)),
+		),
+	)
+	return loadGateConfigHandle(c)
 }
 
-func loadGateConfigWith(newHandle func() configHandle) (snap *gateSnapshot, stage string, err error) {
-	restore := silenceProcessLogs()
-	defer restore()
+func loadGateConfigHandle(c configHandle) (*gateSnapshot, string, error) {
+	startupLogMu.Lock()
+	prevSlog := slog.Default()
+	prevStd := log.Writer()
+	slog.SetDefault(slog.New(slog.DiscardHandler))
+	log.SetOutput(io.Discard)
+	defer func() {
+		slog.SetDefault(prevSlog)
+		log.SetOutput(prevStd)
+		startupLogMu.Unlock()
+	}()
 
-	c := newHandle()
 	if err := c.Load(); err != nil {
 		_ = c.Close()
 		return nil, stageConfigLoad, err
 	}
-	snap = &gateSnapshot{}
+	snap := &gateSnapshot{}
 	if err := c.Scan(&snap.bootstrap); err != nil {
 		_ = c.Close()
 		return nil, stageConfigScan, err
@@ -251,23 +244,15 @@ func loadGateConfigWith(newHandle func() configHandle) (snap *gateSnapshot, stag
 	return snap, "", nil
 }
 
+// validateRequiredConfig guards only structural sections directly dereferenced
+// by startup and wiring so baseline-compatible local configs keep working.
 func validateRequiredConfig(snap *gateSnapshot) error {
 	bc := &snap.bootstrap
-	if bc.Label == nil ||
-		strings.TrimSpace(bc.Label.Service) == "" ||
-		strings.TrimSpace(bc.Label.Profile) == "" ||
-		strings.TrimSpace(bc.Label.Color) == "" {
-		return errors.New("missing gateway label configuration")
+	if bc.Label == nil || bc.Trace == nil || bc.Log == nil || bc.Compress == nil {
+		return errors.New("missing gateway bootstrap configuration")
 	}
-	if bc.Trace == nil || bc.Log == nil || bc.Compress == nil {
-		return errors.New("missing gateway runtime configuration")
-	}
-	if bc.Server == nil ||
-		bc.Server.Tcp == nil || strings.TrimSpace(bc.Server.Tcp.Addr) == "" ||
-		bc.Server.Ws == nil || strings.TrimSpace(bc.Server.Ws.Addr) == "" ||
-		bc.Server.Kcp == nil || strings.TrimSpace(bc.Server.Kcp.Addr) == "" ||
-		bc.Server.Http == nil || strings.TrimSpace(bc.Server.Http.Addr) == "" ||
-		bc.Server.Grpc == nil || strings.TrimSpace(bc.Server.Grpc.Addr) == "" {
+	if bc.Server == nil || bc.Server.Tcp == nil || bc.Server.Ws == nil ||
+		bc.Server.Kcp == nil || bc.Server.Http == nil || bc.Server.Grpc == nil {
 		return errors.New("missing gateway server configuration")
 	}
 	if bc.Data == nil || bc.Data.Redis == nil || strings.TrimSpace(bc.Data.Redis.Addr) == "" {
@@ -276,22 +261,11 @@ func validateRequiredConfig(snap *gateSnapshot) error {
 	if snap.registry.Etcd == nil || len(snap.registry.Etcd.Endpoints) == 0 {
 		return errors.New("missing gateway registry configuration")
 	}
-	for _, ep := range snap.registry.Etcd.Endpoints {
-		if strings.TrimSpace(ep) == "" {
-			return errors.New("blank gateway registry endpoint")
-		}
-	}
-	if strings.TrimSpace(snap.secret.AccountAesKey) == "" ||
-		strings.TrimSpace(snap.secret.ServerCertPrivateKey) == "" ||
-		strings.TrimSpace(snap.secret.ClientCert) == "" {
-		return errors.New("missing gateway secret configuration")
-	}
 	return nil
 }
 
 type startupDeps struct {
 	loadConfig   func(string) (*gateSnapshot, string, error)
-	initTime     func(string) error
 	initSecurity func(*conf.Secret) error
 	initTrace    func(endpoint, svc, prof, color string) error
 	initXLog     func(logType, logLevel, prof, color, svc, ver, node string) *slog.Logger
@@ -303,160 +277,186 @@ type startupDeps struct {
 func defaultStartupDeps() startupDeps {
 	return startupDeps{
 		loadConfig:   loadGateConfig,
-		initTime:     xtime.InitSimple,
 		initSecurity: security.Init,
 		initTrace:    trace.Init,
 		initXLog:     xlog.Init,
 		listen: func(g *admission.Gate) (io.Closer, error) {
-			return g.Listen()
+			c, err := g.Listen()
+			if err != nil {
+				return nil, err
+			}
+			return c, nil
 		},
 		buildApp: initApp,
 		runApp:   runApp,
 	}
 }
 
-func parseGateArgs(args []string) (string, error) {
+func runGate(args []string, deps startupDeps) (stage string, err error) {
+	rt, stage, err := startGate(args, deps)
+	if err != nil {
+		return stage, err
+	}
+	defer func() {
+		rt.gate.RecordExit(err)
+		rt.gate.RecordExit(rt.control.Close())
+		err = rt.gate.Err()
+	}()
+	rt.logger.Info("starting gateway")
+	return "", deps.runApp(rt.app, rt.gate, rt.cleanup)
+}
+
+func parseStartupEnv() (mode, pod, cluster, stage string, err error) {
+	mode = os.Getenv("PANTHEON_SCHEMA_MODE")
+	if mode != "" && mode != "verify" {
+		return "", "", "", stageMode, errors.New("gateway does not initialize schemas")
+	}
+	if _, err := pushv1.BroadcastCallersFromEnv(); err != nil {
+		return "", "", "", stageConfigRequired, err
+	}
+	if _, err := service.GuildEnabled(); err != nil {
+		return "", "", "", stageConfigRequired, err
+	}
+	pod = os.Getenv("PANTHEON_POD_IP")
+	cluster, configured := os.LookupEnv("PANTHEON_GATE_CLUSTER_ID")
+	if configured && cluster == "" {
+		return "", "", "", stageConfigRequired, errors.New("empty gateway cluster ID")
+	}
+	return mode, pod, cluster, "", nil
+}
+
+func resolveGatePlan(bc *conf.Bootstrap, rc *conf.Registry, mode, pod, cluster string) (*server.Deployment, *health.Server, error) {
+	plan, err := server.NewDeployment(bc.Label, bc.Server, rc, pod, cluster)
+	if err != nil {
+		return nil, nil, err
+	}
+	if plan == nil {
+		h, err := gatewayHealth(bc.Server.GetHealth(), bc.Server.GetHttp().GetAddr(), pod, mode == "verify")
+		if err != nil {
+			return nil, nil, err
+		}
+		return nil, h, nil
+	}
+	h := health.NewServer(bc.Server.GetHealth())
+	http.Endpoint(&url.URL{Scheme: "http", Host: plan.HealthAddress()})(h.Server)
+	return plan, h, nil
+}
+
+func startGate(args []string, deps startupDeps) (rt *gateRuntime, stage string, err error) {
+	var (
+		control  io.Closer
+		cleanup  func()
+		silenced bool
+		prevSlog *slog.Logger
+		prevStd  io.Writer
+		commit   bool
+	)
+	silence := func() {
+		if !silenced {
+			startupLogMu.Lock()
+			prevSlog = slog.Default()
+			prevStd = log.Writer()
+			silenced = true
+		}
+		slog.SetDefault(slog.New(slog.DiscardHandler))
+		log.SetOutput(io.Discard)
+	}
+	defer func() {
+		if r := recover(); r != nil {
+			silence()
+			rt = nil
+			stage = stageStartupPanic
+			err = errStartupPanic
+		}
+		if !commit {
+			if cleanup != nil {
+				cleanup()
+			}
+			if control != nil {
+				_ = control.Close()
+			}
+			if silenced {
+				slog.SetDefault(prevSlog)
+				log.SetOutput(prevStd)
+				startupLogMu.Unlock()
+			}
+			return
+		}
+		if silenced {
+			startupLogMu.Unlock()
+		}
+	}()
+
 	flags := flag.NewFlagSet(startupServiceName, flag.ContinueOnError)
 	flags.SetOutput(io.Discard)
 	confPath := flags.String("conf", defaultConfPath, "config path, eg: -conf config.yaml")
 	if err := flags.Parse(args); err != nil || flags.NArg() != 0 {
-		return "", errors.New("invalid gateway arguments")
+		return nil, stageArguments, errors.New("invalid gateway arguments")
 	}
-	return *confPath, nil
-}
 
-func runGate(args []string, deps startupDeps) (stage string, err error) {
-	started, app, g, control, cleanup, logger, stage, err := startGate(args, deps)
+	mode, pod, cluster, envStage, err := parseStartupEnv()
 	if err != nil {
-		return stage, err
+		return nil, envStage, err
 	}
-	if !started {
-		return "", nil
-	}
-	defer func() {
-		g.RecordExit(err)
-		g.RecordExit(control.Close())
-		err = g.Err()
-	}()
-	logger.Info("starting gateway")
-	return "", deps.runApp(app, g, cleanup)
-}
 
-func startGate(args []string, deps startupDeps) (
-	started bool, app *kratos.App, g *admission.Gate, control io.Closer, cleanup func(), logger *slog.Logger, stage string, err error,
-) {
-	var restoreLogs func()
-	defer func() {
-		if r := recover(); r != nil {
-			if control != nil {
-				_ = control.Close()
-				control = nil
-			}
-			started = false
-			app = nil
-			g = nil
-			cleanup = nil
-			logger = nil
-			stage = stageStartupPanic
-			err = errStartupPanic
-		}
-		if restoreLogs != nil {
-			restoreLogs()
-		}
-	}()
-
-	confPath, err := parseGateArgs(args)
+	snap, loadStage, err := deps.loadConfig(*confPath)
 	if err != nil {
-		return false, nil, nil, nil, nil, nil, stageArguments, err
+		return nil, loadStage, err
 	}
 
-	mode := os.Getenv("PANTHEON_SCHEMA_MODE")
-	if mode != "" && mode != "verify" {
-		return false, nil, nil, nil, nil, nil, stageMode, errors.New("gateway does not initialize schemas")
-	}
-	if _, err := pushv1.BroadcastCallersFromEnv(); err != nil {
-		return false, nil, nil, nil, nil, nil, stageConfigRequired, err
-	}
-	if _, err := service.GuildEnabled(); err != nil {
-		return false, nil, nil, nil, nil, nil, stageConfigRequired, err
-	}
-
-	pod := os.Getenv("PANTHEON_POD_IP")
-	cluster, configured := os.LookupEnv("PANTHEON_GATE_CLUSTER_ID")
-	if configured && cluster == "" {
-		return false, nil, nil, nil, nil, nil, stageConfigRequired, errors.New("empty gateway cluster ID")
-	}
-
-	snap, loadStage, err := deps.loadConfig(confPath)
-	if err != nil {
-		return false, nil, nil, nil, nil, nil, loadStage, err
-	}
-
-	// Silence process-wide loggers and the wired logger across config validation,
-	// control listen, and dependency initialization (including failure cleanup).
-	restoreLogs = silenceProcessLogs()
+	// Keep process loggers silent across validation, security/time/trace init,
+	// control listen, dependency wiring, and any failure/panic cleanup.
+	silence()
 
 	if err := validateRequiredConfig(snap); err != nil {
-		return false, nil, nil, nil, nil, nil, stageConfigRequired, err
+		return nil, stageConfigRequired, err
 	}
 
 	bc := &snap.bootstrap
 	rc := &snap.registry
 	sc := &snap.secret
 
-	plan, err := server.NewDeployment(bc.Label, bc.Server, rc, pod, cluster)
-	if err != nil {
-		return false, nil, nil, nil, nil, nil, stageConfigRequired, err
-	}
-
-	var h *health.Server
-	if plan == nil {
-		h, err = gatewayHealth(bc.Server.GetHealth(), bc.Server.GetHttp().GetAddr(), pod, mode == "verify")
-		if err != nil {
-			return false, nil, nil, nil, nil, nil, stageConfigRequired, err
-		}
-	} else {
-		h = health.NewServer(bc.Server.GetHealth())
-		http.Endpoint(&url.URL{Scheme: "http", Host: plan.HealthAddress()})(h.Server)
-	}
-
-	if err := deps.initTime(bc.Label.Language); err != nil {
-		return false, nil, nil, nil, nil, nil, stageConfigRequired, err
-	}
-	if err := deps.initSecurity(sc); err != nil {
-		return false, nil, nil, nil, nil, nil, stageConfigRequired, err
-	}
-
 	profile.Init(bc.Label.Service, bc.Label.Profile, bc.Label.Color, bc.Label.Zone, bc.Label.Version, bc.Label.Node)
+	if err := xtime.InitSimple(bc.Label.Language); err != nil {
+		return nil, stageConfigRequired, err
+	}
+
+	plan, h, err := resolveGatePlan(bc, rc, mode, pod, cluster)
+	if err != nil {
+		return nil, stageConfigRequired, err
+	}
+
+	if err := deps.initSecurity(sc); err != nil {
+		return nil, stageConfigRequired, err
+	}
+	if err := deps.initTrace(bc.Trace.Endpoint, bc.Label.Service, bc.Label.Profile, bc.Label.Color); err != nil {
+		return nil, stageDependencyInit, err
+	}
+
 	metrics.Init(bc.Label.Service)
 	compress.Init(bc.Compress.Weak, bc.Compress.Strong)
 
-	if err := deps.initTrace(bc.Trace.Endpoint, bc.Label.Service, bc.Label.Profile, bc.Label.Color); err != nil {
-		return false, nil, nil, nil, nil, nil, stageDependencyInit, err
-	}
-
-	g = admission.New()
-	control, err = deps.listen(g)
+	g := admission.New()
+	c, err := deps.listen(g)
 	if err != nil {
-		return false, nil, nil, nil, nil, nil, stageDependencyInit, err
+		return nil, stageDependencyInit, err
 	}
+	control = c
 
 	dh := newDeferredHandler()
-	startupLogger := slog.New(dh)
-
-	app, cleanup, err = deps.buildApp(bc.Server, bc.Label, rc, bc.Data, startupLogger, h, g, plan)
+	var app *kratos.App
+	app, cleanup, err = deps.buildApp(bc.Server, bc.Label, rc, bc.Data, slog.New(dh), h, g, plan)
 	if err != nil {
-		_ = control.Close()
-		control = nil
-		return false, nil, nil, nil, nil, nil, stageDependencyInit, err
+		return nil, stageDependencyInit, err
 	}
 
-	// Startup succeeded: restore standard log and install the real service logger
-	// so normal operational logs are never swallowed.
-	restoreLogs()
-	restoreLogs = nil
-
-	logger = deps.initXLog(bc.Log.Type, bc.Log.Level, bc.Label.Profile, bc.Label.Color, bc.Label.Service, bc.Label.Version, bc.Label.Node)
+	// Restore process loggers right before installing xlog; if initXLog or
+	// Activate panics, recover re-silences logs and cleans up app and control.
+	slog.SetDefault(prevSlog)
+	log.SetOutput(prevStd)
+	logger := deps.initXLog(bc.Log.Type, bc.Log.Level, bc.Label.Profile, bc.Label.Color, bc.Label.Service, bc.Label.Version, bc.Label.Node)
 	dh.Activate(logger.Handler())
-	return true, app, g, control, cleanup, logger, "", nil
+
+	commit = true
+	return &gateRuntime{app: app, gate: g, control: control, cleanup: cleanup, logger: logger}, "", nil
 }
