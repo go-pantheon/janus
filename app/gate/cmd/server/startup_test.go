@@ -12,6 +12,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -415,9 +416,9 @@ func TestStartGateLifecycleLogGateRegistrationFailurePanicAndRestore(t *testing.
 	}
 	deps4.buildApp = func(_ *conf.Server, _ *conf.Label, _ *conf.Registry, _ *conf.Data, logger *slog.Logger, _ *health.Server, g *admission.Gate, _ *server.Deployment) (*kratos.App, func(), error) {
 		srv := &lifecycleTestServer{logger: logger, stopCh: make(chan struct{})}
-		regSrv := &callbackTestServer{onStart: func(context.Context) error {
+		regSrv := newCallbackTestServer(func(context.Context, <-chan struct{}) error {
 			return activateRuntimeLogger(logger)
-		}}
+		})
 		app := kratos.New(
 			kratos.Logger(logger),
 			kratos.Server(srv, regSrv),
@@ -453,7 +454,7 @@ func TestStartGateLifecycleLogGateRegistrationFailurePanicAndRestore(t *testing.
 		wiredChild.Info("MUST_NOT_APPEAR_DURING_INIT")
 		srv := &lifecycleTestServer{logger: logger, stopCh: make(chan struct{})}
 		var app *kratos.App
-		regSrv := &callbackTestServer{onStart: func(ctx context.Context) error {
+		regSrv := newCallbackTestServer(func(ctx context.Context, stop <-chan struct{}) error {
 			if err := activateRuntimeLogger(logger); err != nil {
 				return err
 			}
@@ -461,9 +462,15 @@ func TestStartGateLifecycleLogGateRegistrationFailurePanicAndRestore(t *testing.
 			log.Print("runtime-std-log")
 			safeRedisLogger{}.Printf(ctx, "dial %s failed", "127.0.0.1:LARES_R57_SENTINEL:6379")
 			go func() { _ = app.Stop() }()
-			<-ctx.Done()
-			return nil
-		}}
+			select {
+			case <-stop:
+				return nil
+			case <-ctx.Done():
+				return nil
+			case <-time.After(2 * time.Second):
+				return errors.New("timed out waiting for callback server stop")
+			}
+		})
 		app = kratos.New(
 			kratos.Logger(logger),
 			kratos.Server(srv, regSrv),
@@ -487,11 +494,20 @@ func TestStartGateLifecycleLogGateRegistrationFailurePanicAndRestore(t *testing.
 }
 
 type callbackTestServer struct {
-	onStart func(context.Context) error
+	onStart func(context.Context, <-chan struct{}) error
+	stopCh  chan struct{}
+	once    sync.Once
 }
 
-func (s *callbackTestServer) Start(ctx context.Context) error { return s.onStart(ctx) }
-func (*callbackTestServer) Stop(context.Context) error        { return nil }
+func newCallbackTestServer(onStart func(context.Context, <-chan struct{}) error) *callbackTestServer {
+	return &callbackTestServer{onStart: onStart, stopCh: make(chan struct{})}
+}
+
+func (s *callbackTestServer) Start(ctx context.Context) error { return s.onStart(ctx, s.stopCh) }
+func (s *callbackTestServer) Stop(context.Context) error {
+	s.once.Do(func() { close(s.stopCh) })
+	return nil
+}
 
 //nolint:paralleltest // verifies process-wide redis logger and etcd discovery logger silence
 func TestSafeRedisAndEtcdLoggersNoRawLeak(t *testing.T) {
