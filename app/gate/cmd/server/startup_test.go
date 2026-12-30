@@ -613,13 +613,24 @@ func TestGateBinaryStartupSubprocessContracts(t *testing.T) {
 	require.Empty(t, stdout)
 	require.Equal(t, "gate startup failed stage=config_required\n", stderr)
 
-	// 5. Invalid CLI argument -> stage=arguments, no raw argument value.
+	// 5. Help flags (-h / --help) print fixed usage and exit 0; invalid CLI args exit non-zero with stage=arguments and no raw value.
+	for _, flagArg := range []string{"-h", "--help"} {
+		code, stdout, stderr = runBin([]string{flagArg})
+		require.Zero(t, code, "flag=%s must exit 0", flagArg)
+		require.Empty(t, stderr, "flag=%s must not emit startup failure", flagArg)
+		require.Contains(t, stdout, "Usage of gate:")
+		require.Contains(t, stdout, "-conf")
+		require.NotContains(t, stdout, "gate startup failed")
+	}
+
 	const argSecret = "ARG_SENTINEL_99999"
-	code, stdout, stderr = runBin([]string{"-unknown=" + argSecret})
-	require.NotZero(t, code)
-	require.Empty(t, stdout)
-	require.Equal(t, "gate startup failed stage=arguments\n", stderr)
-	require.NotContains(t, stderr, argSecret)
+	for _, badArgs := range [][]string{{"-unknown=" + argSecret}, {"-unknown=" + argSecret, "-h"}, {"-conf", emptyObjDir, argSecret}} {
+		code, stdout, stderr = runBin(badArgs)
+		require.NotZero(t, code)
+		require.Empty(t, stdout)
+		require.Equal(t, "gate startup failed stage=arguments\n", stderr)
+		require.NotContains(t, stderr, argSecret)
+	}
 
 	// 6. Invalid feature env -> stage=config_required, no raw env value.
 	const envSentinel = "GUILD_ENV_SENTINEL_55555"

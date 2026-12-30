@@ -411,7 +411,7 @@ func runGate(args []string, deps startupDeps) (stage string, err error) {
 	installSafeRedisLogger()
 
 	rt, stage, err := startGate(args, deps)
-	if err != nil {
+	if err != nil || rt == nil {
 		return stage, err
 	}
 	defer func() {
@@ -516,7 +516,15 @@ func startGate(args []string, deps startupDeps) (rt *gateRuntime, stage string, 
 	flags := flag.NewFlagSet(startupServiceName, flag.ContinueOnError)
 	flags.SetOutput(io.Discard)
 	confPath := flags.String("conf", defaultConfPath, "config path, eg: -conf config.yaml")
-	if err := flags.Parse(args); err != nil || flags.NArg() != 0 {
+	if err := flags.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			flags.SetOutput(os.Stdout)
+			flags.Usage()
+			return nil, "", nil
+		}
+		return nil, stageArguments, errors.New("invalid gateway arguments")
+	}
+	if flags.NArg() != 0 {
 		return nil, stageArguments, errors.New("invalid gateway arguments")
 	}
 

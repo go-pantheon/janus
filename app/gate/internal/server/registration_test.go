@@ -761,8 +761,8 @@ func TestRegistrationOnRegisteredGateRaces(t *testing.T) {
 		}}
 		reg = newRegistration(g, rr, func(context.Context) bool { return true }, func(context.Context, *registry.ServiceInstance) bool { return true })
 		reg.OnRegistered(func() error { opened.Add(1); return nil })
-		app := kratos.New(kratos.ID(g.ID()), kratos.Endpoint(endpoint), kratos.Server(reg))
-		require.ErrorIs(t, app.Run(), errRegistrationAborted)
+		app := kratos.New(kratos.ID(g.ID()), kratos.Endpoint(endpoint), kratos.Server(reg), kratos.AfterStop(g.AfterStop))
+		require.ErrorIs(t, app.Run(), context.Canceled)
 		require.Zero(t, opened.Load())
 		require.Equal(t, int32(1), rr.deregister.Load())
 	}
@@ -778,8 +778,8 @@ func TestRegistrationOnRegisteredGateRaces(t *testing.T) {
 		}}
 		reg := newRegistration(g, rr, func(context.Context) bool { return true }, func(context.Context, *registry.ServiceInstance) bool { return true })
 		reg.OnRegistered(func() error { opened.Add(1); return nil })
-		app := kratos.New(kratos.ID(g.ID()), kratos.Endpoint(endpoint), kratos.Server(reg))
-		require.ErrorIs(t, app.Run(), errRegistrationAborted)
+		app := kratos.New(kratos.ID(g.ID()), kratos.Endpoint(endpoint), kratos.Server(reg), kratos.AfterStop(g.AfterStop))
+		require.ErrorIs(t, app.Run(), context.Canceled)
 		require.Zero(t, opened.Load())
 		require.Equal(t, int32(1), rr.deregister.Load())
 	}
@@ -788,14 +788,17 @@ func TestRegistrationOnRegisteredGateRaces(t *testing.T) {
 	{
 		g := admission.New()
 		var opened atomic.Int32
+		probeErr := errors.New("probe retired")
 		rr := &hookRegistrar{register: func(context.Context, *registry.ServiceInstance) error {
-			g.Fail(errors.New("probe retired"))
+			g.Fail(probeErr)
 			return nil
 		}}
 		reg := newRegistration(g, rr, func(context.Context) bool { return true }, func(context.Context, *registry.ServiceInstance) bool { return true })
 		reg.OnRegistered(func() error { opened.Add(1); return nil })
-		app := kratos.New(kratos.ID(g.ID()), kratos.Endpoint(endpoint), kratos.Server(reg))
-		require.ErrorIs(t, app.Run(), errRegistrationAborted)
+		app := kratos.New(kratos.ID(g.ID()), kratos.Endpoint(endpoint), kratos.Server(reg), kratos.AfterStop(g.AfterStop))
+		err := app.Run()
+		require.ErrorIs(t, err, probeErr)
+		require.ErrorIs(t, err, context.Canceled)
 		require.Zero(t, opened.Load())
 		require.Equal(t, int32(1), rr.deregister.Load())
 	}
