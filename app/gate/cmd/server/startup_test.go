@@ -14,15 +14,18 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/go-kratos/kratos/v3"
 	"github.com/go-kratos/kratos/v3/config"
 	"github.com/go-pantheon/fabrica-net/http/health"
 	"github.com/go-pantheon/fabrica-util/security/certificate"
 	"github.com/go-pantheon/janus/app/gate/internal/admission"
+	"github.com/go-pantheon/janus/app/gate/internal/client"
 	"github.com/go-pantheon/janus/app/gate/internal/conf"
 	"github.com/go-pantheon/janus/app/gate/internal/intra/net/service"
 	"github.com/go-pantheon/janus/app/gate/internal/server"
+	"github.com/redis/go-redis/v9"
 	"github.com/stretchr/testify/require"
 )
 
@@ -63,6 +66,39 @@ func (c *fakeCloser) Close() error {
 	c.closed.Add(1)
 	if c.onCall != nil {
 		c.onCall()
+	}
+	return nil
+}
+
+type lifecycleTestServer struct {
+	logger   *slog.Logger
+	startErr error
+	stopped  atomic.Int32
+	stopCh   chan struct{}
+}
+
+func (s *lifecycleTestServer) Start(ctx context.Context) error {
+	s.logger.Info("listening on profile/node sentinel", "profile", "DEV", "node", "gate-secret-node")
+	if s.startErr != nil {
+		return s.startErr
+	}
+	select {
+	case <-ctx.Done():
+		return nil
+	case <-s.stopCh:
+		return nil
+	}
+}
+
+func (s *lifecycleTestServer) Stop(context.Context) error {
+	s.stopped.Add(1)
+	s.logger.Info("stopping server sentinel", "profile", "DEV", "node", "gate-secret-node")
+	if s.stopCh != nil {
+		select {
+		case <-s.stopCh:
+		default:
+			close(s.stopCh)
+		}
 	}
 	return nil
 }
@@ -273,7 +309,7 @@ func TestStartGateValidationBeforeControlListener(t *testing.T) {
 }
 
 //nolint:paralleltest // mutates process-wide env and default loggers
-func TestStartGateDependencyInitPanicAndRuntimeLogRestore(t *testing.T) {
+func TestStartGateLifecycleLogGateRegistrationFailurePanicAndRestore(t *testing.T) {
 	clearGateStartupEnv(t)
 
 	var slogBuf, stdBuf bytes.Buffer
@@ -297,11 +333,11 @@ func TestStartGateDependencyInitPanicAndRuntimeLogRestore(t *testing.T) {
 				slog.SetDefault(l)
 				return l
 			},
-			runApp: func(*kratos.App, *admission.Gate, func()) error { return nil },
+			runApp: runApp,
 		}
 	}
 
-	// 1. dependency_init failure silences wired logger, slog.Default, stdlog, and control.Close cleanup.
+	// 1. dependency_init failure during buildApp silences wired logger, slog.Default, stdlog, and control.Close cleanup.
 	ctrl1 := &fakeCloser{onCall: func() {
 		slog.Error("cleanup-raw-secret-111")
 		log.Print("cleanup-std-secret-111")
@@ -321,7 +357,7 @@ func TestStartGateDependencyInitPanicAndRuntimeLogRestore(t *testing.T) {
 	require.Empty(t, slogBuf.String())
 	require.Empty(t, stdBuf.String())
 
-	// 2. startup_panic recovers cleanly, closes control listener, and leaks nothing.
+	// 2. startup_panic during buildApp recovers cleanly, closes control listener, and leaks nothing.
 	ctrl2 := &fakeCloser{}
 	deps2 := baseDeps()
 	deps2.listen = func(*admission.Gate) (io.Closer, error) { return ctrl2, nil }
@@ -335,29 +371,70 @@ func TestStartGateDependencyInitPanicAndRuntimeLogRestore(t *testing.T) {
 	require.Empty(t, slogBuf.String())
 	require.Empty(t, stdBuf.String())
 
-	// 2b. Panic during logger installation after buildApp succeeds must clean up app + control silently and restore loggers.
-	var cleanup2b atomic.Int32
-	ctrl2b := &fakeCloser{onCall: func() {
-		slog.Error("ctrl-cleanup-secret-444")
-		log.Print("ctrl-cleanup-std-444")
+	// 3. Simulated registration failure inside kratos.App.Run keeps listening/stopping/cleanup logs silent.
+	var cleanup3 atomic.Int32
+	ctrl3 := &fakeCloser{onCall: func() {
+		slog.Error("reg-fail-ctrl-secret")
+		log.Print("reg-fail-ctrl-std")
 	}}
-	deps2b := baseDeps()
-	deps2b.listen = func(*admission.Gate) (io.Closer, error) { return ctrl2b, nil }
-	deps2b.buildApp = func(*conf.Server, *conf.Label, *conf.Registry, *conf.Data, *slog.Logger, *health.Server, *admission.Gate, *server.Deployment) (*kratos.App, func(), error) {
-		return kratos.New(), func() {
-			cleanup2b.Add(1)
-			slog.Error("app-cleanup-secret-444")
-			log.Print("app-cleanup-std-444")
+	deps3 := baseDeps()
+	deps3.listen = func(*admission.Gate) (io.Closer, error) { return ctrl3, nil }
+	deps3.buildApp = func(_ *conf.Server, _ *conf.Label, _ *conf.Registry, _ *conf.Data, logger *slog.Logger, _ *health.Server, g *admission.Gate, _ *server.Deployment) (*kratos.App, func(), error) {
+		peer := &lifecycleTestServer{logger: logger, stopCh: make(chan struct{})}
+		failingReg := &lifecycleTestServer{logger: logger, startErr: errors.New("etcd register failed")}
+		app := kratos.New(
+			kratos.Logger(logger),
+			kratos.Server(peer, failingReg),
+			kratos.BeforeStop(g.BeforeStop),
+			kratos.AfterStop(g.AfterStop),
+		)
+		return app, func() {
+			cleanup3.Add(1)
+			slog.Error("reg-fail-cleanup-secret")
+			log.Print("reg-fail-cleanup-std")
 		}, nil
 	}
-	deps2b.initXLog = func(string, string, string, string, string, string, string) *slog.Logger {
-		panic("XLOG_INIT_PANIC_SECRET_444")
+	stage, err = runGate(nil, deps3)
+	require.Error(t, err)
+	require.Equal(t, stageDependencyInit, stage)
+	require.Equal(t, int32(1), cleanup3.Load())
+	require.Equal(t, int32(1), ctrl3.closed.Load())
+	require.Empty(t, slogBuf.String(), "Kratos start/stop and cleanup logs must stay silent on registration failure")
+	require.Empty(t, stdBuf.String())
+
+	// 4. Panic during registration-callback logger install cleans up app + control silently and exits startup_panic.
+	var cleanup4 atomic.Int32
+	ctrl4 := &fakeCloser{onCall: func() {
+		slog.Error("reg-panic-ctrl-secret")
+		log.Print("reg-panic-ctrl-std")
+	}}
+	deps4 := baseDeps()
+	deps4.listen = func(*admission.Gate) (io.Closer, error) { return ctrl4, nil }
+	deps4.initXLog = func(string, string, string, string, string, string, string) *slog.Logger {
+		panic("XLOG_ONREGISTERED_PANIC_444")
 	}
-	stage, err = runGate(nil, deps2b)
+	deps4.buildApp = func(_ *conf.Server, _ *conf.Label, _ *conf.Registry, _ *conf.Data, logger *slog.Logger, _ *health.Server, g *admission.Gate, _ *server.Deployment) (*kratos.App, func(), error) {
+		srv := &lifecycleTestServer{logger: logger, stopCh: make(chan struct{})}
+		regSrv := &callbackTestServer{onStart: func(context.Context) error {
+			return activateRuntimeLogger(logger)
+		}}
+		app := kratos.New(
+			kratos.Logger(logger),
+			kratos.Server(srv, regSrv),
+			kratos.BeforeStop(g.BeforeStop),
+			kratos.AfterStop(g.AfterStop),
+		)
+		return app, func() {
+			cleanup4.Add(1)
+			slog.Error("reg-panic-cleanup-secret")
+			log.Print("reg-panic-cleanup-std")
+		}, nil
+	}
+	stage, err = runGate(nil, deps4)
 	require.ErrorIs(t, err, errStartupPanic)
 	require.Equal(t, stageStartupPanic, stage)
-	require.Equal(t, int32(1), cleanup2b.Load(), "app cleanup must run if logger install panics")
-	require.Equal(t, int32(1), ctrl2b.closed.Load(), "control listener must close if logger install panics")
+	require.Equal(t, int32(1), cleanup4.Load())
+	require.Equal(t, int32(1), ctrl4.closed.Load())
 	require.Empty(t, slogBuf.String())
 	require.Empty(t, stdBuf.String())
 
@@ -366,32 +443,85 @@ func TestStartGateDependencyInitPanicAndRuntimeLogRestore(t *testing.T) {
 	require.Contains(t, stdBuf.String(), "after-failure-std-log")
 	stdBuf.Reset()
 
-	// 3. Successful startup activates deferred child loggers and routes stdlog via xlog.
-	ctrl3 := &fakeCloser{}
-	deps3 := baseDeps()
-	deps3.listen = func(*admission.Gate) (io.Closer, error) { return ctrl3, nil }
+	// 5. Successful registration callback opens runtime logs for wired children, stdlog, and safeRedisLogger.
+	ctrl5 := &fakeCloser{}
+	deps5 := baseDeps()
+	deps5.listen = func(*admission.Gate) (io.Closer, error) { return ctrl5, nil }
 	var wiredChild *slog.Logger
-	deps3.buildApp = func(_ *conf.Server, _ *conf.Label, _ *conf.Registry, _ *conf.Data, logger *slog.Logger, _ *health.Server, _ *admission.Gate, _ *server.Deployment) (*kratos.App, func(), error) {
+	deps5.buildApp = func(_ *conf.Server, _ *conf.Label, _ *conf.Registry, _ *conf.Data, logger *slog.Logger, _ *health.Server, g *admission.Gate, _ *server.Deployment) (*kratos.App, func(), error) {
 		wiredChild = logger.With("module", "gate/server").WithGroup("op")
 		wiredChild.Info("MUST_NOT_APPEAR_DURING_INIT")
-		return kratos.New(), func() {}, nil
+		srv := &lifecycleTestServer{logger: logger, stopCh: make(chan struct{})}
+		var app *kratos.App
+		regSrv := &callbackTestServer{onStart: func(ctx context.Context) error {
+			if err := activateRuntimeLogger(logger); err != nil {
+				return err
+			}
+			wiredChild.Info("runtime-child-log", "ok", true)
+			log.Print("runtime-std-log")
+			safeRedisLogger{}.Printf(ctx, "dial %s failed", "127.0.0.1:LARES_R57_SENTINEL:6379")
+			go func() { _ = app.Stop() }()
+			<-ctx.Done()
+			return nil
+		}}
+		app = kratos.New(
+			kratos.Logger(logger),
+			kratos.Server(srv, regSrv),
+			kratos.BeforeStop(g.BeforeStop),
+			kratos.AfterStop(g.AfterStop),
+		)
+		return app, func() {}, nil
 	}
-	deps3.runApp = func(_ *kratos.App, _ *admission.Gate, cleanup func()) error {
-		wiredChild.Info("runtime-child-log", "ok", true)
-		log.Print("runtime-std-log")
-		cleanup()
-		return nil
-	}
-	stage, err = runGate(nil, deps3)
+	stage, err = runGate(nil, deps5)
 	require.NoError(t, err)
 	require.Empty(t, stage)
-	require.Equal(t, int32(1), ctrl3.closed.Load())
+	require.Equal(t, int32(1), ctrl5.closed.Load())
 	require.NotContains(t, slogBuf.String(), "MUST_NOT_APPEAR_DURING_INIT")
+	require.NotContains(t, slogBuf.String(), "LARES_R57_SENTINEL")
 	require.Contains(t, slogBuf.String(), "starting gateway")
 	require.Contains(t, slogBuf.String(), "runtime-child-log")
 	require.Contains(t, slogBuf.String(), "module=gate/server")
 	require.Contains(t, slogBuf.String(), "op.ok=true")
 	require.Contains(t, slogBuf.String(), "runtime-std-log")
+	require.Contains(t, slogBuf.String(), "redis client event")
+}
+
+type callbackTestServer struct {
+	onStart func(context.Context) error
+}
+
+func (s *callbackTestServer) Start(ctx context.Context) error { return s.onStart(ctx) }
+func (*callbackTestServer) Stop(context.Context) error        { return nil }
+
+//nolint:paralleltest // verifies process-wide redis logger and etcd discovery logger silence
+func TestSafeRedisAndEtcdLoggersNoRawLeak(t *testing.T) {
+	installSafeRedisLogger()
+
+	var slogBuf bytes.Buffer
+	prevSlog := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&slogBuf, nil)))
+	t.Cleanup(func() { slog.SetDefault(prevSlog) })
+
+	const redisSentinel = "127.0.0.1:LARES_R57_SENTINEL:6379"
+	rdb := redis.NewClient(&redis.Options{
+		Addr:        redisSentinel,
+		DialTimeout: 50 * time.Millisecond,
+	})
+	t.Cleanup(func() { _ = rdb.Close() })
+	ctx, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
+	defer cancel()
+	require.Error(t, rdb.Ping(ctx).Err())
+	require.NotContains(t, slogBuf.String(), "LARES_R57_SENTINEL")
+
+	const etcdSentinel = "127.0.0.1:ETCD_R57_SENTINEL:2379"
+	_, cleanup, err := client.NewDiscovery(&conf.Registry{
+		Etcd: &conf.Etcd{Endpoints: []string{etcdSentinel}},
+	}, admission.New())
+	if cleanup != nil {
+		cleanup()
+	}
+	_ = err
+	require.NotContains(t, slogBuf.String(), "ETCD_R57_SENTINEL")
 }
 
 func TestGateBinaryStartupSubprocessContracts(t *testing.T) {
@@ -483,7 +613,7 @@ func TestGateBinaryStartupSubprocessContracts(t *testing.T) {
 	require.Equal(t, "gate startup failed stage=config_required\n", stderr)
 	require.NotContains(t, stderr, envSentinel)
 
-	// 7. Complete valid config (fails at control listener / dependency init on clean host) -> stage=dependency_init, no DSN/password/xlog attrs.
+	// 7. Complete valid config with bad Redis/etcd sentinel addresses -> stage=dependency_init, zero DSN/password/xlog leak.
 	depDir := t.TempDir()
 	clientCert, err := certificate.CreateSelfSignedCert(pkix.Name{CommonName: "gate-test-client"}, 1)
 	require.NoError(t, err)
@@ -492,7 +622,7 @@ func TestGateBinaryStartupSubprocessContracts(t *testing.T) {
 	serverKeyPEM, err := certificate.ExportPriToPEM(serverCert.KeyPair.Pri)
 	require.NoError(t, err)
 
-	const depSentinel = "DEP_REDIS_PW_SENTINEL_77777"
+	const depSentinel = "LARES_R57_SENTINEL"
 	require.NoError(t, os.WriteFile(filepath.Join(depDir, "config.yaml"), []byte(`
 label:
   service: "janus.gate.interface"
@@ -521,13 +651,13 @@ server:
 data:
   gateway_route_table_alive_duration: 600s
   redis:
-    addr: "127.0.0.1:1"
+    addr: "127.0.0.1:`+depSentinel+`:6379"
     password: "`+depSentinel+`"
     dial_timeout: 0.1s
     read_timeout: 0.1s
     write_timeout: 0.1s
 `), 0o600))
-	require.NoError(t, os.WriteFile(filepath.Join(depDir, "registry.yaml"), []byte("etcd:\n  endpoints:\n    - 127.0.0.1:1\n  password: "+depSentinel+"\n"), 0o600))
+	require.NoError(t, os.WriteFile(filepath.Join(depDir, "registry.yaml"), []byte("etcd:\n  endpoints:\n    - 127.0.0.1:"+depSentinel+":2379\n  password: "+depSentinel+"\n"), 0o600))
 	require.NoError(t, os.WriteFile(filepath.Join(depDir, "secret.yaml"), []byte(
 		"account_aes_key: \"0123456789abcdef0123456789abcdef\"\n"+
 			"server_cert_version: 1\n"+

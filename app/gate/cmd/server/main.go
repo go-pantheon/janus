@@ -43,6 +43,9 @@ func newApp(logger *slog.Logger,
 
 	profile.SetGRPCEndpoint(url)
 	health.HandleFunc("/readyz", g.Readyz)
+	rr.OnRegistered(func() error {
+		return activateRuntimeLogger(logger)
+	})
 
 	return kratos.New(
 		kratos.Name(label.Service),

@@ -23,18 +23,42 @@ import (
 // there, but Fabrica's TCP and WS endpoints are just configured addresses.
 // Run registration as a server so a startup failure also stops its peers.
 type Registration struct {
-	gate      *admission.Gate
-	registrar registry.Registrar
-	ping      func(context.Context) bool
-	valid     func(context.Context, *registry.ServiceInstance) bool
-	ctx       context.Context
-	cancel    context.CancelFunc
-	listeners []*listener
+	gate         *admission.Gate
+	registrar    registry.Registrar
+	ping         func(context.Context) bool
+	valid        func(context.Context, *registry.ServiceInstance) bool
+	ctx          context.Context
+	cancel       context.CancelFunc
+	listeners    []*listener
+	onRegistered func() error
 }
 
 func newRegistration(g *admission.Gate, rr registry.Registrar, ping func(context.Context) bool, valid func(context.Context, *registry.ServiceInstance) bool) *Registration {
 	ctx, cancel := context.WithCancel(context.Background())
 	return &Registration{gate: g, registrar: rr, ping: ping, valid: valid, ctx: ctx, cancel: cancel}
+}
+
+// OnRegistered sets a hook invoked once inside Start immediately after
+// registrar.Register succeeds and before the startup context is canceled.
+func (r *Registration) OnRegistered(fn func() error) {
+	if r != nil {
+		r.onRegistered = fn
+	}
+}
+
+func (r *Registration) notifyRegistered(ctx, startup context.Context) error {
+	if r.onRegistered == nil {
+		return nil
+	}
+	if startup.Err() != nil || r.ctx.Err() != nil || ctx.Err() != nil {
+		return context.Canceled
+	}
+	state := r.gate.Status().State
+	if r.gate.Err() != nil || r.gate.MonitorError() != nil ||
+		state == "draining" || state == "drained" || state == "failed" {
+		return context.Canceled
+	}
+	return r.onRegistered()
 }
 
 type endpointServer interface {
@@ -266,6 +290,9 @@ func (r *Registration) Start(ctx context.Context) (err error) {
 	}
 	instance = &registry.ServiceInstance{ID: info.ID(), Name: info.Name(), Version: info.Version(), Metadata: info.Metadata(), Endpoints: info.Endpoint()}
 	if err = r.registrar.Register(startup, instance); err != nil {
+		return err
+	}
+	if err = r.notifyRegistered(ctx, startup); err != nil {
 		return err
 	}
 	cancel()

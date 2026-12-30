@@ -14,6 +14,7 @@ import (
 	"github.com/google/wire"
 	"github.com/pkg/errors"
 	etcdclient "go.etcd.io/etcd/client/v3"
+	"go.uber.org/zap"
 )
 
 var ProviderSet = wire.NewSet(
@@ -53,6 +54,7 @@ func NewDiscovery(conf *conf.Registry, g *admission.Gate) (registry.Discovery, f
 		Endpoints: conf.Etcd.Endpoints,
 		Username:  conf.Etcd.Username,
 		Password:  conf.Etcd.Password,
+		Logger:    zap.NewNop(),
 	})
 	if err != nil {
 		return nil, nil, errors.Wrapf(err, "new etcdclient failed")

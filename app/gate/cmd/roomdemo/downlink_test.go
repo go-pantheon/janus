@@ -54,9 +54,8 @@ func pushOneDownlink(ctx context.Context, addr, text string) (string, error) {
 	return "unknown", nil
 }
 
+//nolint:paralleltest // runDownlinkWith mutates process-wide profile endpoint
 func TestDownlinkDualGatewayEndToEnd(t *testing.T) {
-	t.Parallel()
-
 	creds, err := testCredentials()
 	require.NoError(t, err)
 

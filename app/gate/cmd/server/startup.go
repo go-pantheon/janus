@@ -34,6 +34,7 @@ import (
 	"github.com/go-pantheon/janus/app/gate/internal/pkg/security"
 	"github.com/go-pantheon/janus/app/gate/internal/server"
 	pushv1 "github.com/go-pantheon/janus/app/gate/internal/service/push/v1"
+	"github.com/redis/go-redis/v9"
 )
 
 const (
@@ -51,9 +52,24 @@ const (
 )
 
 var (
-	errStartupPanic = errors.New("gateway startup panic")
-	startupLogMu    sync.Mutex
+	errStartupPanic        = errors.New("gateway startup panic")
+	startupLogMu           sync.Mutex
+	installRedisLoggerOnce sync.Once
 )
+
+// safeRedisLogger replaces go-redis's independent stderr logger once before any
+// Redis client is constructed. It never formats raw addresses, DSNs, or errors.
+type safeRedisLogger struct{}
+
+func (safeRedisLogger) Printf(ctx context.Context, _ string, _ ...any) {
+	slog.WarnContext(ctx, "redis client event")
+}
+
+func installSafeRedisLogger() {
+	installRedisLoggerOnce.Do(func() {
+		redis.SetLogger(safeRedisLogger{})
+	})
+}
 
 func writeStartupFailure(w io.Writer, stage string) {
 	if stage == "" {
@@ -107,22 +123,119 @@ type gateRuntime struct {
 	gate    *admission.Gate
 	control io.Closer
 	cleanup func()
-	logger  *slog.Logger
+	logGate *startupLogGate
 }
 
-// deferredHandler discards logs during dependency initialization and atomically
-// switches itself and any pre-derived WithAttrs/WithGroup children to the real
-// xlog handler once startup succeeds.
+// startupLogGate keeps process-wide and wired loggers silent until registration
+// and Kratos AfterStart succeed, then opens normal runtime logging atomically.
+type startupLogGate struct {
+	dh       *deferredHandler
+	prevSlog *slog.Logger
+	prevStd  io.Writer
+	initLog  func() *slog.Logger
+
+	openOnce sync.Once
+	opened   atomic.Bool
+	panicked atomic.Bool
+	restored atomic.Bool
+}
+
+func newStartupLogGate(initLog func() *slog.Logger) *startupLogGate {
+	g := &startupLogGate{initLog: initLog}
+	g.dh = newDeferredHandler(g)
+	g.silenceAndCapture()
+	return g
+}
+
+func (g *startupLogGate) silenceAndCapture() {
+	startupLogMu.Lock()
+	g.prevSlog = slog.Default()
+	g.prevStd = log.Writer()
+	slog.SetDefault(slog.New(slog.DiscardHandler))
+	log.SetOutput(io.Discard)
+	startupLogMu.Unlock()
+}
+
+func (g *startupLogGate) silenceAgain() {
+	startupLogMu.Lock()
+	slog.SetDefault(slog.New(slog.DiscardHandler))
+	log.SetOutput(io.Discard)
+	startupLogMu.Unlock()
+}
+
+func (g *startupLogGate) RestoreIfClosed() {
+	if g == nil || g.opened.Load() {
+		return
+	}
+	if !g.restored.CompareAndSwap(false, true) {
+		return
+	}
+	startupLogMu.Lock()
+	slog.SetDefault(g.prevSlog)
+	log.SetOutput(g.prevStd)
+	startupLogMu.Unlock()
+}
+
+func (g *startupLogGate) Open() (err error) {
+	if g == nil {
+		return nil
+	}
+	g.openOnce.Do(func() {
+		defer func() {
+			if r := recover(); r != nil {
+				g.silenceAgain()
+				g.panicked.Store(true)
+				err = errStartupPanic
+			}
+		}()
+		startupLogMu.Lock()
+		slog.SetDefault(g.prevSlog)
+		log.SetOutput(g.prevStd)
+		startupLogMu.Unlock()
+
+		logger := g.initLog()
+		g.dh.Activate(logger.Handler())
+		g.opened.Store(true)
+		logger.Info("starting gateway")
+	})
+	if g.panicked.Load() {
+		return errStartupPanic
+	}
+	return err
+}
+
+func (g *startupLogGate) Opened() bool {
+	return g != nil && g.opened.Load()
+}
+
+func (g *startupLogGate) Panicked() bool {
+	return g != nil && g.panicked.Load()
+}
+
+func activateRuntimeLogger(logger *slog.Logger) error {
+	if logger == nil {
+		return nil
+	}
+	dh, ok := logger.Handler().(*deferredHandler)
+	if !ok || dh.gate == nil {
+		return nil
+	}
+	return dh.gate.Open()
+}
+
+// deferredHandler discards logs until startupLogGate opens and atomically
+// switches itself and any pre-derived WithAttrs/WithGroup children to xlog.
 type deferredHandler struct {
 	root   *atomic.Pointer[slog.Handler]
+	gate   *startupLogGate
 	parent *deferredHandler
 	attrs  []slog.Attr
 	group  string
 	bound  atomic.Pointer[slog.Handler]
 }
 
-func newDeferredHandler() *deferredHandler {
-	return &deferredHandler{root: new(atomic.Pointer[slog.Handler])}
+func newDeferredHandler(gate *startupLogGate) *deferredHandler {
+	return &deferredHandler{root: new(atomic.Pointer[slog.Handler]), gate: gate}
 }
 
 func (h *deferredHandler) Activate(realHandler slog.Handler) {
@@ -176,6 +289,7 @@ func (h *deferredHandler) WithAttrs(attrs []slog.Attr) slog.Handler {
 	}
 	return &deferredHandler{
 		root:   h.root,
+		gate:   h.gate,
 		parent: h,
 		attrs:  slices.Clone(attrs),
 	}
@@ -190,6 +304,7 @@ func (h *deferredHandler) WithGroup(name string) slog.Handler {
 	}
 	return &deferredHandler{
 		root:   h.root,
+		gate:   h.gate,
 		parent: h,
 		group:  name,
 	}
@@ -293,17 +408,44 @@ func defaultStartupDeps() startupDeps {
 }
 
 func runGate(args []string, deps startupDeps) (stage string, err error) {
+	installSafeRedisLogger()
+
 	rt, stage, err := startGate(args, deps)
 	if err != nil {
 		return stage, err
 	}
 	defer func() {
+		if r := recover(); r != nil {
+			if !rt.logGate.Opened() {
+				rt.logGate.silenceAgain()
+				if rt.cleanup != nil {
+					rt.cleanup()
+				}
+				_ = rt.control.Close()
+				rt.logGate.RestoreIfClosed()
+				stage = stageStartupPanic
+				err = errStartupPanic
+				return
+			}
+			panic(r)
+		}
 		rt.gate.RecordExit(err)
 		rt.gate.RecordExit(rt.control.Close())
 		err = rt.gate.Err()
+		if !rt.logGate.Opened() {
+			rt.logGate.RestoreIfClosed()
+			if rt.logGate.Panicked() {
+				stage = stageStartupPanic
+				if err == nil {
+					err = errStartupPanic
+				}
+			} else if err != nil {
+				stage = stageDependencyInit
+			}
+		}
 	}()
-	rt.logger.Info("starting gateway")
-	return "", deps.runApp(rt.app, rt.gate, rt.cleanup)
+	err = deps.runApp(rt.app, rt.gate, rt.cleanup)
+	return "", err
 }
 
 func parseStartupEnv() (mode, pod, cluster, stage string, err error) {
@@ -344,26 +486,16 @@ func resolveGatePlan(bc *conf.Bootstrap, rc *conf.Registry, mode, pod, cluster s
 
 func startGate(args []string, deps startupDeps) (rt *gateRuntime, stage string, err error) {
 	var (
-		control  io.Closer
-		cleanup  func()
-		silenced bool
-		prevSlog *slog.Logger
-		prevStd  io.Writer
-		commit   bool
+		control io.Closer
+		cleanup func()
+		logGate *startupLogGate
+		commit  bool
 	)
-	silence := func() {
-		if !silenced {
-			startupLogMu.Lock()
-			prevSlog = slog.Default()
-			prevStd = log.Writer()
-			silenced = true
-		}
-		slog.SetDefault(slog.New(slog.DiscardHandler))
-		log.SetOutput(io.Discard)
-	}
 	defer func() {
 		if r := recover(); r != nil {
-			silence()
+			if logGate != nil {
+				logGate.silenceAgain()
+			}
 			rt = nil
 			stage = stageStartupPanic
 			err = errStartupPanic
@@ -375,15 +507,9 @@ func startGate(args []string, deps startupDeps) (rt *gateRuntime, stage string, 
 			if control != nil {
 				_ = control.Close()
 			}
-			if silenced {
-				slog.SetDefault(prevSlog)
-				log.SetOutput(prevStd)
-				startupLogMu.Unlock()
+			if logGate != nil {
+				logGate.RestoreIfClosed()
 			}
-			return
-		}
-		if silenced {
-			startupLogMu.Unlock()
 		}
 	}()
 
@@ -404,17 +530,19 @@ func startGate(args []string, deps startupDeps) (rt *gateRuntime, stage string, 
 		return nil, loadStage, err
 	}
 
+	bc := &snap.bootstrap
+	rc := &snap.registry
+	sc := &snap.secret
+
 	// Keep process loggers silent across validation, security/time/trace init,
-	// control listen, dependency wiring, and any failure/panic cleanup.
-	silence()
+	// control listen, dependency wiring, and app.Run until registration + AfterStart succeed.
+	logGate = newStartupLogGate(func() *slog.Logger {
+		return deps.initXLog(bc.Log.Type, bc.Log.Level, bc.Label.Profile, bc.Label.Color, bc.Label.Service, bc.Label.Version, bc.Label.Node)
+	})
 
 	if err := validateRequiredConfig(snap); err != nil {
 		return nil, stageConfigRequired, err
 	}
-
-	bc := &snap.bootstrap
-	rc := &snap.registry
-	sc := &snap.secret
 
 	profile.Init(bc.Label.Service, bc.Label.Profile, bc.Label.Color, bc.Label.Zone, bc.Label.Version, bc.Label.Node)
 	if err := xtime.InitSimple(bc.Label.Language); err != nil {
@@ -443,20 +571,12 @@ func startGate(args []string, deps startupDeps) (rt *gateRuntime, stage string, 
 	}
 	control = c
 
-	dh := newDeferredHandler()
 	var app *kratos.App
-	app, cleanup, err = deps.buildApp(bc.Server, bc.Label, rc, bc.Data, slog.New(dh), h, g, plan)
+	app, cleanup, err = deps.buildApp(bc.Server, bc.Label, rc, bc.Data, slog.New(logGate.dh), h, g, plan)
 	if err != nil {
 		return nil, stageDependencyInit, err
 	}
 
-	// Restore process loggers right before installing xlog; if initXLog or
-	// Activate panics, recover re-silences logs and cleans up app and control.
-	slog.SetDefault(prevSlog)
-	log.SetOutput(prevStd)
-	logger := deps.initXLog(bc.Log.Type, bc.Log.Level, bc.Label.Profile, bc.Label.Color, bc.Label.Service, bc.Label.Version, bc.Label.Node)
-	dh.Activate(logger.Handler())
-
 	commit = true
-	return &gateRuntime{app: app, gate: g, control: control, cleanup: cleanup, logger: logger}, "", nil
+	return &gateRuntime{app: app, gate: g, control: control, cleanup: cleanup, logGate: logGate}, "", nil
 }

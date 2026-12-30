@@ -706,3 +706,140 @@ func TestRegistrationPublicationDeadlineFromProbeStart(t *testing.T) {
 	require.NoError(t, app.Stop())
 	require.NoError(t, <-done)
 }
+
+type hookRegistrar struct {
+	register   func(context.Context, *registry.ServiceInstance) error
+	deregister atomic.Int32
+}
+
+func (r *hookRegistrar) Register(ctx context.Context, si *registry.ServiceInstance) error {
+	return r.register(ctx, si)
+}
+
+func (r *hookRegistrar) Deregister(context.Context, *registry.ServiceInstance) error {
+	r.deregister.Add(1)
+	return nil
+}
+
+func TestRegistrationOnRegisteredGateRaces(t *testing.T) {
+	t.Parallel()
+	endpoint, err := url.Parse("tcp://127.0.0.1:7001")
+	require.NoError(t, err)
+
+	// 1. Register failure must never open the hook.
+	{
+		g := admission.New()
+		var opened atomic.Int32
+		rr := &hookRegistrar{register: func(context.Context, *registry.ServiceInstance) error { return errors.New("etcd down") }}
+		reg := newRegistration(g, rr, func(context.Context) bool { return true }, func(context.Context, *registry.ServiceInstance) bool { return true })
+		reg.OnRegistered(func() error { opened.Add(1); return nil })
+		app := kratos.New(kratos.ID(g.ID()), kratos.Endpoint(endpoint), kratos.Server(reg))
+		require.Error(t, app.Run())
+		require.Zero(t, opened.Load())
+	}
+
+	// 2. Redis readiness failure must never open the hook.
+	{
+		g := admission.New()
+		var opened atomic.Int32
+		rr := &hookRegistrar{register: func(context.Context, *registry.ServiceInstance) error { return nil }}
+		reg := newRegistration(g, rr, func(context.Context) bool { return false }, func(context.Context, *registry.ServiceInstance) bool { return true })
+		reg.OnRegistered(func() error { opened.Add(1); return nil })
+		app := kratos.New(kratos.ID(g.ID()), kratos.Endpoint(endpoint), kratos.Server(reg))
+		require.Error(t, app.Run())
+		require.Zero(t, opened.Load())
+	}
+
+	// 3. Cancel/Stop race right as Register returns nil must not open the hook and must deregister.
+	{
+		g := admission.New()
+		var opened atomic.Int32
+		var reg *Registration
+		rr := &hookRegistrar{register: func(context.Context, *registry.ServiceInstance) error {
+			_ = reg.Stop(context.Background())
+			return nil
+		}}
+		reg = newRegistration(g, rr, func(context.Context) bool { return true }, func(context.Context, *registry.ServiceInstance) bool { return true })
+		reg.OnRegistered(func() error { opened.Add(1); return nil })
+		app := kratos.New(kratos.ID(g.ID()), kratos.Endpoint(endpoint), kratos.Server(reg))
+		require.Error(t, app.Run())
+		require.Zero(t, opened.Load())
+		require.Equal(t, int32(1), rr.deregister.Load())
+	}
+
+	// 4. Drain/retirement race right as Register returns nil must not open the hook and must deregister.
+	{
+		g := admission.New()
+		var opened atomic.Int32
+		rr := &hookRegistrar{register: func(context.Context, *registry.ServiceInstance) error {
+			_, drainErr := g.Drain(g.ID())
+			require.NoError(t, drainErr)
+			return nil
+		}}
+		reg := newRegistration(g, rr, func(context.Context) bool { return true }, func(context.Context, *registry.ServiceInstance) bool { return true })
+		reg.OnRegistered(func() error { opened.Add(1); return nil })
+		app := kratos.New(kratos.ID(g.ID()), kratos.Endpoint(endpoint), kratos.Server(reg))
+		require.Error(t, app.Run())
+		require.Zero(t, opened.Load())
+		require.Equal(t, int32(1), rr.deregister.Load())
+	}
+
+	// 5. Admission fatal error race during Register must not open the hook.
+	{
+		g := admission.New()
+		var opened atomic.Int32
+		rr := &hookRegistrar{register: func(context.Context, *registry.ServiceInstance) error {
+			g.Fail(errors.New("probe retired"))
+			return nil
+		}}
+		reg := newRegistration(g, rr, func(context.Context) bool { return true }, func(context.Context, *registry.ServiceInstance) bool { return true })
+		reg.OnRegistered(func() error { opened.Add(1); return nil })
+		app := kratos.New(kratos.ID(g.ID()), kratos.Endpoint(endpoint), kratos.Server(reg))
+		require.Error(t, app.Run())
+		require.Zero(t, opened.Load())
+		require.Equal(t, int32(1), rr.deregister.Load())
+	}
+
+	// 6. Callback failure follows Start's original exit path and deregisters cleanly.
+	{
+		g := admission.New()
+		cbErr := errors.New("log gate open failed")
+		rr := &hookRegistrar{register: func(context.Context, *registry.ServiceInstance) error { return nil }}
+		reg := newRegistration(g, rr, func(context.Context) bool { return true }, func(context.Context, *registry.ServiceInstance) bool { return true })
+		reg.OnRegistered(func() error { return cbErr })
+		app := kratos.New(kratos.ID(g.ID()), kratos.Endpoint(endpoint), kratos.Server(reg))
+		require.ErrorIs(t, app.Run(), cbErr)
+		require.Equal(t, int32(1), rr.deregister.Load())
+	}
+
+	// 7. Success opens the hook strictly after Register and before startup context cancellation.
+	{
+		g := admission.New()
+		var regCtx atomic.Pointer[context.Context]
+		opened := make(chan struct{})
+		rr := &hookRegistrar{register: func(ctx context.Context, _ *registry.ServiceInstance) error {
+			regCtx.Store(&ctx)
+			return nil
+		}}
+		reg := newRegistration(g, rr, func(context.Context) bool { return true }, func(context.Context, *registry.ServiceInstance) bool { return true })
+		var startupLive atomic.Bool
+		reg.OnRegistered(func() error {
+			p := regCtx.Load()
+			startupLive.Store(p != nil && (*p).Err() == nil)
+			close(opened)
+			return nil
+		})
+		app := kratos.New(kratos.ID(g.ID()), kratos.Endpoint(endpoint), kratos.Server(reg))
+		done := make(chan error, 1)
+		go func() { done <- app.Run() }()
+		select {
+		case <-opened:
+		case <-time.After(2 * time.Second):
+			t.Fatal("OnRegistered was not called")
+		}
+		require.True(t, startupLive.Load(), "hook must run before startup context is canceled")
+		require.NoError(t, app.Stop())
+		require.NoError(t, <-done)
+		require.Equal(t, int32(1), rr.deregister.Load())
+	}
+}
