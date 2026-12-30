@@ -185,6 +185,46 @@ func TestSnapshotConfigErrorsAndLifecycle(t *testing.T) {
 			"list": []any{map[string]any{"true": "nested"}},
 		}, got)
 	})
+
+	t.Run("nested list placeholders match Kratos non-recursive slice semantics", func(t *testing.T) {
+		t.Parallel()
+		src := &stubConfigSource{
+			load: func() ([]*config.KeyValue, error) {
+				return []*config.KeyValue{
+					{Key: "VAL", Value: []byte("resolved")},
+					{
+						Key:    "nested.yaml",
+						Format: "yaml",
+						Value: []byte(`
+flat:
+  - "${VAL:fallback}"
+  - inner: "${VAL:fallback}"
+matrix:
+  - - "${VAL:fallback}"
+    - inner: "${VAL:fallback}"
+`),
+					},
+				}, nil
+			},
+		}
+		c := newSnapshotConfig(src)
+		require.NoError(t, c.Load())
+		var got map[string]any
+		require.NoError(t, c.Scan(&got))
+		require.NoError(t, c.Close())
+
+		require.Equal(t, []any{
+			"resolved",
+			map[string]any{"inner": "resolved"},
+		}, got["flat"])
+		require.Equal(t, []any{
+			[]any{
+				"${VAL:fallback}",
+				map[string]any{"inner": "${VAL:fallback}"},
+			},
+		}, got["matrix"])
+		require.Zero(t, src.watchCalls.Load())
+	})
 }
 
 //nolint:paralleltest // mutates process-wide default loggers to verify zero late watcher writes
