@@ -2,46 +2,26 @@ package main
 
 import (
 	"errors"
-	"flag"
+	"fmt"
 	"log/slog"
 	"net"
 	"net/netip"
 	"net/url"
 	"os"
-	"path/filepath"
 	"time"
 
 	"github.com/go-kratos/kratos/v3"
-	"github.com/go-kratos/kratos/v3/config"
-	"github.com/go-kratos/kratos/v3/config/env"
-	"github.com/go-kratos/kratos/v3/config/file"
 	"github.com/go-kratos/kratos/v3/transport/grpc"
 	"github.com/go-kratos/kratos/v3/transport/http"
-	"github.com/go-pantheon/fabrica-kit/metrics"
 	"github.com/go-pantheon/fabrica-kit/profile"
-	"github.com/go-pantheon/fabrica-kit/trace"
-	"github.com/go-pantheon/fabrica-kit/xlog"
 	"github.com/go-pantheon/fabrica-net/http/health"
 	kcp "github.com/go-pantheon/fabrica-net/kcp/server"
 	tcp "github.com/go-pantheon/fabrica-net/tcp/server"
 	ws "github.com/go-pantheon/fabrica-net/websocket/server"
-	"github.com/go-pantheon/fabrica-util/compress"
-	"github.com/go-pantheon/fabrica-util/xtime"
 	"github.com/go-pantheon/janus/app/gate/internal/admission"
 	"github.com/go-pantheon/janus/app/gate/internal/conf"
-	"github.com/go-pantheon/janus/app/gate/internal/intra/net/service"
-	"github.com/go-pantheon/janus/app/gate/internal/pkg/security"
 	"github.com/go-pantheon/janus/app/gate/internal/server"
-	pushv1 "github.com/go-pantheon/janus/app/gate/internal/service/push/v1"
 )
-
-var (
-	flagConf string
-)
-
-func init() {
-	flag.StringVar(&flagConf, "conf", "app/gate/configs", "config path, eg: -conf config.yaml")
-}
 
 func newApp(logger *slog.Logger,
 	ts *tcp.Server, ws *ws.Server, ks *kcp.Server, hs *http.Server, gs *grpc.Server, health *health.Server,
@@ -97,121 +77,23 @@ func gatewayHealth(bind, business, pod string, formal bool) (*health.Server, err
 }
 
 func main() {
-	if err := run(); err != nil {
-		slog.Error("gateway command failed")
+	args := os.Args[1:]
+	if len(args) > 0 && (args[0] == "-drain-status" || args[0] == "-drain") {
+		if err := admission.Command(args); err != nil {
+			_, _ = fmt.Fprintln(os.Stderr, "gate command failed")
+			os.Exit(1)
+		}
+		return
+	}
+	stage, err := runGate(args, defaultStartupDeps())
+	if err != nil {
+		if stage != "" {
+			writeStartupFailure(os.Stderr, stage)
+		} else {
+			_, _ = fmt.Fprintln(os.Stderr, "gate command failed")
+		}
 		os.Exit(1)
 	}
-}
-
-func run() (err error) {
-	if len(os.Args) > 1 && (os.Args[1] == "-drain-status" || os.Args[1] == "-drain") {
-		return admission.Command(os.Args[1:])
-	}
-	flag.Parse()
-	if flag.NArg() != 0 {
-		return errors.New("unexpected gateway arguments")
-	}
-	if mode := os.Getenv("PANTHEON_SCHEMA_MODE"); mode != "" && mode != "verify" {
-		return errors.New("gateway does not initialize schemas")
-	}
-	if _, err := pushv1.BroadcastCallersFromEnv(); err != nil {
-		return err
-	}
-	if _, err := service.GuildEnabled(); err != nil {
-		return err
-	}
-	g := admission.New()
-	control, err := g.Listen()
-	if err != nil {
-		return err
-	}
-	defer func() {
-		g.RecordExit(err)
-		g.RecordExit(control.Close())
-		err = g.Err()
-	}()
-
-	flagConf, err = filepath.Abs(flagConf)
-	if err != nil {
-		return err
-	}
-
-	c := config.New(
-		config.WithSource(
-			env.NewSource(profile.OrgPrefix),
-			file.NewSource(flagConf),
-		),
-	)
-	defer func() { g.RecordExit(c.Close()) }()
-
-	if err := c.Load(); err != nil {
-		return err
-	}
-
-	var bc conf.Bootstrap
-
-	if err := c.Scan(&bc); err != nil {
-		return err
-	}
-
-	profile.Init(bc.Label.Service, bc.Label.Profile, bc.Label.Color, bc.Label.Zone, bc.Label.Version, bc.Label.Node)
-
-	if err := xtime.InitSimple(bc.Label.Language); err != nil {
-		return err
-	}
-
-	var rc conf.Registry
-
-	if err := c.Scan(&rc); err != nil {
-		return err
-	}
-
-	pod := os.Getenv("PANTHEON_POD_IP")
-	cluster, configured := os.LookupEnv("PANTHEON_GATE_CLUSTER_ID")
-	if configured && cluster == "" {
-		return errors.New("empty gateway cluster ID")
-	}
-	plan, err := server.NewDeployment(bc.Label, bc.Server, &rc, pod, cluster)
-	if err != nil {
-		slog.Error("invalid gateway deployment", "reason", err)
-		return err
-	}
-
-	var sc conf.Secret
-
-	if err := c.Scan(&sc); err != nil {
-		return err
-	}
-
-	if err := security.Init(&sc); err != nil {
-		return err
-	}
-
-	if err := trace.Init(bc.Trace.Endpoint, bc.Label.Service, bc.Label.Profile, bc.Label.Color); err != nil {
-		return err
-	}
-
-	metrics.Init(bc.Label.Service)
-	compress.Init(bc.Compress.Weak, bc.Compress.Strong)
-
-	logger := xlog.Init(bc.Log.Type, bc.Log.Level, bc.Label.Profile, bc.Label.Color, bc.Label.Service, bc.Label.Version, bc.Label.Node)
-
-	var h *health.Server
-	if plan == nil {
-		h, err = gatewayHealth(bc.Server.GetHealth(), bc.Server.GetHttp().GetAddr(), pod, os.Getenv("PANTHEON_SCHEMA_MODE") == "verify")
-		if err != nil {
-			return err
-		}
-	} else {
-		h = health.NewServer(bc.Server.GetHealth())
-		http.Endpoint(&url.URL{Scheme: "http", Host: plan.HealthAddress()})(h.Server)
-	}
-	app, cleanup, err := initApp(bc.Server, bc.Label, &rc, bc.Data, logger, h, g, plan)
-	if err != nil {
-		return err
-	}
-	logger.Info("starting gateway")
-	return runApp(app, g, cleanup)
 }
 
 func runApp(app *kratos.App, g *admission.Gate, cleanup func()) error {

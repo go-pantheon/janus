@@ -6,6 +6,10 @@
 
 会话身份、房间路由、分片配置与协议再生成见[网关路由](routing.md)。
 
+## 启动配置错误分类与日志保护
+
+`app/gate/cmd/server` 保留 `-drain-status`、`-drain` 与既有部署/准入逻辑，以 `-conf <目录>` 读取一次性配置快照（保留 `env -> file` 优先级），通过 `snapshotSource` 封装 `Source.Load` 且不启动真实异步 `Watch`（空 `Watcher` 不持有源，`Next` 立即返回 `context.Canceled`，`Stop` 无副作用）。配置加载、解码、关闭、必需字段与部署/健康/密钥校验均在控制监听 `g.Listen()` 之前完成；全流程静默默认 `slog` 与标准 `log`，依赖初始化期间传入延迟切换 handler，仅在依赖初始化全部成功后安装 `xlog.Init` 并恢复正常业务日志。启动失败统一向 `stderr` 输出固定格式 `gate startup failed stage=<stage>` 并以非零退出，不包含配置原值、DSN、路径、原始错误或参数原文（覆盖 `arguments`、`mode`、`config_load`、`config_scan`、`config_required`、`config_close`、`dependency_init`、`startup_panic`）。
+
 ## 发布故障期间的网关准入
 
 启动前仍需 Redis 可用。运行中独立探测租约和发布依赖。仅发布探测失败或过期时，就绪检查返回 503，握手、新建或重建绑定及 HTTP、gRPC 入口暂停。原连接已有有效绑定的请求仍走正式路由、业务计数和排空。注册、Player 或 Room 的健康证据失效仍关闭普通业务。失权、排空和致命错误优先于任何新的健康结果。心跳规则不变。公开发布失败时不承诺消息送达。
