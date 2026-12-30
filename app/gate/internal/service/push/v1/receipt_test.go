@@ -6,6 +6,7 @@ import (
 	"log/slog"
 	"net"
 	"net/netip"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -41,16 +42,17 @@ func TestPushServiceResultTrailers(t *testing.T) {
 	}
 
 	var (
-		qOut   int
-		fOut   int
-		errOut error
+		qOut         int
+		fOut         int
+		errOut       error
+		invalidCalls atomic.Int32
 	)
 	ps, err := newPushServiceWithBroadcaster(
 		slog.New(slog.DiscardHandler),
 		stubBroadcaster{fn: func(_ context.Context, color string, sid int64, pack xnet.Pack) (int, int, error) {
-			require.Equal(t, "blue", color)
-			require.Equal(t, int64(1), sid)
-			require.NotEmpty(t, pack)
+			if color != "blue" || sid != 1 || len(pack) == 0 {
+				invalidCalls.Add(1)
+			}
 			return qOut, fOut, errOut
 		}},
 		g,
@@ -154,4 +156,5 @@ func TestPushServiceResultTrailers(t *testing.T) {
 		require.Empty(t, tr.Get(TrailerQueued), tc.name)
 		require.Empty(t, tr.Get(TrailerFailed), tc.name)
 	}
+	require.Zero(t, invalidCalls.Load())
 }

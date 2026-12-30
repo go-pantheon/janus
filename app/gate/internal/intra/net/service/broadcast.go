@@ -310,18 +310,29 @@ func computeBroadcastBudget(
 
 type broadcastBatchState struct {
 	nextIdx     atomic.Int64
+	attempted   atomic.Int64
 	queued      atomic.Int64
 	failed      atomic.Int64
 	drainedLive atomic.Int64
 	sawDrain    atomic.Bool
 }
 
-func effectiveBroadcastDeadline(ctx context.Context, now time.Time) time.Time {
-	callDeadline := now.Add(maxBroadcastTotalTimeout)
+func effectiveBroadcastDeadline(ctx context.Context, now time.Time, maxTotal time.Duration) time.Time {
+	callDeadline := now.Add(maxTotal)
 	if d, ok := ctx.Deadline(); ok && d.Before(callDeadline) {
 		return d
 	}
 	return callDeadline
+}
+
+func checkBroadcastTotalDeadline(totalCtx context.Context, callDeadline, now time.Time) error {
+	if err := totalCtx.Err(); err != nil {
+		return err
+	}
+	if !now.Before(callDeadline) {
+		return context.DeadlineExceeded
+	}
+	return nil
 }
 
 // BroadcastPublicNotice enqueues one validated public announcement packet to all
@@ -330,6 +341,16 @@ func effectiveBroadcastDeadline(ctx context.Context, now time.Time) time.Time {
 // Each connection uses PushGuarded with a bounded deadline shared between lock
 // wait and queue send, serialized with Connect generation cutovers.
 func (s *Service) BroadcastPublicNotice(ctx context.Context, color string, sid int64, pack xnet.Pack) (queued, failed int, err error) {
+	return s.broadcastPublicNoticeWithMaxTotal(ctx, color, sid, pack, maxBroadcastTotalTimeout)
+}
+
+func (s *Service) broadcastPublicNoticeWithMaxTotal(
+	ctx context.Context,
+	color string,
+	sid int64,
+	pack xnet.Pack,
+	maxTotal time.Duration,
+) (queued, failed int, err error) {
 	if !ValidBroadcastColor(color) || sid <= 0 || len(pack) == 0 {
 		return 0, 0, ErrInvalidBroadcast
 	}
@@ -345,7 +366,7 @@ func (s *Service) BroadcastPublicNotice(ctx context.Context, color string, sid i
 	defer s.releaseBroadcastBatch()
 
 	now := time.Now()
-	callDeadline := effectiveBroadcastDeadline(ctx, now)
+	callDeadline := effectiveBroadcastDeadline(ctx, now, maxTotal)
 	if !callDeadline.After(now) {
 		return 0, 0, context.DeadlineExceeded
 	}
@@ -353,6 +374,10 @@ func (s *Service) BroadcastPublicNotice(ctx context.Context, color string, sid i
 	defer cancelTotal()
 
 	targets := s.snapshotBroadcastTargets(color, sid)
+	afterSnapshot := time.Now()
+	if err := checkBroadcastTotalDeadline(totalCtx, callDeadline, afterSnapshot); err != nil {
+		return 0, 0, err
+	}
 	if len(targets) == 0 {
 		return 0, 0, nil
 	}
@@ -361,7 +386,7 @@ func (s *Service) BroadcastPublicNotice(ctx context.Context, color string, sid i
 	}
 
 	workerCount := min(s.broadcastWorkerLimit(), len(targets))
-	workDeadline, perConn := computeBroadcastBudget(now, callDeadline, len(targets), workerCount, s.broadcastPerConnTimeout())
+	workDeadline, perConn := computeBroadcastBudget(afterSnapshot, callDeadline, len(targets), workerCount, s.broadcastPerConnTimeout())
 
 	var (
 		state broadcastBatchState
@@ -371,18 +396,18 @@ func (s *Service) BroadcastPublicNotice(ctx context.Context, color string, sid i
 	for range workerCount {
 		go func() {
 			defer wg.Done()
-			s.runBroadcastWorker(totalCtx, workDeadline, perConn, targets, pack, &state)
+			s.runBroadcastWorker(totalCtx, callDeadline, workDeadline, perConn, targets, pack, &state)
 		}()
 	}
 	wg.Wait()
 
-	if err := totalCtx.Err(); err != nil {
+	if err := checkBroadcastTotalDeadline(totalCtx, callDeadline, time.Now()); err != nil {
 		return 0, 0, err
 	}
 	q := int(state.queued.Load())
 	f := int(state.failed.Load())
 	dl := int(state.drainedLive.Load())
-	if q == 0 && f == 0 && (dl > 0 || state.sawDrain.Load()) {
+	if state.attempted.Load() == 0 && (dl > 0 || state.sawDrain.Load()) {
 		return 0, 0, admission.ErrClosed
 	}
 	return q, f + dl, nil
@@ -399,6 +424,7 @@ const (
 
 func (s *Service) runBroadcastWorker(
 	totalCtx context.Context,
+	callDeadline time.Time,
 	workDeadline time.Time,
 	perConn time.Duration,
 	targets []*broadcastTarget,
@@ -406,7 +432,7 @@ func (s *Service) runBroadcastWorker(
 	state *broadcastBatchState,
 ) {
 	for {
-		if totalCtx.Err() != nil {
+		if checkBroadcastTotalDeadline(totalCtx, callDeadline, time.Now()) != nil {
 			return
 		}
 		idx := int(state.nextIdx.Add(1) - 1)
@@ -423,12 +449,17 @@ func (s *Service) runBroadcastWorker(
 		}
 		if !time.Now().Before(workDeadline) {
 			if s.isBroadcastWorkerRegistered(target.worker) && s.checkSession(target.session) == nil {
-				state.failed.Add(1)
+				if g := s.routes.Admission; g != nil && !g.Ready() {
+					state.sawDrain.Store(true)
+					state.drainedLive.Add(1)
+				} else {
+					state.failed.Add(1)
+				}
 			}
 			continue
 		}
 
-		switch s.enqueueBroadcastTarget(totalCtx, workDeadline, perConn, target, pack) {
+		switch s.enqueueBroadcastTarget(totalCtx, callDeadline, workDeadline, perConn, target, pack, &state.attempted) {
 		case enqueueQueued:
 			state.queued.Add(1)
 		case enqueueFailed:
@@ -458,10 +489,12 @@ func (s *Service) snapshotBroadcastTargets(color string, sid int64) []*broadcast
 
 func (s *Service) enqueueBroadcastTarget(
 	totalCtx context.Context,
+	callDeadline time.Time,
 	workDeadline time.Time,
 	perConn time.Duration,
 	target *broadcastTarget,
 	pack xnet.Pack,
+	attempted *atomic.Int64,
 ) enqueueOutcome {
 	connDeadline := time.Now().Add(perConn)
 	if connDeadline.After(workDeadline) {
@@ -472,13 +505,16 @@ func (s *Service) enqueueBroadcastTarget(
 
 	unlock, lockErr := s.acquirePrincipal(connCtx, target.color, target.uid)
 	if lockErr != nil {
-		if totalCtx.Err() != nil {
+		if checkBroadcastTotalDeadline(totalCtx, callDeadline, time.Now()) != nil {
 			return enqueueSkipped
 		}
-		if s.isBroadcastWorkerRegistered(target.worker) && s.checkSession(target.session) == nil {
-			return enqueueFailed
+		if !s.isBroadcastWorkerRegistered(target.worker) || s.checkSession(target.session) != nil {
+			return enqueueSkipped
 		}
-		return enqueueSkipped
+		if g := s.routes.Admission; g != nil && !g.Ready() {
+			return enqueueDrained
+		}
+		return enqueueFailed
 	}
 	defer unlock()
 
@@ -488,18 +524,19 @@ func (s *Service) enqueueBroadcastTarget(
 	if g := s.routes.Admission; g != nil && !g.Ready() {
 		return enqueueDrained
 	}
-	if totalCtx.Err() != nil {
+	if checkBroadcastTotalDeadline(totalCtx, callDeadline, time.Now()) != nil {
 		return enqueueSkipped
 	}
 	if !time.Now().Before(workDeadline) {
 		return enqueueFailed
 	}
 
+	attempted.Add(1)
 	guard := xnet.WriteGuard{
 		BeforeWrite: func() bool { return s.checkSession(target.session) == nil },
 	}
 	if err := target.pusher.PushGuarded(connCtx, pack, guard); err != nil {
-		if totalCtx.Err() != nil {
+		if checkBroadcastTotalDeadline(totalCtx, callDeadline, time.Now()) != nil {
 			return enqueueSkipped
 		}
 		return enqueueFailed

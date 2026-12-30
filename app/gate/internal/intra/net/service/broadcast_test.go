@@ -208,12 +208,14 @@ func TestBroadcastGenerationCutoverAndSafeUnregister(t *testing.T) {
 	require.Equal(t, int32(1), oldEnqueued.Load())
 
 	// Register gen-2 worker, then run late afterDisconnect for gen-1 worker.
+	var newGuardOK atomic.Bool
 	w2 := &fakeBroadcastWorker{
 		wid:     2,
 		session: ss2,
 		pushFn: func(_ context.Context, _ xnet.Pack, guard xnet.WriteGuard) error {
-			require.NotNil(t, guard.BeforeWrite)
-			require.True(t, guard.BeforeWrite())
+			if guard.BeforeWrite != nil && guard.BeforeWrite() {
+				newGuardOK.Store(true)
+			}
 			newEnqueued.Add(1)
 			return nil
 		},
@@ -229,6 +231,7 @@ func TestBroadcastGenerationCutoverAndSafeUnregister(t *testing.T) {
 	require.Equal(t, 0, f)
 	require.Equal(t, int32(1), oldEnqueued.Load())
 	require.Equal(t, int32(1), newEnqueued.Load())
+	require.True(t, newGuardOK.Load())
 }
 
 func TestBroadcastQueueFullLockWaitAndPartial(t *testing.T) {
@@ -255,18 +258,24 @@ func TestBroadcastQueueFullLockWaitAndPartial(t *testing.T) {
 	require.Less(t, time.Since(start), time.Second)
 
 	// Add healthy worker 2 (same color + sid) and non-matching workers -> partial (q=1, f=1).
-	var okCount atomic.Int32
+	var (
+		okCount          atomic.Int32
+		okGuardCount     atomic.Int32
+		wrongTargetCalls atomic.Int32
+	)
 	connectBroadcastWorker(t, svc, 2, 82, "blue", 1, func(_ context.Context, _ xnet.Pack, guard xnet.WriteGuard) error {
-		require.True(t, guard.BeforeWrite())
+		if guard.BeforeWrite != nil && guard.BeforeWrite() {
+			okGuardCount.Add(1)
+		}
 		okCount.Add(1)
 		return nil
 	})
 	connectBroadcastWorker(t, svc, 3, 99, "green", 1, func(context.Context, xnet.Pack, xnet.WriteGuard) error {
-		t.Error("wrong color worker must not receive broadcast")
+		wrongTargetCalls.Add(1)
 		return nil
 	})
 	connectBroadcastWorker(t, svc, 4, 100, "blue", 2, func(context.Context, xnet.Pack, xnet.WriteGuard) error {
-		t.Error("wrong SID worker must not receive broadcast")
+		wrongTargetCalls.Add(1)
 		return nil
 	})
 
@@ -275,6 +284,8 @@ func TestBroadcastQueueFullLockWaitAndPartial(t *testing.T) {
 	require.Equal(t, 1, q)
 	require.Equal(t, 1, f)
 	require.Equal(t, int32(1), okCount.Load())
+	require.Equal(t, int32(1), okGuardCount.Load())
+	require.Zero(t, wrongTargetCalls.Load())
 
 	// Lock wait and enqueue share the caller's bounded deadline:
 	// hold principal (blue, 82) lock and verify broadcast times out promptly as failed.
@@ -387,8 +398,11 @@ func TestBroadcastMultiRound32SlowPlus1FastDeterministic(t *testing.T) {
 			return ctx.Err()
 		})
 	}
+	var fastGuardOK atomic.Bool
 	connectBroadcastWorker(t, svc, 33, 33, "blue", 1, func(_ context.Context, _ xnet.Pack, guard xnet.WriteGuard) error {
-		require.True(t, guard.BeforeWrite())
+		if guard.BeforeWrite != nil && guard.BeforeWrite() {
+			fastGuardOK.Store(true)
+		}
 		fastSucceeded.Add(1)
 		return nil
 	})
@@ -403,6 +417,7 @@ func TestBroadcastMultiRound32SlowPlus1FastDeterministic(t *testing.T) {
 	require.Equal(t, 1, q)
 	require.Equal(t, 32, f)
 	require.Equal(t, int32(1), fastSucceeded.Load())
+	require.True(t, fastGuardOK.Load())
 	require.Zero(t, inFlight.Load(), "all workers must exit before BroadcastPublicNotice returns")
 	require.Equal(t, int32(32), slowExited.Load())
 	require.LessOrEqual(t, peakInFlight.Load(), int32(broadcastWorkersPerBatch))
@@ -537,20 +552,32 @@ func TestBroadcastBatchLimitBusyAndMaxWorkers16(t *testing.T) {
 func TestBroadcastRealDeadlineCancelUnknownAndBudgetCap(t *testing.T) {
 	t.Parallel()
 
-	t.Run("budget caps caller deadline at 5s and keeps earlier caller deadline", func(t *testing.T) {
+	t.Run("budget caps caller deadline at 5s and preserves 3s and 500ms budgets", func(t *testing.T) {
 		t.Parallel()
 		now := time.Now()
 		longCtx, cancelLong := context.WithDeadline(t.Context(), now.Add(30*time.Second))
 		defer cancelLong()
-		require.Equal(t, now.Add(maxBroadcastTotalTimeout), effectiveBroadcastDeadline(longCtx, now))
+		require.Equal(t, now.Add(maxBroadcastTotalTimeout), effectiveBroadcastDeadline(longCtx, now, maxBroadcastTotalTimeout))
+
+		threeSecCtx, cancel3s := context.WithDeadline(t.Context(), now.Add(3*time.Second))
+		defer cancel3s()
+		require.Equal(t, now.Add(3*time.Second), effectiveBroadcastDeadline(threeSecCtx, now, maxBroadcastTotalTimeout))
 
 		shortCtx, cancelShort := context.WithDeadline(t.Context(), now.Add(500*time.Millisecond))
 		defer cancelShort()
-		require.Equal(t, now.Add(500*time.Millisecond), effectiveBroadcastDeadline(shortCtx, now))
+		require.Equal(t, now.Add(500*time.Millisecond), effectiveBroadcastDeadline(shortCtx, now, maxBroadcastTotalTimeout))
 
 		wdLong, pcLong := computeBroadcastBudget(now, now.Add(maxBroadcastTotalTimeout), 1, 1, defaultBroadcastConnTimeout)
 		require.Equal(t, now.Add(maxBroadcastTotalTimeout-broadcastSummaryReserve), wdLong)
 		require.Equal(t, defaultBroadcastConnTimeout, pcLong)
+
+		// 3s single-gateway cap: 33 targets (5 rounds) stay capped at 200ms; 129 targets (17 rounds) share 2.95s with per-round slack.
+		wd3s, pc3sFew := computeBroadcastBudget(now, now.Add(3*time.Second), 33, 8, defaultBroadcastConnTimeout)
+		require.Equal(t, now.Add(3*time.Second-broadcastSummaryReserve), wd3s)
+		require.Equal(t, defaultBroadcastConnTimeout, pc3sFew)
+		_, pc3sMany := computeBroadcastBudget(now, now.Add(3*time.Second), 129, 8, defaultBroadcastConnTimeout)
+		require.Less(t, pc3sMany, defaultBroadcastConnTimeout)
+		require.Greater(t, pc3sMany, 140*time.Millisecond)
 
 		wdShort, pcShort := computeBroadcastBudget(now, now.Add(500*time.Millisecond), 33, 8, defaultBroadcastConnTimeout)
 		require.Equal(t, now.Add(450*time.Millisecond), wdShort)
@@ -758,5 +785,293 @@ func TestBroadcastPreAttemptDrainVsMultiRoundMidFanoutDrain(t *testing.T) {
 		require.GreaterOrEqual(t, f, broadcastWorkersPerBatch)
 		require.Equal(t, int32(q), pushCalls.Load())
 		require.Zero(t, inFlight.Load())
+	})
+}
+
+func TestBroadcastContendedPrincipalLockDrainVsReadyAndPostAttempt(t *testing.T) {
+	t.Parallel()
+
+	t.Run("F1 second batch waiting on same UID lock times out after Drain returns ErrClosed", func(t *testing.T) {
+		t.Parallel()
+		g := newReadyGate(t)
+		svc := NewGatewayService(slog.New(slog.DiscardHandler), &conf.Label{}, nil, nil, nil, g)
+		svc.broadcastTimeout = 500 * time.Millisecond
+		pack, err := EncodePublicNoticePacket(PublicNoticeMod, PublicNoticeSeq, 0, 0, []byte("同UID锁排空"))
+		require.NoError(t, err)
+
+		var (
+			pushCalls   atomic.Int32
+			b1InPush    = make(chan struct{})
+			releaseB1   = make(chan struct{})
+			b1PushOnce  sync.Once
+			releaseOnce sync.Once
+		)
+		closeRelease := func() { releaseOnce.Do(func() { close(releaseB1) }) }
+		t.Cleanup(closeRelease)
+
+		connectBroadcastWorker(t, svc, 17, 17, "blue", 1, func(ctx context.Context, _ xnet.Pack, _ xnet.WriteGuard) error {
+			pushCalls.Add(1)
+			b1PushOnce.Do(func() { close(b1InPush) })
+			select {
+			case <-releaseB1:
+				return nil
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+		})
+
+		type res struct {
+			q, f int
+			err  error
+		}
+		b1Ch := make(chan res, 1)
+		b2Ch := make(chan res, 1)
+
+		// Batch 1 holds principal (blue, 17) inside PushGuarded with a generous per-call deadline.
+		go func() {
+			q, f, bErr := svc.BroadcastPublicNotice(t.Context(), "blue", 1, pack)
+			b1Ch <- res{q: q, f: f, err: bErr}
+		}()
+
+		select {
+		case <-b1InPush:
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for batch 1 to enter PushGuarded")
+		}
+
+		// Batch 2 targets the same UID with a short internal per-conn budget (100ms call -> ~60ms perConn).
+		b2Ctx, cancelB2 := context.WithTimeout(t.Context(), 120*time.Millisecond)
+		defer cancelB2()
+		go func() {
+			q, f, bErr := svc.BroadcastPublicNotice(b2Ctx, "blue", 1, pack)
+			b2Ch <- res{q: q, f: f, err: bErr}
+		}()
+
+		// Wait until batch 2 is queued on principal (blue, 17), then trigger Drain while batch 1 keeps holding the lock.
+		require.Eventually(t, func() bool {
+			svc.principals.mu.Lock()
+			defer svc.principals.mu.Unlock()
+			slot := svc.principals.slots[principalKey{color: "blue", uid: 17}]
+			return slot != nil && slot.refs >= 2
+		}, time.Second, time.Millisecond)
+
+		_, err = g.Drain(g.ID())
+		require.NoError(t, err)
+
+		// Batch 2 times out waiting on principal lock before b2Ctx expires and never calls PushGuarded -> ErrClosed.
+		var r2 res
+		select {
+		case r2 = <-b2Ch:
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for batch 2")
+		}
+		require.ErrorIs(t, r2.err, admission.ErrClosed)
+		require.Equal(t, 0, r2.q)
+		require.Equal(t, 0, r2.f)
+		require.Equal(t, int32(1), pushCalls.Load(), "batch 2 must never call PushGuarded")
+
+		// Release batch 1 and confirm it completes cleanly.
+		closeRelease()
+		var r1 res
+		select {
+		case r1 = <-b1Ch:
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for batch 1")
+		}
+		require.NoError(t, r1.err)
+		require.Equal(t, 1, r1.q)
+		require.Equal(t, 0, r1.f)
+	})
+
+	t.Run("F1 contrast without Drain still reports failed on lock wait timeout", func(t *testing.T) {
+		t.Parallel()
+		g := newReadyGate(t)
+		svc := NewGatewayService(slog.New(slog.DiscardHandler), &conf.Label{}, nil, nil, nil, g)
+		svc.broadcastTimeout = 40 * time.Millisecond
+		pack, err := EncodePublicNoticePacket(PublicNoticeMod, PublicNoticeSeq, 0, 0, []byte("未排空锁超时"))
+		require.NoError(t, err)
+
+		var pushCalls atomic.Int32
+		connectBroadcastWorker(t, svc, 17, 17, "blue", 1, func(_ context.Context, _ xnet.Pack, _ xnet.WriteGuard) error {
+			pushCalls.Add(1)
+			return nil
+		})
+		unlock, err := svc.acquirePrincipal(t.Context(), "blue", 17)
+		require.NoError(t, err)
+		defer unlock()
+
+		q, f, err := svc.BroadcastPublicNotice(t.Context(), "blue", 1, pack)
+		require.NoError(t, err)
+		require.Equal(t, 0, q)
+		require.Equal(t, 1, f)
+		require.Zero(t, pushCalls.Load())
+	})
+
+	t.Run("F1 contrast after attempted PushGuarded drain preserves exact receipt and skips unregistered", func(t *testing.T) {
+		t.Parallel()
+		g := newReadyGate(t)
+		svc := NewGatewayService(slog.New(slog.DiscardHandler), &conf.Label{}, nil, nil, nil, g)
+		svc.broadcastTimeout = 45 * time.Millisecond
+		svc.broadcastOrder = sortTargetsByUID
+		pack, err := EncodePublicNoticePacket(PublicNoticeMod, PublicNoticeSeq, 0, 0, []byte("已尝试后排空"))
+		require.NoError(t, err)
+
+		// Target 1 attempts PushGuarded (succeeds) and triggers Drain while targets 2 (live) and 3 (unregistered) wait on locks.
+		var w3 *fakeBroadcastWorker
+		connectBroadcastWorker(t, svc, 1, 1, "blue", 1, func(_ context.Context, _ xnet.Pack, _ xnet.WriteGuard) error {
+			// Wait until targets 2 and 3 are queued on their principal locks, unregister target 3, then trigger Drain.
+			deadline := time.Now().Add(time.Second)
+			for time.Now().Before(deadline) {
+				svc.principals.mu.Lock()
+				s2 := svc.principals.slots[principalKey{color: "blue", uid: 2}]
+				s3 := svc.principals.slots[principalKey{color: "blue", uid: 3}]
+				ready := s2 != nil && s2.refs >= 2 && s3 != nil && s3.refs >= 2
+				svc.principals.mu.Unlock()
+				if ready {
+					break
+				}
+				time.Sleep(time.Millisecond)
+			}
+			svc.UnregisterBroadcastWorker(w3)
+			_, _ = g.Drain(g.ID())
+			return nil
+		})
+		connectBroadcastWorker(t, svc, 2, 2, "blue", 1, func(_ context.Context, _ xnet.Pack, _ xnet.WriteGuard) error {
+			return nil
+		})
+		w3 = connectBroadcastWorker(t, svc, 3, 3, "blue", 1, func(_ context.Context, _ xnet.Pack, _ xnet.WriteGuard) error {
+			return nil
+		})
+
+		// Keep locks 2 and 3 held until BroadcastPublicNotice returns so both hit lockErr != nil during Drain.
+		unlock2, err := svc.acquirePrincipal(t.Context(), "blue", 2)
+		require.NoError(t, err)
+		defer unlock2()
+		unlock3, err := svc.acquirePrincipal(t.Context(), "blue", 3)
+		require.NoError(t, err)
+		defer unlock3()
+
+		q, f, err := svc.BroadcastPublicNotice(t.Context(), "blue", 1, pack)
+		require.NoError(t, err)
+		require.Equal(t, 1, q, "target 1 enqueued before Drain")
+		require.Equal(t, 1, f, "live target 2 counted failed; unregistered target 3 skipped")
+	})
+}
+
+func TestBroadcastPostSnapshotTotalDeadlineAndEmptyContrast(t *testing.T) {
+	t.Parallel()
+
+	pack, err := EncodePublicNoticePacket(PublicNoticeMod, PublicNoticeSeq, 0, 0, []byte("快照总期限"))
+	require.NoError(t, err)
+
+	t.Run("F2 caller 80ms deadline expiring during broadcastMu snapshot returns DeadlineExceeded on empty", func(t *testing.T) {
+		t.Parallel()
+		g := newReadyGate(t)
+		svc := NewGatewayService(slog.New(slog.DiscardHandler), &conf.Label{}, nil, nil, nil, g)
+
+		svc.broadcastMu.Lock()
+		var unlockOnce sync.Once
+		unlock := func() { unlockOnce.Do(svc.broadcastMu.Unlock) }
+		t.Cleanup(unlock)
+
+		ctx, cancel := context.WithTimeout(t.Context(), 80*time.Millisecond)
+		defer cancel()
+
+		type res struct {
+			q, f int
+			err  error
+		}
+		ch := make(chan res, 1)
+		go func() {
+			q, f, bErr := svc.BroadcastPublicNotice(ctx, "blue", 1, pack)
+			ch <- res{q: q, f: f, err: bErr}
+		}()
+
+		// Confirm the call passed entry ctx.Err() and is waiting on broadcastMu.RLock().
+		require.Eventually(t, func() bool {
+			return svc.broadcastBatches.Load() == 1
+		}, time.Second, time.Millisecond)
+
+		select {
+		case <-ctx.Done():
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for 80ms caller deadline")
+		}
+		unlock()
+
+		var got res
+		select {
+		case got = <-ch:
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for BroadcastPublicNotice after snapshot unlock")
+		}
+		require.ErrorIs(t, got.err, context.DeadlineExceeded)
+		require.Equal(t, 0, got.q)
+		require.Equal(t, 0, got.f)
+	})
+
+	t.Run("F2 internal total cap expiring before 7s RPC deadline during snapshot returns DeadlineExceeded on empty", func(t *testing.T) {
+		t.Parallel()
+		g := newReadyGate(t)
+		svc := NewGatewayService(slog.New(slog.DiscardHandler), &conf.Label{}, nil, nil, nil, g)
+
+		svc.broadcastMu.Lock()
+		var unlockOnce sync.Once
+		unlock := func() { unlockOnce.Do(svc.broadcastMu.Unlock) }
+		t.Cleanup(unlock)
+
+		// Caller has a 7s deadline (simulating 7s RPC / 8s client), while internal cap is 80ms.
+		rpcCtx, cancel := context.WithTimeout(t.Context(), 7*time.Second)
+		defer cancel()
+
+		type res struct {
+			q, f int
+			err  error
+		}
+		ch := make(chan res, 1)
+		go func() {
+			q, f, bErr := svc.broadcastPublicNoticeWithMaxTotal(rpcCtx, "blue", 1, pack, 80*time.Millisecond)
+			ch <- res{q: q, f: f, err: bErr}
+		}()
+
+		// Confirm the call entered the batch and started its internal deadline before unlocking.
+		require.Eventually(t, func() bool {
+			return svc.broadcastBatches.Load() == 1
+		}, time.Second, time.Millisecond)
+
+		time.Sleep(100 * time.Millisecond)
+		unlock()
+
+		var got res
+		select {
+		case got = <-ch:
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for internal-capped broadcast")
+		}
+		require.NoError(t, rpcCtx.Err(), "outer 7s RPC ctx is still live")
+		require.ErrorIs(t, got.err, context.DeadlineExceeded)
+		require.Equal(t, 0, got.q)
+		require.Equal(t, 0, got.f)
+	})
+
+	t.Run("F2 timer scheduling delay guard catches expired wall deadline even if ctx.Err is still nil", func(t *testing.T) {
+		t.Parallel()
+		now := time.Now()
+		require.ErrorIs(t, checkBroadcastTotalDeadline(t.Context(), now, now), context.DeadlineExceeded)
+		require.ErrorIs(t, checkBroadcastTotalDeadline(t.Context(), now.Add(-time.Millisecond), now), context.DeadlineExceeded)
+		require.NoError(t, checkBroadcastTotalDeadline(t.Context(), now.Add(time.Millisecond), now))
+	})
+
+	t.Run("F2 normal contrast truly empty snapshot before deadline returns 0 0 nil", func(t *testing.T) {
+		t.Parallel()
+		g := newReadyGate(t)
+		svc := NewGatewayService(slog.New(slog.DiscardHandler), &conf.Label{}, nil, nil, nil, g)
+
+		ctx, cancel := context.WithTimeout(t.Context(), 500*time.Millisecond)
+		defer cancel()
+		q, f, err := svc.BroadcastPublicNotice(ctx, "blue", 1, pack)
+		require.NoError(t, err)
+		require.Equal(t, 0, q)
+		require.Equal(t, 0, f)
 	})
 }
