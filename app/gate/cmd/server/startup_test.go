@@ -374,7 +374,7 @@ func TestGateBinaryStartupSubprocessContracts(t *testing.T) {
 	t.Parallel()
 
 	bin := filepath.Join(t.TempDir(), "gate-server")
-	build := exec.CommandContext(t.Context(), "go", "build", "-o", bin, ".")
+	build := exec.CommandContext(t.Context(), "go", "build", "-o", bin, ".") //nolint:gosec // test builds current package into temp dir
 	out, err := build.CombinedOutput()
 	require.NoError(t, err, "build gate binary: %s", string(out))
 
@@ -390,7 +390,7 @@ func TestGateBinaryStartupSubprocessContracts(t *testing.T) {
 	}
 
 	runBin := func(args []string, extraEnv ...string) (int, string, string) {
-		cmd := exec.CommandContext(t.Context(), bin, args...)
+		cmd := exec.CommandContext(t.Context(), bin, args...) //nolint:gosec // test runs locally built binary from temp dir
 		cmd.Env = cleanEnv(extraEnv...)
 		var stdout, stderr bytes.Buffer
 		cmd.Stdout = &stdout
@@ -452,12 +452,12 @@ func TestGateBinaryStartupSubprocessContracts(t *testing.T) {
 	require.NotContains(t, stderr, argSecret)
 
 	// 6. Invalid feature env -> stage=config_required, no raw env value.
-	const envSecret = "GUILD_ENV_SENTINEL_55555"
-	code, stdout, stderr = runBin([]string{"-conf", emptyObjDir}, service.GuildEnabledEnv+"="+envSecret)
+	const envSentinel = "GUILD_ENV_SENTINEL_55555"
+	code, stdout, stderr = runBin([]string{"-conf", emptyObjDir}, service.GuildEnabledEnv+"="+envSentinel)
 	require.NotZero(t, code)
 	require.Empty(t, stdout)
 	require.Equal(t, "gate startup failed stage=config_required\n", stderr)
-	require.NotContains(t, stderr, envSecret)
+	require.NotContains(t, stderr, envSentinel)
 
 	// 7. Complete valid config (fails at control listener / dependency init on clean host) -> stage=dependency_init, no DSN/password/xlog attrs.
 	depDir := t.TempDir()
@@ -468,7 +468,7 @@ func TestGateBinaryStartupSubprocessContracts(t *testing.T) {
 	serverKeyPEM, err := certificate.ExportPriToPEM(serverCert.KeyPair.Pri)
 	require.NoError(t, err)
 
-	const depSecret = "DEP_REDIS_PW_SENTINEL_77777"
+	const depSentinel = "DEP_REDIS_PW_SENTINEL_77777"
 	require.NoError(t, os.WriteFile(filepath.Join(depDir, "config.yaml"), []byte(`
 label:
   service: "janus.gate.interface"
@@ -498,12 +498,12 @@ data:
   gateway_route_table_alive_duration: 600s
   redis:
     addr: "127.0.0.1:1"
-    password: "`+depSecret+`"
+    password: "`+depSentinel+`"
     dial_timeout: 0.1s
     read_timeout: 0.1s
     write_timeout: 0.1s
 `), 0o600))
-	require.NoError(t, os.WriteFile(filepath.Join(depDir, "registry.yaml"), []byte("etcd:\n  endpoints:\n    - 127.0.0.1:1\n  password: "+depSecret+"\n"), 0o600))
+	require.NoError(t, os.WriteFile(filepath.Join(depDir, "registry.yaml"), []byte("etcd:\n  endpoints:\n    - 127.0.0.1:1\n  password: "+depSentinel+"\n"), 0o600))
 	require.NoError(t, os.WriteFile(filepath.Join(depDir, "secret.yaml"), []byte(
 		"account_aes_key: \"0123456789abcdef0123456789abcdef\"\n"+
 			"server_cert_version: 1\n"+
@@ -516,7 +516,7 @@ data:
 	require.NotZero(t, code)
 	require.Empty(t, stdout)
 	require.Equal(t, "gate startup failed stage=dependency_init\n", stderr)
-	require.NotContains(t, stderr, depSecret)
+	require.NotContains(t, stderr, depSentinel)
 	require.NotContains(t, stderr, "gate-secret-node")
 	require.NotContains(t, stderr, depDir)
 }
