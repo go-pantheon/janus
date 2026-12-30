@@ -10,6 +10,7 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/go-kratos/kratos/v3/transport"
 	tcp "github.com/go-pantheon/fabrica-net/tcp/server"
@@ -142,6 +143,16 @@ func ParseBroadcastCallers(raw string) ([]netip.Addr, error) {
 	return out, nil
 }
 
+func checkPushUpstreamContext(ctx context.Context, now time.Time) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if deadline, ok := ctx.Deadline(); ok && !now.Before(deadline) {
+		return context.DeadlineExceeded
+	}
+	return nil
+}
+
 func (s *PushService) Push(ctx context.Context, req *servicev1.PushRequest) (*servicev1.PushResponse, error) {
 	// HTTP Push is permanently disabled (501 Not Implemented).
 	if tr, ok := transport.FromServerContext(ctx); ok && tr.Kind() != transport.KindGRPC {
@@ -172,22 +183,22 @@ func (s *PushService) Push(ctx context.Context, req *servicev1.PushRequest) (*se
 		return nil, status.Error(codes.InvalidArgument, "invalid broadcast packet")
 	}
 
-	if err := ctx.Err(); err != nil {
+	if err := checkPushUpstreamContext(ctx, time.Now()); err != nil {
 		return nil, status.FromContextError(err).Err()
 	}
 	if s.gate != nil && !s.gate.Ready() {
-		if err := ctx.Err(); err != nil {
+		if err := checkPushUpstreamContext(ctx, time.Now()); err != nil {
 			return nil, status.FromContextError(err).Err()
 		}
 		return nil, status.Error(codes.Unavailable, "gateway unavailable")
 	}
-	if err := ctx.Err(); err != nil {
+	if err := checkPushUpstreamContext(ctx, time.Now()); err != nil {
 		return nil, status.FromContextError(err).Err()
 	}
 
 	queued, failed, err := s.svc.BroadcastPublicNotice(ctx, color, sid, raw)
 	if err != nil {
-		if ctxErr := ctx.Err(); ctxErr != nil {
+		if ctxErr := checkPushUpstreamContext(ctx, time.Now()); ctxErr != nil {
 			return nil, status.FromContextError(ctxErr).Err()
 		}
 		if errors.Is(err, admission.ErrClosed) {
@@ -205,7 +216,7 @@ func (s *PushService) Push(ctx context.Context, req *servicev1.PushRequest) (*se
 		}
 		return nil, status.Error(codes.Internal, "broadcast failed")
 	}
-	if err := ctx.Err(); err != nil {
+	if err := checkPushUpstreamContext(ctx, time.Now()); err != nil {
 		return nil, status.FromContextError(err).Err()
 	}
 

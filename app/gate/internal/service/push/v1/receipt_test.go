@@ -386,3 +386,219 @@ func TestPushServiceUpstreamContextAndGateReadyBoundary(t *testing.T) {
 		}
 	})
 }
+
+type laggingDeadlineCtx struct {
+	context.Context
+	deadline atomic.Pointer[time.Time]
+}
+
+func newLaggingDeadlineCtx(parent context.Context, deadline time.Time) *laggingDeadlineCtx {
+	c := &laggingDeadlineCtx{Context: parent}
+	d := deadline
+	c.deadline.Store(&d)
+	return c
+}
+
+func (c *laggingDeadlineCtx) setDeadline(deadline time.Time) {
+	d := deadline
+	c.deadline.Store(&d)
+}
+
+func (c *laggingDeadlineCtx) Deadline() (time.Time, bool) {
+	return *c.deadline.Load(), true
+}
+
+func (c *laggingDeadlineCtx) Err() error { return c.Context.Err() }
+
+func waitTimerElapsed(t *testing.T, d time.Duration) {
+	t.Helper()
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-timer.C:
+	case <-t.Context().Done():
+		t.Fatal("test context canceled while waiting for timer")
+	}
+}
+
+func TestPushServiceAbsoluteDeadlineBeforeTimerCancel(t *testing.T) {
+	t.Parallel()
+
+	req := &pushv1.PushRequest{
+		Body: &pushv1.PushBody{
+			Mod:  service.PublicNoticeMod,
+			Seq:  service.PublicNoticeSeq,
+			Data: []byte("绝对期限裁决"),
+		},
+	}
+
+	t.Run("helper checks ctx.Err before absolute deadline", func(t *testing.T) {
+		t.Parallel()
+		now := time.Now()
+		canceledParent, cancel := context.WithCancel(t.Context())
+		cancel()
+		require.ErrorIs(t, checkPushUpstreamContext(newLaggingDeadlineCtx(canceledParent, now.Add(-time.Second)), now), context.Canceled)
+		require.ErrorIs(t, checkPushUpstreamContext(newLaggingDeadlineCtx(t.Context(), now), now), context.DeadlineExceeded)
+		require.ErrorIs(t, checkPushUpstreamContext(newLaggingDeadlineCtx(t.Context(), now.Add(-time.Millisecond)), now), context.DeadlineExceeded)
+		require.NoError(t, checkPushUpstreamContext(newLaggingDeadlineCtx(t.Context(), now.Add(time.Second)), now))
+	})
+
+	t.Run("entry already past deadline with nil Err returns DeadlineExceeded without Ready or broadcast", func(t *testing.T) {
+		t.Parallel()
+		g := newReadyTestGate(t)
+		_, drainErr := g.Drain(g.ID())
+		require.NoError(t, drainErr)
+
+		var broadcastCalls atomic.Int32
+		ps, err := newPushServiceWithBroadcaster(
+			slog.New(slog.DiscardHandler),
+			stubBroadcaster{fn: func(_ context.Context, _ string, _ int64, _ xnet.Pack) (int, int, error) {
+				broadcastCalls.Add(1)
+				return 1, 0, nil
+			}},
+			g,
+			[]netip.Addr{netip.MustParseAddr("127.0.0.1")},
+		)
+		require.NoError(t, err)
+
+		stream := &captureTrailerStream{}
+		ctx := newLaggingDeadlineCtx(newIncomingPushCtx(t.Context(), stream), time.Now().Add(-time.Millisecond))
+		require.NoError(t, ctx.Err())
+
+		resp, callErr := ps.Push(ctx, req)
+		require.Equal(t, codes.DeadlineExceeded, status.Code(callErr))
+		require.Nil(t, resp)
+		require.Zero(t, broadcastCalls.Load())
+		require.Empty(t, stream.snapshot())
+	})
+
+	for _, drained := range []bool{true, false} {
+		name := "Gate.Ready block past deadline with nil Err while ready"
+		if drained {
+			name = "Gate.Ready block past deadline with nil Err while drained"
+		}
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			g := newReadyTestGate(t)
+			if drained {
+				_, drainErr := g.Drain(g.ID())
+				require.NoError(t, drainErr)
+			}
+			releaseGate := holdPushGateLock(t, g, time.Now().Add(time.Minute))
+
+			var broadcastCalls atomic.Int32
+			ps, err := newPushServiceWithBroadcaster(
+				slog.New(slog.DiscardHandler),
+				stubBroadcaster{fn: func(_ context.Context, _ string, _ int64, _ xnet.Pack) (int, int, error) {
+					broadcastCalls.Add(1)
+					return 1, 0, nil
+				}},
+				g,
+				[]netip.Addr{netip.MustParseAddr("127.0.0.1")},
+			)
+			require.NoError(t, err)
+
+			stream := &captureTrailerStream{}
+			// Deadline is live on entry so Push enters s.gate.Ready() and blocks on g.mu,
+			// then expires before releaseGate() while ctx.Err() remains nil.
+			ctx := newLaggingDeadlineCtx(newIncomingPushCtx(t.Context(), stream), time.Now().Add(35*time.Millisecond))
+			started := make(chan struct{})
+			errCh := make(chan error, 1)
+			go func() {
+				close(started)
+				_, callErr := ps.Push(ctx, req)
+				errCh <- callErr
+			}()
+			<-started
+			waitTimerElapsed(t, 55*time.Millisecond)
+			require.NoError(t, ctx.Err(), "timer cancel notification has not fired")
+			releaseGate()
+
+			select {
+			case callErr := <-errCh:
+				require.Equal(t, codes.DeadlineExceeded, status.Code(callErr))
+			case <-time.After(2 * time.Second):
+				t.Fatal("timed out waiting for Push after Gate.Ready release")
+			}
+			require.Zero(t, broadcastCalls.Load())
+			require.Empty(t, stream.snapshot())
+		})
+	}
+
+	t.Run("post-broadcast deadline elapsed with nil Err beats ErrClosed and prevents OK trailers", func(t *testing.T) {
+		t.Parallel()
+		for _, tc := range []struct {
+			name string
+			q, f int
+			err  error
+		}{
+			{name: "ErrClosed", err: admission.ErrClosed},
+			{name: "ErrBroadcastBusy", err: service.ErrBroadcastBusy},
+			{name: "OK receipt", q: 2, f: 0, err: nil},
+		} {
+			g := newReadyTestGate(t)
+			stream := &captureTrailerStream{}
+			ctx := newLaggingDeadlineCtx(newIncomingPushCtx(t.Context(), stream), time.Now().Add(time.Minute))
+			ps, err := newPushServiceWithBroadcaster(
+				slog.New(slog.DiscardHandler),
+				stubBroadcaster{fn: func(_ context.Context, _ string, _ int64, _ xnet.Pack) (int, int, error) {
+					ctx.setDeadline(time.Now().Add(-time.Millisecond))
+					return tc.q, tc.f, tc.err
+				}},
+				g,
+				[]netip.Addr{netip.MustParseAddr("127.0.0.1")},
+			)
+			require.NoError(t, err)
+
+			resp, callErr := ps.Push(ctx, req)
+			require.NoError(t, ctx.Err(), tc.name)
+			require.Equal(t, codes.DeadlineExceeded, status.Code(callErr), tc.name)
+			require.Nil(t, resp, tc.name)
+			require.Empty(t, stream.snapshot(), tc.name)
+		}
+	})
+
+	t.Run("adjacent contrasts with future deadline preserve Unavailable and OK trailers", func(t *testing.T) {
+		t.Parallel()
+		gReady := newReadyTestGate(t)
+		streamOK := &captureTrailerStream{}
+		ctxOK := newLaggingDeadlineCtx(newIncomingPushCtx(t.Context(), streamOK), time.Now().Add(time.Minute))
+		psOK, err := newPushServiceWithBroadcaster(
+			slog.New(slog.DiscardHandler),
+			stubBroadcaster{fn: func(_ context.Context, _ string, _ int64, _ xnet.Pack) (int, int, error) {
+				return 1, 0, nil
+			}},
+			gReady,
+			[]netip.Addr{netip.MustParseAddr("127.0.0.1")},
+		)
+		require.NoError(t, err)
+		resp, callErr := psOK.Push(ctxOK, req)
+		require.NoError(t, callErr)
+		require.NotNil(t, resp)
+		require.True(t, resp.Pushed)
+		require.Equal(t, []string{"1"}, streamOK.snapshot().Get(TrailerQueued))
+		require.Equal(t, []string{"0"}, streamOK.snapshot().Get(TrailerFailed))
+
+		gDrained := newReadyTestGate(t)
+		_, drainErr := gDrained.Drain(gDrained.ID())
+		require.NoError(t, drainErr)
+		streamDrained := &captureTrailerStream{}
+		ctxDrained := newLaggingDeadlineCtx(newIncomingPushCtx(t.Context(), streamDrained), time.Now().Add(time.Minute))
+		var broadcastCalls atomic.Int32
+		psDrained, err := newPushServiceWithBroadcaster(
+			slog.New(slog.DiscardHandler),
+			stubBroadcaster{fn: func(_ context.Context, _ string, _ int64, _ xnet.Pack) (int, int, error) {
+				broadcastCalls.Add(1)
+				return 1, 0, nil
+			}},
+			gDrained,
+			[]netip.Addr{netip.MustParseAddr("127.0.0.1")},
+		)
+		require.NoError(t, err)
+		resp, callErr = psDrained.Push(ctxDrained, req)
+		require.Equal(t, codes.Unavailable, status.Code(callErr))
+		require.Nil(t, resp)
+		require.Zero(t, broadcastCalls.Load())
+		require.Empty(t, streamDrained.snapshot())
+	})
+}
