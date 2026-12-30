@@ -33,7 +33,8 @@ func TestRenewRouteRedis(t *testing.T) {
 	require.Eventually(t, func() bool { return client.Ping(ctx).Err() == nil }, 3*time.Second, 20*time.Millisecond)
 
 	ttl := 15500 * time.Millisecond
-	rt := NewRouteTable(&data.Data{Rdb: client, GatewayRouteTableAliveDuration: ttl})
+	rt, err := NewRouteTableFromEnv(&data.Data{Rdb: client, GatewayRouteTableAliveDuration: ttl}, "janus.gate.interface")
+	require.NoError(t, err)
 	key := rt.BuildKey("blue", 17)
 	renew := func() error { return rt.RenewSelf(ctx, "blue", 17, "gate-a") }
 	require.ErrorIs(t, renew(), xerrors.ErrRouteTableNotFound)

@@ -30,7 +30,8 @@ func (r *routeRecorder) Process(_ context.Context, cmd redis.Cmder) error {
 func TestRouteRenewalOutcomes(t *testing.T) {
 	t.Parallel()
 	client := new(routeRecorder)
-	rt := NewRouteTable(&data.Data{Rdb: client, GatewayRouteTableAliveDuration: time.Millisecond})
+	rt, err := NewRouteTableFromEnv(&data.Data{Rdb: client, GatewayRouteTableAliveDuration: time.Millisecond}, "janus.gate.interface")
+	require.NoError(t, err)
 	renew := func() error { return rt.RenewSelf(t.Context(), "blue", 17, "gate-a") }
 	client.reply = 1
 	require.NoError(t, renew())
@@ -39,7 +40,7 @@ func TestRouteRenewalOutcomes(t *testing.T) {
 	client.reply = -1
 	require.ErrorIs(t, renew(), xerrors.ErrRouteTableValueNotSame)
 	client.reply = 2
-	err := renew()
+	err = renew()
 	require.Error(t, err)
 	require.NotErrorIs(t, err, xerrors.ErrRouteTableNotFound)
 	client.err = context.Canceled
@@ -50,7 +51,8 @@ func TestRouteRenewalOutcomes(t *testing.T) {
 func TestRouteRejectsZeroMillisecondExpiry(t *testing.T) {
 	t.Parallel()
 	client := new(routeRecorder)
-	rt := NewRouteTable(&data.Data{Rdb: client, GatewayRouteTableAliveDuration: time.Microsecond})
+	rt, err := NewRouteTableFromEnv(&data.Data{Rdb: client, GatewayRouteTableAliveDuration: time.Microsecond}, "janus.gate.interface")
+	require.NoError(t, err)
 	require.ErrorIs(t, rt.Set(t.Context(), "blue", 17, "gate-a"), errRouteTTL)
 	require.ErrorIs(t, rt.RenewSelf(t.Context(), "blue", 17, "gate-a"), errRouteTTL)
 	require.Zero(t, client.calls)

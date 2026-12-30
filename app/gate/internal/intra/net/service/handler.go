@@ -453,9 +453,16 @@ func (s *Service) Tick(ctx context.Context, ss xnet.Session) (err error) {
 }
 
 func (s *Service) renewRouteTable(ctx context.Context, ss xnet.Session) (err error) {
+	if s.gateRT == nil || s.gateRT.RouteTable == nil {
+		return errors.New("route table is nil")
+	}
+	ttl := s.gateRT.TTL()
+	if ttl <= 0 {
+		return s.publishRoute(ctx, ss, true)
+	}
 	nt := ss.NextRenewTime()
 	if nt.IsZero() {
-		ss.UpdateNextRenewTime(time.Now().Add(s.gateRT.TTL() / time.Duration(2)))
+		ss.UpdateNextRenewTime(time.Now().Add(ttl / time.Duration(2)))
 		return nil
 	}
 
@@ -465,7 +472,7 @@ func (s *Service) renewRouteTable(ctx context.Context, ss xnet.Session) (err err
 		return nil
 	}
 
-	ss.UpdateNextRenewTime(now.Add(s.gateRT.TTL() / time.Duration(2)))
+	ss.UpdateNextRenewTime(now.Add(ttl / time.Duration(2)))
 
 	return s.publishRoute(ctx, ss, true)
 }

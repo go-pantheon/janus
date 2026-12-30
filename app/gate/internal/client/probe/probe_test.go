@@ -49,7 +49,7 @@ func TestReferenceRequired(t *testing.T) {
 	for _, other := range []outcome{unknown, failed, healthy} {
 		for _, own := range []outcome{unknown, failed, healthy} {
 			batch := []target{{boot: "a", result: own}, {boot: "b", result: other}}
-			ref := witness(batch)
+			ref := witnessesBySID(batch)[batch[0].sid]
 			got := batch[0].evidence(ref)
 			want := ""
 			if own == healthy {

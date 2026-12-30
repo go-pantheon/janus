@@ -31,6 +31,7 @@ import (
 	"github.com/go-pantheon/janus/app/gate/internal/conf"
 	"github.com/go-pantheon/janus/app/gate/internal/intra/net/service"
 	"github.com/go-pantheon/janus/app/gate/internal/pkg/security"
+	"github.com/go-pantheon/janus/app/gate/internal/router"
 	"github.com/go-pantheon/janus/app/gate/internal/server"
 	pushv1 "github.com/go-pantheon/janus/app/gate/internal/service/push/v1"
 	"github.com/redis/go-redis/v9"
@@ -335,6 +336,9 @@ func validateRequiredConfig(snap *gateSnapshot) error {
 	if bc.Label == nil || bc.Trace == nil || bc.Log == nil || bc.Compress == nil {
 		return errors.New("missing gateway bootstrap configuration")
 	}
+	if err := router.ValidateServiceName(bc.Label.Service); err != nil {
+		return errors.New("invalid gateway label service")
+	}
 	if !service.ValidBroadcastColor(bc.Label.Color) {
 		return errors.New("invalid gateway label color")
 	}
@@ -347,6 +351,9 @@ func validateRequiredConfig(snap *gateSnapshot) error {
 	}
 	if bc.Data == nil || bc.Data.Redis == nil || strings.TrimSpace(bc.Data.Redis.Addr) == "" {
 		return errors.New("missing gateway data configuration")
+	}
+	if bc.Data.GatewayRouteTableAliveDuration != nil && bc.Data.GatewayRouteTableAliveDuration.AsDuration() < 0 {
+		return errors.New("invalid gateway route table ttl")
 	}
 	if snap.registry.Etcd == nil || len(snap.registry.Etcd.Endpoints) == 0 {
 		return errors.New("missing gateway registry configuration")

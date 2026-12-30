@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"io"
 	"net"
-	"net/url"
 	"os"
 	"strconv"
 	"strings"
@@ -18,15 +17,18 @@ import (
 
 	"github.com/go-pantheon/fabrica-kit/profile"
 	"github.com/go-pantheon/fabrica-kit/xcontext"
+	"github.com/go-pantheon/fabrica-kit/xerrors"
 	"github.com/go-pantheon/fabrica-net/tcp/frame"
 	"github.com/go-pantheon/fabrica-net/xnet"
 	"github.com/go-pantheon/janus/app/gate/internal/client/probe"
 	"github.com/go-pantheon/janus/app/gate/internal/client/routing"
 	"github.com/go-pantheon/janus/app/gate/internal/intra/net/service"
+	"github.com/go-pantheon/janus/app/gate/internal/router"
 	msg "github.com/go-pantheon/janus/gen/api/client/message"
 	mod "github.com/go-pantheon/janus/gen/api/client/module"
 	pkt "github.com/go-pantheon/janus/gen/api/client/packet"
 	seq "github.com/go-pantheon/janus/gen/api/client/sequence"
+	gatev1 "github.com/go-pantheon/janus/gen/api/server/gate/intra/v1"
 	playerv1 "github.com/go-pantheon/janus/gen/api/server/player/intra/v1"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc"
@@ -337,6 +339,106 @@ func TestSIDDialDiscoveryLegacyCompat(t *testing.T) {
 	require.Equal(t, "7", nodesSID7[0].Metadata[routing.SIDMetadataKey])
 }
 
+func TestMultiSIDRouteStoreAndPublicationCheck(t *testing.T) {
+	t.Parallel()
+
+	t.Run("shared_store_scoped_keys_and_renewal_isolation", func(t *testing.T) {
+		t.Parallel()
+		store := newMultiSIDRouteStore()
+		now := time.Date(2026, 12, 30, 23, 0, 0, 0, time.UTC)
+		store.nowFunc = func() time.Time { return now }
+
+		rt1, err := multiSIDNewRouteTable(store, multiSIDPrimaryID, multiSIDGate1Endpoint)
+		require.NoError(t, err)
+		rt7, err := multiSIDNewRouteTable(store, multiSIDPeerID, multiSIDGate7Endpoint)
+		require.NoError(t, err)
+
+		pub := &multiSIDPublicationCheck{
+			store: store,
+			rt1:   rt1,
+			rt7:   rt7,
+			ep1:   multiSIDGate1Endpoint,
+			ep7:   multiSIDGate7Endpoint,
+		}
+		key1, key7, legacyKey, err := pub.verifyScopedKeys(sidExpectedColor, sidExpectedUID)
+		require.NoError(t, err)
+		require.Equal(t, "r_janus.gate.interface.sid.1_{blue}_{1114368}", key1)
+		require.Equal(t, "r_janus.gate.interface.sid.7_{blue}_{1114368}", key7)
+		require.Equal(t, "r_janus.gate.interface_{blue}_{1114368}", legacyKey)
+
+		// Formal AddRouteTable uses per-instance PublicationEndpoint without mutating global profile.
+		require.NoError(t, router.AddRouteTable(t.Context(), rt1, sidExpectedColor, sidExpectedUID))
+		require.NoError(t, router.AddRouteTable(t.Context(), rt7, sidExpectedColor, sidExpectedUID))
+		require.NoError(t, pub.verifyConcurrentOnline(t.Context(), sidExpectedColor, sidExpectedUID, key1, key7, legacyKey, "init"))
+
+		// Second publication (reconnect).
+		require.NoError(t, router.AddRouteTable(t.Context(), rt1, sidExpectedColor, sidExpectedUID))
+		require.NoError(t, router.AddRouteTable(t.Context(), rt7, sidExpectedColor, sidExpectedUID))
+
+		// Advance past half TTL and trigger RenewSelf with each gateway's own endpoint.
+		now = now.Add(multiSIDRouteTTL / 2)
+		require.NoError(t, rt1.RenewSelf(t.Context(), sidExpectedColor, sidExpectedUID, multiSIDGate1Endpoint))
+		require.NoError(t, rt7.RenewSelf(t.Context(), sidExpectedColor, sidExpectedUID, multiSIDGate7Endpoint))
+		require.NoError(t, pub.verifyConcurrentOnline(t.Context(), sidExpectedColor, sidExpectedUID, key1, key7, legacyKey, "renewed"))
+
+		// Advance past original TTL; renewed entries remain alive.
+		now = now.Add(multiSIDRouteTTL / 2)
+		require.NoError(t, pub.verifyConcurrentOnline(t.Context(), sidExpectedColor, sidExpectedUID, key1, key7, legacyKey, "after_orig_ttl"))
+		require.NoError(t, multiSIDCheckRouteRecords(store, key1, multiSIDGate1Endpoint, key7, multiSIDGate7Endpoint, legacyKey, 2))
+
+		// Mismatched endpoint on RenewSelf fails with ErrRouteTableValueNotSame and is caught by record check.
+		rt1Wrong, err := multiSIDNewRouteTable(store, multiSIDPrimaryID, multiSIDGate7Endpoint)
+		require.NoError(t, err)
+		err = rt1Wrong.RenewSelf(t.Context(), sidExpectedColor, sidExpectedUID, multiSIDGate7Endpoint)
+		require.ErrorIs(t, err, xerrors.ErrRouteTableValueNotSame)
+		require.ErrorContains(t, multiSIDCheckRouteRecords(store, key1, multiSIDGate1Endpoint, key7, multiSIDGate7Endpoint, legacyKey, 2), "RenewSelf 失败")
+
+		// Expiration removes entry cleanly.
+		now = now.Add(multiSIDRouteTTL)
+		_, err = store.Get(t.Context(), key1)
+		require.ErrorIs(t, err, xerrors.ErrRouteTableNotFound)
+	})
+
+	t.Run("record_checker_rejects_missing_renewal_or_legacy_key", func(t *testing.T) {
+		t.Parallel()
+		key1 := multiSIDExpectedRouteKey(multiSIDPrimaryID, sidExpectedColor, sidExpectedUID)
+		key7 := multiSIDExpectedRouteKey(multiSIDPeerID, sidExpectedColor, sidExpectedUID)
+		legacyKey := multiSIDLegacyRouteKey(sidExpectedColor, sidExpectedUID)
+
+		storeNoRenew := newMultiSIDRouteStore()
+		require.NoError(t, storeNoRenew.Set(t.Context(), key1, multiSIDGate1Endpoint, multiSIDRouteTTL))
+		require.NoError(t, storeNoRenew.Set(t.Context(), key7, multiSIDGate7Endpoint, multiSIDRouteTTL))
+		require.ErrorContains(t, multiSIDCheckRouteRecords(storeNoRenew, key1, multiSIDGate1Endpoint, key7, multiSIDGate7Endpoint, legacyKey, 1), "正式续期")
+
+		storeLegacy := newMultiSIDRouteStore()
+		require.NoError(t, storeLegacy.Set(t.Context(), key1, multiSIDGate1Endpoint, multiSIDRouteTTL))
+		require.NoError(t, storeLegacy.Set(t.Context(), legacyKey, multiSIDGate1Endpoint, multiSIDRouteTTL))
+		require.ErrorContains(t, multiSIDCheckRouteRecords(storeLegacy, key1, multiSIDGate1Endpoint, key7, multiSIDGate7Endpoint, legacyKey, 1), "不得写入旧键")
+
+		storeWrongEP := newMultiSIDRouteStore()
+		require.NoError(t, storeWrongEP.Set(t.Context(), key1, multiSIDGate7Endpoint, multiSIDRouteTTL))
+		require.ErrorContains(t, multiSIDCheckRouteRecords(storeWrongEP, key1, multiSIDGate1Endpoint, key7, multiSIDGate7Endpoint, legacyKey, 1), "1 服路由 Set 端点")
+	})
+
+	t.Run("wait_renewed_wakes_and_respects_timeout", func(t *testing.T) {
+		t.Parallel()
+		store := newMultiSIDRouteStore()
+		key1 := multiSIDExpectedRouteKey(multiSIDPrimaryID, sidExpectedColor, sidExpectedUID)
+		require.NoError(t, store.Set(t.Context(), key1, multiSIDGate1Endpoint, multiSIDRouteTTL))
+
+		timeoutCtx, cancelTimeout := context.WithTimeout(t.Context(), 60*time.Millisecond)
+		defer cancelTimeout()
+		require.ErrorIs(t, store.waitRenewed(timeoutCtx, key1, multiSIDGate1Endpoint, 1), context.DeadlineExceeded)
+
+		done := make(chan error, 1)
+		go func() {
+			done <- store.waitRenewed(t.Context(), key1, multiSIDGate1Endpoint, 1)
+		}()
+		require.NoError(t, store.ExpireIfSame(t.Context(), key1, multiSIDGate1Endpoint, multiSIDRouteTTL))
+		require.NoError(t, <-done)
+	})
+}
+
 func TestMultiSIDNoTunnelSideEffectsCheck(t *testing.T) {
 	t.Parallel()
 
@@ -364,36 +466,99 @@ func TestMultiSIDObservedProfileClient(t *testing.T) {
 		CrossServerProfileServiceClient: multiSIDLocalProfileClient{srv: profSrv},
 	}
 
-	outCtx := grpcmd.NewOutgoingContext(t.Context(), grpcmd.Pairs(
-		xcontext.CtxUID, strconv.FormatInt(sidExpectedUID, 10),
-		xcontext.CtxOID, strconv.FormatInt(sidExpectedUID, 10),
+	statusStr := strconv.FormatInt(int64(gatev1.OnlineStatus_ONLINE_STATUS_GATE), 10)
+	uidStr := strconv.FormatInt(sidExpectedUID, 10)
+
+	// 1. All 5 required metadata WITHOUT Referer must succeed (Referer is optional).
+	ctxNoRef := grpcmd.NewOutgoingContext(t.Context(), grpcmd.Pairs(
+		xcontext.CtxStatus, statusStr,
+		xcontext.CtxUID, uidStr,
+		xcontext.CtxOID, uidStr,
 		xcontext.CtxSID, strconv.FormatInt(multiSIDPrimaryID, 10),
 		xcontext.CtxColor, sidExpectedColor,
-		xcontext.CtxGateReferer, "grpc://127.0.0.1:0#1",
 	))
-	resp, err := obs.ReadCrossServerSelfProfile(outCtx, &playerv1.ReadCrossServerSelfProfileRequest{TargetSid: multiSIDPeerID})
+	resp, err := obs.ReadCrossServerSelfProfile(ctxNoRef, &playerv1.ReadCrossServerSelfProfileRequest{TargetSid: multiSIDPeerID})
 	require.NoError(t, err)
 	require.Equal(t, multiSIDPeerID, resp.GetSid())
 	require.Equal(t, multiSIDNamePeer, resp.GetName())
 
-	snaps := obs.snapshots()
-	require.Len(t, snaps, 1)
-	require.False(t, snaps[0].failed)
-	require.Equal(t, strconv.FormatInt(sidExpectedUID, 10), snaps[0].uid)
-	require.Equal(t, strconv.FormatInt(sidExpectedUID, 10), snaps[0].oid)
-	require.Equal(t, "1", snaps[0].sourceSID)
-	require.Equal(t, sidExpectedColor, snaps[0].color)
-	require.Equal(t, multiSIDPeerID, snaps[0].targetSID)
-	require.Equal(t, multiSIDPeerID, snaps[0].respSID)
-	require.Equal(t, multiSIDNamePeer, snaps[0].respName)
+	// 2. All 5 required metadata WITH valid optional Referer must also succeed.
+	ctxWithRef := grpcmd.NewOutgoingContext(t.Context(), grpcmd.Pairs(
+		xcontext.CtxStatus, statusStr,
+		xcontext.CtxUID, uidStr,
+		xcontext.CtxOID, uidStr,
+		xcontext.CtxSID, strconv.FormatInt(multiSIDPrimaryID, 10),
+		xcontext.CtxColor, sidExpectedColor,
+		xcontext.CtxReferer, "127.0.0.1:19101#1",
+		xcontext.CtxGateReferer, "127.0.0.1:19101#1",
+	))
+	resp2, err := obs.ReadCrossServerSelfProfile(ctxWithRef, &playerv1.ReadCrossServerSelfProfileRequest{TargetSid: multiSIDPeerID})
+	require.NoError(t, err)
+	require.Equal(t, multiSIDNamePeer, resp2.GetName())
 
-	// Missing metadata must be recorded as failed.
-	_, err = obs.ReadCrossServerSelfProfile(t.Context(), &playerv1.ReadCrossServerSelfProfileRequest{TargetSid: multiSIDPeerID})
-	require.Error(t, err)
-	snaps = obs.snapshots()
+	snaps := obs.snapshots()
 	require.Len(t, snaps, 2)
-	require.True(t, snaps[1].failed)
-	require.Equal(t, codes.PermissionDenied, snaps[1].errCode)
+	for _, snap := range snaps {
+		require.False(t, snap.failed)
+		require.False(t, snap.invalidReferer)
+		require.Equal(t, statusStr, snap.status)
+		require.Equal(t, uidStr, snap.uid)
+		require.Equal(t, uidStr, snap.oid)
+		require.Equal(t, "1", snap.sourceSID)
+		require.Equal(t, sidExpectedColor, snap.color)
+		require.Equal(t, multiSIDPeerID, snap.targetSID)
+		require.Equal(t, multiSIDPeerID, snap.respSID)
+		require.Equal(t, multiSIDNamePeer, snap.respName)
+	}
+	require.Empty(t, snaps[0].gateReferer)
+	require.Equal(t, "127.0.0.1:19101#1", snaps[1].gateReferer)
+
+	// 3. Missing or invalid CtxStatus must fail.
+	ctxNoStatus := grpcmd.NewOutgoingContext(t.Context(), grpcmd.Pairs(
+		xcontext.CtxUID, uidStr,
+		xcontext.CtxOID, uidStr,
+		xcontext.CtxSID, "1",
+		xcontext.CtxColor, sidExpectedColor,
+	))
+	_, err = obs.ReadCrossServerSelfProfile(ctxNoStatus, &playerv1.ReadCrossServerSelfProfileRequest{TargetSid: multiSIDPeerID})
+	require.Equal(t, codes.PermissionDenied, status.Code(err))
+
+	ctxBadStatus := grpcmd.NewOutgoingContext(t.Context(), grpcmd.Pairs(
+		xcontext.CtxStatus, "2",
+		xcontext.CtxUID, uidStr,
+		xcontext.CtxOID, uidStr,
+		xcontext.CtxSID, "1",
+		xcontext.CtxColor, sidExpectedColor,
+	))
+	_, err = obs.ReadCrossServerSelfProfile(ctxBadStatus, &playerv1.ReadCrossServerSelfProfileRequest{TargetSid: multiSIDPeerID})
+	require.Equal(t, codes.PermissionDenied, status.Code(err))
+
+	// 4. Malformed optional Referer (blank or multi-valued) must fail and be flagged.
+	ctxMultiRef := grpcmd.NewOutgoingContext(t.Context(), grpcmd.Pairs(
+		xcontext.CtxStatus, statusStr,
+		xcontext.CtxUID, uidStr,
+		xcontext.CtxOID, uidStr,
+		xcontext.CtxSID, "1",
+		xcontext.CtxColor, sidExpectedColor,
+		xcontext.CtxGateReferer, "127.0.0.1:19101#1",
+		xcontext.CtxGateReferer, "127.0.0.1:19107#2",
+	))
+	_, err = obs.ReadCrossServerSelfProfile(ctxMultiRef, &playerv1.ReadCrossServerSelfProfileRequest{TargetSid: multiSIDPeerID})
+	require.Equal(t, codes.PermissionDenied, status.Code(err))
+	snaps = obs.snapshots()
+	require.True(t, snaps[len(snaps)-1].invalidReferer)
+	require.True(t, snaps[len(snaps)-1].failed)
+
+	ctxBlankRef := grpcmd.NewOutgoingContext(t.Context(), grpcmd.Pairs(
+		xcontext.CtxStatus, statusStr,
+		xcontext.CtxUID, uidStr,
+		xcontext.CtxOID, uidStr,
+		xcontext.CtxSID, "1",
+		xcontext.CtxColor, sidExpectedColor,
+		xcontext.CtxReferer, "   ",
+	))
+	_, err = obs.ReadCrossServerSelfProfile(ctxBlankRef, &playerv1.ReadCrossServerSelfProfileRequest{TargetSid: multiSIDPeerID})
+	require.Equal(t, codes.PermissionDenied, status.Code(err))
 }
 
 type multiSIDLocalProfileClient struct {
@@ -473,19 +638,28 @@ func (s *multiSIDTestProfileServer) ReadCrossServerSelfProfile(
 		return nil, status.Error(codes.PermissionDenied, "target sid mismatch")
 	}
 	md, _ := grpcmd.FromIncomingContext(ctx)
+	wantStatus := strconv.FormatInt(int64(gatev1.OnlineStatus_ONLINE_STATUS_GATE), 10)
+	if sidSingleMetadata(md, xcontext.CtxStatus) != wantStatus {
+		return nil, status.Error(codes.PermissionDenied, "invalid gate status")
+	}
 	srcSIDRaw := sidSingleMetadata(md, xcontext.CtxSID)
-	srcSID, err := strconv.ParseInt(srcSIDRaw, 10, 64)
+	srcSID, err := service.ParseServerID(srcSIDRaw)
 	if err != nil || !s.allowedSources[srcSID] {
 		return nil, status.Error(codes.PermissionDenied, "source sid not allowed")
 	}
-	if sidSingleMetadata(md, xcontext.CtxUID) == "" || sidSingleMetadata(md, xcontext.CtxOID) != sidSingleMetadata(md, xcontext.CtxUID) {
+	uidRaw := sidSingleMetadata(md, xcontext.CtxUID)
+	uidVal, uidErr := service.ParseServerID(uidRaw)
+	if uidErr != nil || uidVal <= 0 || sidSingleMetadata(md, xcontext.CtxOID) != uidRaw {
 		return nil, status.Error(codes.InvalidArgument, "invalid uid/oid metadata")
 	}
 	if sidSingleMetadata(md, xcontext.CtxColor) != sidExpectedColor {
 		return nil, status.Error(codes.PermissionDenied, "color mismatch")
 	}
-	if sidSingleMetadata(md, xcontext.CtxGateReferer) == "" {
-		return nil, status.Error(codes.PermissionDenied, "missing gate identity")
+	if _, err := multiSIDOptionalSingleMetadata(md, xcontext.CtxReferer); err != nil {
+		return nil, status.Error(codes.PermissionDenied, "invalid referer metadata")
+	}
+	if _, err := multiSIDOptionalSingleMetadata(md, xcontext.CtxGateReferer); err != nil {
+		return nil, status.Error(codes.PermissionDenied, "invalid gate referer metadata")
 	}
 	if s.forceNotFound {
 		return nil, status.Error(codes.NotFound, "profile not found")
@@ -590,12 +764,12 @@ type multiSIDFormalHarnessOpts struct {
 	allowReverseOnGW7  bool
 	allowReverseOnSrv1 bool
 	injectTargetCmd    bool
+	unscopedRouteTable bool
 }
 
 func runMultiSIDFormalScenarioWithOpts(t *testing.T, opts multiSIDFormalHarnessOpts) error {
 	t.Helper()
-	profile.Init("janus.gate.service", profile.ProfileDev, demoColor, 1, "demo", "janus-room")
-	profile.SetGRPCEndpoint(&url.URL{Scheme: "grpc", Host: "127.0.0.1:0"})
+	multiSIDEnsureProfileInit()
 
 	creds := sidTestCreds(t)
 	input := multiSIDTestIssueInput(t, creds)
@@ -648,7 +822,24 @@ func runMultiSIDFormalScenarioWithOpts(t *testing.T, opts multiSIDFormalHarnessO
 		}
 	}
 
-	gw1Srv, gw1Addr, err := multiSIDStartGateway(ctx, multiSIDPrimaryID, obs1, gate1, service.CrossServerProfileConfig{
+	sharedStore := newMultiSIDRouteStore()
+	multiScope := !opts.unscopedRouteTable
+	rt1, err := router.NewScopedRouteTable(sharedStore, multiSIDRouteServiceName, multiScope, multiSIDPrimaryID, multiSIDRouteTTL)
+	require.NoError(t, err)
+	rt1.PublicationEndpoint = multiSIDGate1Endpoint
+	rt7, err := router.NewScopedRouteTable(sharedStore, multiSIDRouteServiceName, multiScope, multiSIDPeerID, multiSIDRouteTTL)
+	require.NoError(t, err)
+	rt7.PublicationEndpoint = multiSIDGate7Endpoint
+
+	pub := &multiSIDPublicationCheck{
+		store: sharedStore,
+		rt1:   rt1,
+		rt7:   rt7,
+		ep1:   multiSIDGate1Endpoint,
+		ep7:   multiSIDGate7Endpoint,
+	}
+
+	gw1Srv, gw1Addr, err := multiSIDStartGateway(ctx, multiSIDPrimaryID, rt1, obs1, gate1, service.CrossServerProfileConfig{
 		MultiSID: true,
 		Targets:  []int64{multiSIDPeerID},
 		Client:   profObs1To7,
@@ -660,7 +851,7 @@ func runMultiSIDFormalScenarioWithOpts(t *testing.T, opts multiSIDFormalHarnessO
 	if opts.allowReverseOnGW7 {
 		gw7Targets = []int64{multiSIDPrimaryID}
 	}
-	gw7Srv, gw7Addr, err := multiSIDStartGateway(ctx, multiSIDPeerID, obs7, gate7, service.CrossServerProfileConfig{
+	gw7Srv, gw7Addr, err := multiSIDStartGateway(ctx, multiSIDPeerID, rt7, obs7, gate7, service.CrossServerProfileConfig{
 		MultiSID: true,
 		Targets:  gw7Targets,
 		Client:   profObs7To1,
@@ -668,7 +859,7 @@ func runMultiSIDFormalScenarioWithOpts(t *testing.T, opts multiSIDFormalHarnessO
 	require.NoError(t, err)
 	defer func() { _ = sidStopGateway(gw7Srv) }()
 
-	return multiSIDVerifyScenario(ctx, gw1Addr, gw7Addr, obs1, obs7, profObs7To1, profObs1To7, input, creds)
+	return multiSIDVerifyScenario(ctx, gw1Addr, gw7Addr, obs1, obs7, profObs7To1, profObs1To7, pub, input, creds)
 }
 
 func TestMultiSIDFormalScenarioNegatives(t *testing.T) {
@@ -720,6 +911,12 @@ func TestMultiSIDFormalScenarioNegatives(t *testing.T) {
 		t.Setenv(multiSIDEnvName, "1")
 		err := runMultiSIDFormalScenarioWithOpts(t, multiSIDFormalHarnessOpts{reusePeerActID: true})
 		require.ErrorContains(t, err, "相同 activation_id")
+	})
+
+	t.Run("unscoped_route_table_rejected", func(t *testing.T) {
+		t.Setenv(multiSIDEnvName, "1")
+		err := runMultiSIDFormalScenarioWithOpts(t, multiSIDFormalHarnessOpts{unscopedRouteTable: true})
+		require.ErrorContains(t, err, "1 服路由键应为")
 	})
 }
 

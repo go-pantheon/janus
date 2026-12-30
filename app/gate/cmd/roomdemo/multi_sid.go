@@ -8,18 +8,23 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
-	"net/url"
 	"os"
 	"os/signal"
 	"strconv"
+	"strings"
 	"sync"
 	"syscall"
 	"time"
 
 	"github.com/go-kratos/kratos/v3/registry"
 	"github.com/go-pantheon/fabrica-kit/profile"
+	"github.com/go-pantheon/fabrica-kit/router/routetable"
 	"github.com/go-pantheon/fabrica-kit/xcontext"
+	"github.com/go-pantheon/fabrica-kit/xerrors"
+	netconf "github.com/go-pantheon/fabrica-net/conf"
+	"github.com/go-pantheon/fabrica-net/server"
 	tcp "github.com/go-pantheon/fabrica-net/tcp/server"
+	"github.com/go-pantheon/fabrica-net/xnet"
 	"github.com/go-pantheon/fabrica-util/xid"
 	"github.com/go-pantheon/janus/app/gate/internal/admission"
 	"github.com/go-pantheon/janus/app/gate/internal/client/probe"
@@ -31,6 +36,7 @@ import (
 	mod "github.com/go-pantheon/janus/gen/api/client/module"
 	pkt "github.com/go-pantheon/janus/gen/api/client/packet"
 	seq "github.com/go-pantheon/janus/gen/api/client/sequence"
+	gatev1 "github.com/go-pantheon/janus/gen/api/server/gate/intra/v1"
 	playerv1 "github.com/go-pantheon/janus/gen/api/server/player/intra/v1"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
@@ -46,13 +52,478 @@ const (
 	multiSIDNamePrimary       = "NovaOne"
 	multiSIDNamePeer          = "NovaSeven"
 	multiSIDOKLine            = "MULTI_SID_OK 1 7"
+
+	multiSIDRouteServiceName = "janus.gate.interface"
+	multiSIDGate1Endpoint    = "127.0.0.1:19101"
+	multiSIDGate7Endpoint    = "127.0.0.1:19107"
+	multiSIDRouteTTL         = 600 * time.Millisecond
+	multiSIDTickInterval     = 40 * time.Millisecond
+	multiSIDRenewWaitTimeout = 2 * time.Second
 )
 
 var (
 	multiSIDCommandTimeout = 20 * time.Second
 
 	errMultiSIDEnvRequired = errors.New("multi-sid 模式必须显式设置 PANTHEON_MULTI_SID=1")
+	errMultiSIDRouteTTL    = errors.New("route TTL must be at least one millisecond")
+
+	multiSIDProfileOnce sync.Once
 )
+
+func multiSIDEnsureProfileInit() {
+	multiSIDProfileOnce.Do(func() {
+		if profile.Profile() == "" {
+			profile.Init("janus.gate.service", profile.ProfileDev, demoColor, 1, "demo", "janus-room")
+		}
+	})
+}
+
+func multiSIDExpectedRouteKey(sid int64, color string, uid int64) string {
+	return routetable.Key(fmt.Sprintf("%s.sid.%d", multiSIDRouteServiceName, sid), color, uid)
+}
+
+func multiSIDLegacyRouteKey(color string, uid int64) string {
+	return routetable.Key(multiSIDRouteServiceName, color, uid)
+}
+
+var _ routetable.Data = (*multiSIDRouteStore)(nil)
+
+type multiSIDRouteEntry struct {
+	value     string
+	expiresAt time.Time
+}
+
+type multiSIDRouteWriteRecord struct {
+	key   string
+	value string
+	ttl   time.Duration
+	err   error
+}
+
+// multiSIDRouteStore is a shared in-memory routetable.Data used by both
+// in-process multi-SID gateways to verify distinct SID-scoped keys,
+// concurrent same-UID publication, and formal tick-driven RenewSelf.
+type multiSIDRouteStore struct {
+	mu      sync.Mutex
+	entries map[string]multiSIDRouteEntry
+	sets    []multiSIDRouteWriteRecord
+	renews  []multiSIDRouteWriteRecord
+	changed chan struct{}
+	nowFunc func() time.Time
+}
+
+func newMultiSIDRouteStore() *multiSIDRouteStore {
+	return &multiSIDRouteStore{
+		entries: make(map[string]multiSIDRouteEntry),
+		changed: make(chan struct{}),
+		nowFunc: time.Now,
+	}
+}
+
+func (s *multiSIDRouteStore) now() time.Time {
+	if s.nowFunc != nil {
+		return s.nowFunc()
+	}
+	return time.Now()
+}
+
+func (s *multiSIDRouteStore) notifyLocked() {
+	close(s.changed)
+	s.changed = make(chan struct{})
+}
+
+func (s *multiSIDRouteStore) lookupLocked(key string, now time.Time) (multiSIDRouteEntry, bool) {
+	entry, ok := s.entries[key]
+	if !ok {
+		return multiSIDRouteEntry{}, false
+	}
+	if !entry.expiresAt.IsZero() && !now.Before(entry.expiresAt) {
+		delete(s.entries, key)
+		return multiSIDRouteEntry{}, false
+	}
+	return entry, true
+}
+
+func (s *multiSIDRouteStore) Get(ctx context.Context, key string) (string, error) {
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	entry, ok := s.lookupLocked(key, s.now())
+	if !ok {
+		return "", xerrors.ErrRouteTableNotFoundFunc(key)
+	}
+	return entry.value, nil
+}
+
+func (s *multiSIDRouteStore) GetEx(ctx context.Context, key string, ttl time.Duration) (string, error) {
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
+	if ttl.Milliseconds() <= 0 {
+		return "", errMultiSIDRouteTTL
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	now := s.now()
+	entry, ok := s.lookupLocked(key, now)
+	if !ok {
+		return "", xerrors.ErrRouteTableNotFoundFunc(key)
+	}
+	entry.expiresAt = now.Add(ttl)
+	s.entries[key] = entry
+	return entry.value, nil
+}
+
+func (s *multiSIDRouteStore) BatchGet(ctx context.Context, keys []string) ([]string, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	now := s.now()
+	out := make([]string, len(keys))
+	for i, key := range keys {
+		if entry, ok := s.lookupLocked(key, now); ok {
+			out[i] = entry.value
+		}
+	}
+	return out, nil
+}
+
+func (s *multiSIDRouteStore) Set(ctx context.Context, key, addr string, ttl time.Duration) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if ttl.Milliseconds() <= 0 {
+		return errMultiSIDRouteTTL
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.entries[key] = multiSIDRouteEntry{
+		value:     addr,
+		expiresAt: s.now().Add(ttl),
+	}
+	s.sets = append(s.sets, multiSIDRouteWriteRecord{key: key, value: addr, ttl: ttl})
+	s.notifyLocked()
+	return nil
+}
+
+func (s *multiSIDRouteStore) SetNxOrGet(ctx context.Context, key, addr string, ttl time.Duration) (bool, string, error) {
+	if err := ctx.Err(); err != nil {
+		return false, "", err
+	}
+	if ttl.Milliseconds() <= 0 {
+		return false, "", errMultiSIDRouteTTL
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	now := s.now()
+	if entry, ok := s.lookupLocked(key, now); ok {
+		return false, entry.value, nil
+	}
+	s.entries[key] = multiSIDRouteEntry{
+		value:     addr,
+		expiresAt: now.Add(ttl),
+	}
+	s.sets = append(s.sets, multiSIDRouteWriteRecord{key: key, value: addr, ttl: ttl})
+	s.notifyLocked()
+	return true, addr, nil
+}
+
+func (s *multiSIDRouteStore) GetSet(ctx context.Context, key, addr string, ttl time.Duration) (string, error) {
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
+	if ttl.Milliseconds() <= 0 {
+		return "", errMultiSIDRouteTTL
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	now := s.now()
+	old := ""
+	if entry, ok := s.lookupLocked(key, now); ok {
+		old = entry.value
+	}
+	s.entries[key] = multiSIDRouteEntry{
+		value:     addr,
+		expiresAt: now.Add(ttl),
+	}
+	s.sets = append(s.sets, multiSIDRouteWriteRecord{key: key, value: addr, ttl: ttl})
+	s.notifyLocked()
+	return old, nil
+}
+
+func (s *multiSIDRouteStore) Expire(ctx context.Context, key string, expiration time.Duration) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if expiration.Milliseconds() <= 0 {
+		return errMultiSIDRouteTTL
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	now := s.now()
+	entry, ok := s.lookupLocked(key, now)
+	if !ok {
+		return xerrors.ErrRouteTableNotFoundFunc(key)
+	}
+	entry.expiresAt = now.Add(expiration)
+	s.entries[key] = entry
+	s.notifyLocked()
+	return nil
+}
+
+func (s *multiSIDRouteStore) ExpireIfSame(ctx context.Context, key, value string, expiration time.Duration) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if expiration.Milliseconds() <= 0 {
+		return errMultiSIDRouteTTL
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	now := s.now()
+	entry, ok := s.lookupLocked(key, now)
+	if !ok {
+		err := xerrors.ErrRouteTableNotFoundFunc(key)
+		s.renews = append(s.renews, multiSIDRouteWriteRecord{key: key, value: value, ttl: expiration, err: err})
+		s.notifyLocked()
+		return err
+	}
+	if entry.value != value {
+		err := xerrors.ErrRouteTableValueNotSameFunc(key, value)
+		s.renews = append(s.renews, multiSIDRouteWriteRecord{key: key, value: value, ttl: expiration, err: err})
+		s.notifyLocked()
+		return err
+	}
+	entry.expiresAt = now.Add(expiration)
+	s.entries[key] = entry
+	s.renews = append(s.renews, multiSIDRouteWriteRecord{key: key, value: value, ttl: expiration})
+	s.notifyLocked()
+	return nil
+}
+
+func (s *multiSIDRouteStore) Del(ctx context.Context, key string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	delete(s.entries, key)
+	s.notifyLocked()
+	return nil
+}
+
+func (s *multiSIDRouteStore) DelIfSame(ctx context.Context, key, value string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	entry, ok := s.lookupLocked(key, s.now())
+	if !ok {
+		return xerrors.ErrRouteTableNotFoundFunc(key)
+	}
+	if entry.value != value {
+		return xerrors.ErrRouteTableValueNotSameFunc(key, value)
+	}
+	delete(s.entries, key)
+	s.notifyLocked()
+	return nil
+}
+
+func (s *multiSIDRouteStore) snapshotWrites() (sets, renews []multiSIDRouteWriteRecord) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	sets = make([]multiSIDRouteWriteRecord, len(s.sets))
+	copy(sets, s.sets)
+	renews = make([]multiSIDRouteWriteRecord, len(s.renews))
+	copy(renews, s.renews)
+	return sets, renews
+}
+
+func (s *multiSIDRouteStore) renewSuccessCount(key, value string) int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.renewSuccessCountLocked(key, value)
+}
+
+func (s *multiSIDRouteStore) renewSuccessCountLocked(key, value string) int {
+	count := 0
+	for _, rec := range s.renews {
+		if rec.err == nil && rec.key == key && rec.value == value {
+			count++
+		}
+	}
+	return count
+}
+
+func (s *multiSIDRouteStore) waitRenewed(ctx context.Context, key, value string, minSuccess int) error {
+	for {
+		s.mu.Lock()
+		if s.renewSuccessCountLocked(key, value) >= minSuccess {
+			s.mu.Unlock()
+			return nil
+		}
+		ch := s.changed
+		s.mu.Unlock()
+		select {
+		case <-ch:
+		case <-ctx.Done():
+			return fmt.Errorf("等待路由键 %s 续期至 %d 次失败: %w", key, minSuccess, ctx.Err())
+		}
+	}
+}
+
+type multiSIDPublicationCheck struct {
+	store *multiSIDRouteStore
+	rt1   *router.RouteTable
+	rt7   *router.RouteTable
+	ep1   string
+	ep7   string
+}
+
+func (p *multiSIDPublicationCheck) verifyScopedKeys(color string, uid int64) (key1, key7, legacyKey string, err error) {
+	if p == nil || p.store == nil || p.rt1 == nil || p.rt7 == nil {
+		return "", "", "", errors.New("multi-sid 路由发布校验上下文不完整")
+	}
+	if p.ep1 == "" || p.ep7 == "" || p.ep1 == p.ep7 {
+		return "", "", "", errors.New("multi-sid 两个网关必须配置不同的本机发布端点")
+	}
+	if p.rt1.PublicationEndpoint != p.ep1 || p.rt7.PublicationEndpoint != p.ep7 {
+		return "", "", "", errors.New("multi-sid 网关路由表发布端点与预期不符")
+	}
+	key1 = multiSIDExpectedRouteKey(multiSIDPrimaryID, color, uid)
+	key7 = multiSIDExpectedRouteKey(multiSIDPeerID, color, uid)
+	legacyKey = multiSIDLegacyRouteKey(color, uid)
+	if got := p.rt1.BuildKey(color, uid); got != key1 {
+		return "", "", "", fmt.Errorf("1 服路由键应为 %s，实际为 %s", key1, got)
+	}
+	if got := p.rt7.BuildKey(color, uid); got != key7 {
+		return "", "", "", fmt.Errorf("7 服路由键应为 %s，实际为 %s", key7, got)
+	}
+	if key1 == key7 || key1 == legacyKey || key7 == legacyKey {
+		return "", "", "", errors.New("multi-sid 路由键未与旧键或对端键隔离")
+	}
+	return key1, key7, legacyKey, nil
+}
+
+func (p *multiSIDPublicationCheck) verifyConcurrentOnline(ctx context.Context, color string, uid int64, key1, key7, legacyKey, stage string) error {
+	got1, err := p.rt1.Get(ctx, color, uid)
+	if err != nil {
+		return fmt.Errorf("%s 1 服路由查询失败: %w", stage, err)
+	}
+	if got1 != p.ep1 {
+		return fmt.Errorf("%s 1 服路由端点应为 %q，实际为 %q", stage, p.ep1, got1)
+	}
+	got7, err := p.rt7.Get(ctx, color, uid)
+	if err != nil {
+		return fmt.Errorf("%s 7 服路由查询失败: %w", stage, err)
+	}
+	if got7 != p.ep7 {
+		return fmt.Errorf("%s 7 服路由端点应为 %q，实际为 %q", stage, p.ep7, got7)
+	}
+	batch1, err := p.rt1.BatchGet(ctx, color, []int64{uid})
+	if err != nil {
+		return fmt.Errorf("%s 1 服 BatchGet 路由查询失败: %w", stage, err)
+	}
+	if len(batch1) != 1 || batch1[0] != p.ep1 {
+		return fmt.Errorf("%s 1 服 BatchGet 路由端点应为 [%q]，实际为 %v", stage, p.ep1, batch1)
+	}
+	batch7, err := p.rt7.BatchGet(ctx, color, []int64{uid})
+	if err != nil {
+		return fmt.Errorf("%s 7 服 BatchGet 路由查询失败: %w", stage, err)
+	}
+	if len(batch7) != 1 || batch7[0] != p.ep7 {
+		return fmt.Errorf("%s 7 服 BatchGet 路由端点应为 [%q]，实际为 %v", stage, p.ep7, batch7)
+	}
+	raw1, err := p.store.Get(ctx, key1)
+	if err != nil {
+		return fmt.Errorf("%s 共享存储键 %s 查询失败: %w", stage, key1, err)
+	}
+	if raw1 != p.ep1 {
+		return fmt.Errorf("%s 共享存储键 %s 端点应为 %q，实际为 %q", stage, key1, p.ep1, raw1)
+	}
+	raw7, err := p.store.Get(ctx, key7)
+	if err != nil {
+		return fmt.Errorf("%s 共享存储键 %s 查询失败: %w", stage, key7, err)
+	}
+	if raw7 != p.ep7 {
+		return fmt.Errorf("%s 共享存储键 %s 端点应为 %q，实际为 %q", stage, key7, p.ep7, raw7)
+	}
+	legacyVal, legacyErr := p.store.Get(ctx, legacyKey)
+	if legacyErr == nil {
+		return fmt.Errorf("%s 不应写入单服旧键 %s（val=%q）", stage, legacyKey, legacyVal)
+	}
+	if !errors.Is(legacyErr, xerrors.ErrRouteTableNotFound) {
+		return fmt.Errorf("%s 检查单服旧键 %s 失败: %w", stage, legacyKey, legacyErr)
+	}
+	return nil
+}
+
+func multiSIDCheckRouteRecords(
+	store *multiSIDRouteStore,
+	key1, ep1, key7, ep7, legacyKey string,
+	wantSetsPerServer int,
+) error {
+	sets, renews := store.snapshotWrites()
+	var sets1, sets7 int
+	for i, rec := range sets {
+		if rec.err != nil {
+			return fmt.Errorf("第 %d 次路由 Set 失败（key=%s）: %w", i+1, rec.key, rec.err)
+		}
+		if rec.key == legacyKey {
+			return fmt.Errorf("多服模式不得写入旧键 %s", legacyKey)
+		}
+		switch rec.key {
+		case key1:
+			if rec.value != ep1 {
+				return fmt.Errorf("1 服路由 Set 端点应为 %q，实际为 %q", ep1, rec.value)
+			}
+			sets1++
+		case key7:
+			if rec.value != ep7 {
+				return fmt.Errorf("7 服路由 Set 端点应为 %q，实际为 %q", ep7, rec.value)
+			}
+			sets7++
+		default:
+			return fmt.Errorf("路由 Set 写入了预期外键 %s", rec.key)
+		}
+	}
+	if sets1 != wantSetsPerServer || sets7 != wantSetsPerServer {
+		return fmt.Errorf("两服路由发布次数不符: 1 服=%d 7 服=%d 预期各=%d", sets1, sets7, wantSetsPerServer)
+	}
+
+	var renews1, renews7 int
+	for i, rec := range renews {
+		if rec.err != nil {
+			return fmt.Errorf("第 %d 次路由 RenewSelf 失败（key=%s）: %w", i+1, rec.key, rec.err)
+		}
+		if rec.key == legacyKey {
+			return fmt.Errorf("多服模式不得续期旧键 %s", legacyKey)
+		}
+		switch rec.key {
+		case key1:
+			if rec.value != ep1 {
+				return fmt.Errorf("1 服路由 RenewSelf 端点应为 %q，实际为 %q", ep1, rec.value)
+			}
+			renews1++
+		case key7:
+			if rec.value != ep7 {
+				return fmt.Errorf("7 服路由 RenewSelf 端点应为 %q，实际为 %q", ep7, rec.value)
+			}
+			renews7++
+		default:
+			return fmt.Errorf("路由 RenewSelf 命中了预期外键 %s", rec.key)
+		}
+	}
+	if renews1 == 0 || renews7 == 0 {
+		return fmt.Errorf("两服均须至少完成一次正式续期: 1 服=%d 7 服=%d", renews1, renews7)
+	}
+	return nil
+}
 
 type multiSIDInput struct {
 	aesKey string
@@ -160,16 +631,35 @@ func (d *multiSIDDiscovery) Watch(ctx context.Context, name string) (registry.Wa
 	return &roomWatch{ctx: ctx, cancel: cancel, initial: instances}, nil
 }
 
+func multiSIDOptionalSingleMetadata(md grpcmd.MD, key string) (string, error) {
+	vals := md.Get(key)
+	switch len(vals) {
+	case 0:
+		return "", nil
+	case 1:
+		if strings.TrimSpace(vals[0]) == "" {
+			return "", fmt.Errorf("元数据 %s 不能为空", key)
+		}
+		return vals[0], nil
+	default:
+		return "", fmt.Errorf("元数据 %s 不允许多值", key)
+	}
+}
+
 type multiSIDProfileCallRecord struct {
-	uid       string
-	oid       string
-	sourceSID string
-	color     string
-	targetSID int64
-	respSID   int64
-	respName  string
-	errCode   codes.Code
-	failed    bool
+	status         string
+	uid            string
+	oid            string
+	sourceSID      string
+	color          string
+	referer        string
+	gateReferer    string
+	invalidReferer bool
+	targetSID      int64
+	respSID        int64
+	respName       string
+	errCode        codes.Code
+	failed         bool
 }
 
 type multiSIDObservedProfileClient struct {
@@ -184,12 +674,18 @@ func (c *multiSIDObservedProfileClient) ReadCrossServerSelfProfile(
 	opts ...grpc.CallOption,
 ) (*playerv1.ReadCrossServerSelfProfileResponse, error) {
 	md, _ := grpcmd.FromOutgoingContext(ctx)
+	ref, refErr := multiSIDOptionalSingleMetadata(md, xcontext.CtxReferer)
+	gateRef, gateRefErr := multiSIDOptionalSingleMetadata(md, xcontext.CtxGateReferer)
 	rec := multiSIDProfileCallRecord{
-		uid:       sidSingleMetadata(md, xcontext.CtxUID),
-		oid:       sidSingleMetadata(md, xcontext.CtxOID),
-		sourceSID: sidSingleMetadata(md, xcontext.CtxSID),
-		color:     sidSingleMetadata(md, xcontext.CtxColor),
-		targetSID: in.GetTargetSid(),
+		status:         sidSingleMetadata(md, xcontext.CtxStatus),
+		uid:            sidSingleMetadata(md, xcontext.CtxUID),
+		oid:            sidSingleMetadata(md, xcontext.CtxOID),
+		sourceSID:      sidSingleMetadata(md, xcontext.CtxSID),
+		color:          sidSingleMetadata(md, xcontext.CtxColor),
+		referer:        ref,
+		gateReferer:    gateRef,
+		invalidReferer: refErr != nil || gateRefErr != nil,
+		targetSID:      in.GetTargetSid(),
 	}
 	resp, err := c.CrossServerProfileServiceClient.ReadCrossServerSelfProfile(ctx, in, opts...)
 	if err != nil {
@@ -386,19 +882,38 @@ func multiSIDDialPlayer(
 	return cc, tunnelObs, profileObs, nil
 }
 
+func multiSIDNewRouteTable(store routetable.Data, sid int64, endpoint string) (*router.RouteTable, error) {
+	if store == nil {
+		return nil, errors.New("multi-sid 共享路由存储不能为空")
+	}
+	if endpoint == "" {
+		return nil, errors.New("multi-sid 网关发布端点不能为空")
+	}
+	rt, err := router.NewScopedRouteTable(store, multiSIDRouteServiceName, true, sid, multiSIDRouteTTL)
+	if err != nil {
+		return nil, err
+	}
+	rt.PublicationEndpoint = endpoint
+	return rt, nil
+}
+
 func multiSIDStartGateway(
 	ctx context.Context,
 	sid int64,
+	rt *router.RouteTable,
 	players playerv1.TunnelServiceClient,
 	g *admission.Gate,
 	cfg service.CrossServerProfileConfig,
 ) (*tcp.Server, string, error) {
+	if rt == nil {
+		return nil, "", errors.New("multi-sid 网关缺少路由目录")
+	}
 	logger := slog.New(slog.DiscardHandler)
 	label := &conf.Label{Color: sidExpectedColor, Zone: uint32(sidExpectedZone), Encrypted: true}
 	svc, err := service.NewGatewayServiceForDomainWithCrossProfile(
 		logger,
 		label,
-		&router.RouteTable{RouteTable: new(offlineDirectory)},
+		rt,
 		players,
 		nil,
 		g,
@@ -411,7 +926,30 @@ func multiSIDStartGateway(
 		return nil, "", err
 	}
 	svc.SetGuildEnabled(false)
-	return startGatewayWithService(ctx, svc, true, false, false, logger, nil)
+	ops := gatewayBindOps{
+		probeAddr: probeLoopbackAddr,
+		newServer: func(addr string) (*tcp.Server, error) {
+			netCfg := netconf.Default()
+			netCfg.Worker.WorkerSize = 1
+			netCfg.Worker.TickInterval = multiSIDTickInterval
+			return tcp.NewServer(
+				addr,
+				demoGateway{Service: svc, player: true},
+				server.WithConf(netCfg),
+				server.WithLogger(logger),
+				server.WithAfterConnect(func(_ server.InspectorFunc) server.InspectorFunc {
+					return func(ctx context.Context, w xnet.Worker) error {
+						return svc.RegisterPublication(ctx, w.Session())
+					}
+				}),
+			)
+		},
+		start: func(ctx context.Context, srv *tcp.Server) error {
+			return srv.Start(ctx)
+		},
+		stop: stopGateway,
+	}
+	return startGatewayWithOps(ctx, ops)
 }
 
 func multiSIDRun(ctx context.Context, primary, peer staticService, input *multiSIDInput, out io.Writer) error {
@@ -435,8 +973,7 @@ func multiSIDRunWithCredentials(
 	if input == nil || input.sid1 == nil || input.sid7 == nil || creds == nil || out == nil {
 		return errSIDStdinInvalidFormat
 	}
-	profile.Init("janus.gate.service", profile.ProfileDev, demoColor, 1, "demo", "janus-room")
-	profile.SetGRPCEndpoint(&url.URL{Scheme: "grpc", Host: "127.0.0.1:0"})
+	multiSIDEnsureProfileInit()
 
 	until, ok := ctx.Deadline()
 	if !ok {
@@ -468,7 +1005,24 @@ func multiSIDRunWithCredentials(
 	}
 	defer func() { err = errors.Join(err, cc7.Close()) }()
 
-	gw1Srv, gw1Addr, err := multiSIDStartGateway(ctx, multiSIDPrimaryID, obs1, gate1, service.CrossServerProfileConfig{
+	sharedStore := newMultiSIDRouteStore()
+	rt1, err := multiSIDNewRouteTable(sharedStore, multiSIDPrimaryID, multiSIDGate1Endpoint)
+	if err != nil {
+		return err
+	}
+	rt7, err := multiSIDNewRouteTable(sharedStore, multiSIDPeerID, multiSIDGate7Endpoint)
+	if err != nil {
+		return err
+	}
+	pub := &multiSIDPublicationCheck{
+		store: sharedStore,
+		rt1:   rt1,
+		rt7:   rt7,
+		ep1:   multiSIDGate1Endpoint,
+		ep7:   multiSIDGate7Endpoint,
+	}
+
+	gw1Srv, gw1Addr, err := multiSIDStartGateway(ctx, multiSIDPrimaryID, rt1, obs1, gate1, service.CrossServerProfileConfig{
 		MultiSID: true,
 		Targets:  []int64{multiSIDPeerID},
 		Client:   profObs1To7,
@@ -483,7 +1037,7 @@ func multiSIDRunWithCredentials(
 		}
 	}()
 
-	gw7Srv, gw7Addr, err := multiSIDStartGateway(ctx, multiSIDPeerID, obs7, gate7, service.CrossServerProfileConfig{
+	gw7Srv, gw7Addr, err := multiSIDStartGateway(ctx, multiSIDPeerID, rt7, obs7, gate7, service.CrossServerProfileConfig{
 		MultiSID: true,
 		Targets:  nil,
 		Client:   profObs7To1,
@@ -498,7 +1052,7 @@ func multiSIDRunWithCredentials(
 		}
 	}()
 
-	if err := multiSIDVerifyScenario(ctx, gw1Addr, gw7Addr, obs1, obs7, profObs7To1, profObs1To7, input, creds); err != nil {
+	if err := multiSIDVerifyScenario(ctx, gw1Addr, gw7Addr, obs1, obs7, profObs7To1, profObs1To7, pub, input, creds); err != nil {
 		return err
 	}
 
@@ -518,6 +1072,8 @@ func multiSIDRunInitialPhase(
 	ctx context.Context,
 	gw1Addr, gw7Addr string,
 	obs1, obs7 *sidObservedPlayer,
+	pub *multiSIDPublicationCheck,
+	key1, key7, legacyKey string,
 	input *multiSIDInput,
 	creds *sidCredentials,
 ) error {
@@ -538,6 +1094,9 @@ func multiSIDRunInitialPhase(
 	}
 	if _, err := sidLogin(ctx, c7First, false); err != nil {
 		return fmt.Errorf("7 服首次登录失败: %w", err)
+	}
+	if err := pub.verifyConcurrentOnline(ctx, input.sid1.color, input.sid1.uid, key1, key7, legacyKey, "首连双在线"); err != nil {
+		return err
 	}
 	if err := multiSIDRename(ctx, c1First, multiSIDNamePrimary); err != nil {
 		return fmt.Errorf("1 服改名 %s 失败: %w", multiSIDNamePrimary, err)
@@ -568,15 +1127,23 @@ func multiSIDVerifyScenario(
 	gw1Addr, gw7Addr string,
 	obs1, obs7 *sidObservedPlayer,
 	profObs7To1, profObs1To7 *multiSIDObservedProfileClient,
+	pub *multiSIDPublicationCheck,
 	input *multiSIDInput,
 	creds *sidCredentials,
 ) error {
-	if obs1 == nil || obs7 == nil || input == nil || input.sid1 == nil || input.sid7 == nil || creds == nil {
+	if obs1 == nil || obs7 == nil || pub == nil || input == nil || input.sid1 == nil || input.sid7 == nil || creds == nil {
 		return errors.New("multi-sid 联调参数不完整")
 	}
-	if err := multiSIDRunInitialPhase(ctx, gw1Addr, gw7Addr, obs1, obs7, input, creds); err != nil {
+	key1, key7, legacyKey, err := pub.verifyScopedKeys(input.sid1.color, input.sid1.uid)
+	if err != nil {
 		return err
 	}
+	if err := multiSIDRunInitialPhase(ctx, gw1Addr, gw7Addr, obs1, obs7, pub, key1, key7, legacyKey, input, creds); err != nil {
+		return err
+	}
+
+	renewsBefore1 := pub.store.renewSuccessCount(key1, pub.ep1)
+	renewsBefore7 := pub.store.renewSuccessCount(key7, pub.ep7)
 
 	c1Second, close1Second, err := dialRoomClientWithSID(ctx, gw1Addr, input.sid1.uid, multiSIDPrimaryID, 0, input.sid1.reissuedToken, creds.clientKey, creds.serverKey)
 	if err != nil {
@@ -590,6 +1157,53 @@ func multiSIDVerifyScenario(
 	}
 	defer close7Second()
 
+	if err := multiSIDVerifyReconnectAndRenewal(ctx, c1Second, c7Second, pub, key1, key7, legacyKey, renewsBefore1, renewsBefore7, input); err != nil {
+		return err
+	}
+	if err := multiSIDVerifyCrossReadAllowed(ctx, c1Second, obs7, profObs1To7, input.sid1); err != nil {
+		return err
+	}
+	if err := multiSIDVerifyCrossReadForbidden(ctx, c7Second, obs1, profObs7To1); err != nil {
+		return err
+	}
+	if err := c1Second.heartbeat(ctx, 0, msg.SCHeartbeat_Succeeded); err != nil {
+		return fmt.Errorf("跨服读后 1 服心跳失败: %w", err)
+	}
+	if err := c7Second.heartbeat(ctx, 0, msg.SCHeartbeat_Succeeded); err != nil {
+		return fmt.Errorf("逆向拒绝后 7 服心跳失败: %w", err)
+	}
+	if err := pub.verifyConcurrentOnline(ctx, input.sid1.color, input.sid1.uid, key1, key7, legacyKey, "跨服校验后双在线"); err != nil {
+		return err
+	}
+
+	close1Second()
+	close7Second()
+	if err := obs1.waitClosed(ctx, 1); err != nil {
+		return fmt.Errorf("1 服重连关闭失败: %w", err)
+	}
+	if err := obs7.waitClosed(ctx, 1); err != nil {
+		return fmt.Errorf("7 服重连关闭失败: %w", err)
+	}
+	if err := multiSIDCheckRouteRecords(pub.store, key1, pub.ep1, key7, pub.ep7, legacyKey, 2); err != nil {
+		return err
+	}
+	if err := sidCheckGoodObserver(obs1, multiSIDPrimaryID, input.sid1); err != nil {
+		return fmt.Errorf("1 服流核对失败: %w", err)
+	}
+	if err := sidCheckGoodObserver(obs7, multiSIDPeerID, input.sid7); err != nil {
+		return fmt.Errorf("7 服流核对失败: %w", err)
+	}
+	return nil
+}
+
+func multiSIDVerifyReconnectAndRenewal(
+	ctx context.Context,
+	c1Second, c7Second *roomClient,
+	pub *multiSIDPublicationCheck,
+	key1, key7, legacyKey string,
+	renewsBefore1, renewsBefore7 int,
+	input *multiSIDInput,
+) error {
 	reloaded1, err := sidLogin(ctx, c1Second, true)
 	if err != nil {
 		return fmt.Errorf("1 服重连冷读登录失败: %w", err)
@@ -606,36 +1220,18 @@ func multiSIDVerifyScenario(
 		return fmt.Errorf("7 服冷读昵称应为 %s，实际为 %q", multiSIDNamePeer, got)
 	}
 
-	if err := multiSIDVerifyCrossReadAllowed(ctx, c1Second, obs7, profObs1To7, input.sid1); err != nil {
+	if err := pub.verifyConcurrentOnline(ctx, input.sid1.color, input.sid1.uid, key1, key7, legacyKey, "重连双在线"); err != nil {
 		return err
 	}
-	if err := multiSIDVerifyCrossReadForbidden(ctx, c7Second, obs1, profObs7To1); err != nil {
-		return err
+	renewCtx, cancelRenew := context.WithTimeout(ctx, multiSIDRenewWaitTimeout)
+	defer cancelRenew()
+	if err := pub.store.waitRenewed(renewCtx, key1, pub.ep1, renewsBefore1+1); err != nil {
+		return fmt.Errorf("1 服正式续期未触发: %w", err)
 	}
-
-	if err := c1Second.heartbeat(ctx, 0, msg.SCHeartbeat_Succeeded); err != nil {
-		return fmt.Errorf("跨服读后 1 服心跳失败: %w", err)
+	if err := pub.store.waitRenewed(renewCtx, key7, pub.ep7, renewsBefore7+1); err != nil {
+		return fmt.Errorf("7 服正式续期未触发: %w", err)
 	}
-	if err := c7Second.heartbeat(ctx, 0, msg.SCHeartbeat_Succeeded); err != nil {
-		return fmt.Errorf("逆向拒绝后 7 服心跳失败: %w", err)
-	}
-
-	close1Second()
-	close7Second()
-	if err := obs1.waitClosed(ctx, 1); err != nil {
-		return fmt.Errorf("1 服重连关闭失败: %w", err)
-	}
-	if err := obs7.waitClosed(ctx, 1); err != nil {
-		return fmt.Errorf("7 服重连关闭失败: %w", err)
-	}
-
-	if err := sidCheckGoodObserver(obs1, multiSIDPrimaryID, input.sid1); err != nil {
-		return fmt.Errorf("1 服流核对失败: %w", err)
-	}
-	if err := sidCheckGoodObserver(obs7, multiSIDPeerID, input.sid7); err != nil {
-		return fmt.Errorf("7 服流核对失败: %w", err)
-	}
-	return nil
+	return pub.verifyConcurrentOnline(ctx, input.sid1.color, input.sid1.uid, key1, key7, legacyKey, "续期后双在线")
 }
 
 func multiSIDVerifyCrossReadAllowed(
@@ -671,13 +1267,18 @@ func multiSIDVerifyCrossReadAllowed(
 			return fmt.Errorf("1→7 跨服只读预期 7 服收到 1 次 Unary 请求，实际新增 %d 次", len(records)-beforeProf7)
 		}
 		rec := records[len(records)-1]
+		wantStatus := strconv.FormatInt(int64(gatev1.OnlineStatus_ONLINE_STATUS_GATE), 10)
 		wantUID := strconv.FormatInt(src.uid, 10)
 		wantSrcSID := strconv.FormatInt(multiSIDPrimaryID, 10)
 		if rec.failed || rec.targetSID != multiSIDPeerID || rec.respSID != multiSIDPeerID || rec.respName != multiSIDNamePeer {
 			return fmt.Errorf("1→7 跨服只读 7 服 Unary 响应异常: failed=%t target=%d resp_sid=%d", rec.failed, rec.targetSID, rec.respSID)
 		}
-		if rec.uid != wantUID || rec.oid != wantUID || rec.sourceSID != wantSrcSID || rec.color != src.color {
-			return fmt.Errorf("1→7 跨服只读 7 服 Unary 元数据不符: uid=%q oid=%q sid=%q color=%q", rec.uid, rec.oid, rec.sourceSID, rec.color)
+		if rec.status != wantStatus || rec.uid != wantUID || rec.oid != wantUID || rec.sourceSID != wantSrcSID || rec.color != src.color {
+			return fmt.Errorf("1→7 跨服只读 7 服 Unary 五元数据不符: status=%q uid=%q oid=%q sid=%q color=%q",
+				rec.status, rec.uid, rec.oid, rec.sourceSID, rec.color)
+		}
+		if rec.invalidReferer {
+			return errors.New("1→7 跨服只读 7 服 Unary 可选 Referer 元数据格式无效")
 		}
 	}
 	return nil

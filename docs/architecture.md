@@ -50,3 +50,20 @@ etcd 使用受信且地址稳定的同一集群。自定义部署要求启动时
 - Janus 使用独立 `GuildTunnelType` 复用 Room gRPC `Tunnel` 流、`base.Link`、boot 选择/重定向、排空、写前 guard 与空闲回收，与同 ID Room 隧道和路由表完全隔离；握手及双向帧严格校验模组、命令、令牌与载荷，仅当 Roma 返回 `NotFound("guild missing")` 时对非创建请求本地回复 `code=4` 并清理失败绑定，不将未知系统错误伪装为不存在。
 - 公会专库独立健康降级期间，仅当新建公会绑定（含创建 `101`）收到 Roma 返回的精确 `FailedPrecondition("guild dependency unavailable")` 时，Janus 不重试、不拆 Worker、不扩大到其他系统错误，驱逐该失败隧道并本地回复 `code=5`；已有绑定流由 Roma 在业务前与 actor 内复查并直接返回 `code=5`，同连接普通 Room 请求不受牵连，全局准入关闭、排空、失权与会话换代仍优先于本地拒绝，已发出命令后的流中断绝不改写为 `code=5`。
 - 本地独立包演示入口为 `janus-room --guild setup|approve|restore --addr 127.0.0.1:<port> --boot <boot>`（成功末行输出 `GUILD_OK`，纯回环，`--help` 退出 0）、`janus-room --guild-health --addr 127.0.0.1:<port> --boot <boot>`（同连接验证降级 `code=5`、普通 Room 隔离与恢复，通过 `PROBE_DOWN`/`DEGRADED`/`PROBE_UP`/`RECOVERED` 同步，成功末行输出 `GUILD_GATE_OK`）以及 `janus-room --client-frames`（离线读取 `stdin` 的 `client-frames.json` 权威样例，复用正式公告与公会编解码严格校验正反例，成功时 `stdout` 仅输出前两条有效公告完整 `Packet` 小写 hex 及末行 `CLIENT_FRAMES_OK`）。回退顺序：先关闭 Janus `PANTHEON_GUILD` 并排空对账，再关闭 Roma 公会开关并保留数据库。
+
+## 多服目录域、按服探测与广播分服边界（R74）
+
+仅在显式设置 `PANTHEON_MULTI_SID=1` 时启用多服目录与分服隔离；未设置 `PANTHEON_MULTI_SID` 时（包括单服显式设置 `PANTHEON_SID=7`）完全保留既有单服目录键与单服语义。本节范围仅覆盖 R74，不包含 R75–R76。
+
+- **目录域隔离**：仅在显式 `PANTHEON_MULTI_SID=1` 下，Janus、目录模块与 Broadcaster 使用按服目录域 `janus.gate.interface.sid.<N>`（统一覆盖 `Set`、`RenewSelf`、`Get`、`BatchGet`、路由缓存与客户端目录）；单服模式（含显式 `PANTHEON_SID=7`）保持原目录键 `janus.gate.interface` 不变。
+- **SID 注册元数据与发现兼容**：
+  - `validInstance` 精确校验公共 6 键（`svc`、`ver`、`profile`、`color`、`node`、`pantheon.boot`）：`Player` 增加规范正 `int64` 的 `pantheon.sid`（共 7 键）；`Room` 增加 `pantheon.sid` 与 `pantheon.shard`/`pantheon.shards`（共 9 键）；严格拒绝缺键、替换键、额外键及非规范或非法值。
+  - 旧版无 `pantheon.sid` 元数据的服务发现实例默认兼容为 `SID=1`。
+  - `Janus` 网关自身注册保持原有 6 键不变（不新增 `pantheon.sid`）。`Broadcaster` 单服模式保持 6 键不变，多服模式按单服进程绑定并在公共 6 键基础上增加 `pantheon.sid`（共 7 键）。
+- **按服健康探测与 witness 选择**：探测 `target` 保留所属 `SID`，`reportBatch` 按 `SID` 分别选择健康 witness。当 1 服全部探测失败而 7 服健康时，1 服独立获得零健康/有效 witness 并执行故障隔离，7 服正常签发报告与放行；同时保留既有跨服探测、本服准入与已关闭节点 witness 语义。
+- **Broadcaster 分服配置与信任边界**：
+  - 明确区分 Broadcaster 选路/分服归属 `SID`（进程所属服，用于多服实例发现与按服目录域 `janus.gate.interface.sid.<N>`）与旧静态公开广播目标 `SID`（`Broadcast` 请求作用域 `x-pantheon-sid`）。
+  - 严格区分单服（无分服路由 `SID`）与多服（带分服路由 `SID`）、目录命名及双端准入；未认证或缺失/非法 `SID` 的多服调用绝不回落至单服路径。
+  - 多服模式（`PANTHEON_MULTI_SID=1`）禁用 Broadcaster HTTP 业务入口；受信内部 gRPC 调用使用独立单值元数据头 `pantheon-broadcaster-sid`，仅由官方仓内客户端负责附带受信 `SID` 并按同 `color` + `SID` 发现目标 Broadcaster，服务端严格校验单值规范正 `int64` 与本服 `SID` 一致。
+  - 旧静态公开广播直连（`PANTHEON_BROADCAST_GATES` / `PANTHEON_GATE_BROADCAST_CALLERS`）保持既有直连 IPv4 白名单、作用域匹配（`x-pantheon-color`/`x-pantheon-sid`）、单服语义与按网关回执约束不变。
+  - 信任边界限定于受信隔离内网，由上游完成业务鉴权，不宣称可防御已沦陷内网中的伪造调用。

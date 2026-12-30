@@ -112,7 +112,9 @@ func connectRoutes(t *testing.T, addr string, cluster bool) *RouteTable {
 		t.Cleanup(closeClient)
 	}
 	require.NoError(t, err)
-	return NewRouteTable(d)
+	rt, err := NewRouteTableFromEnv(d, "janus.gate.interface")
+	require.NoError(t, err)
+	return rt
 }
 
 func TestRouteWriteLostReply(t *testing.T) {

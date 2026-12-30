@@ -29,7 +29,11 @@ func initApp(confServer *conf.Server, label *conf.Label, registry *conf.Registry
 	if err != nil {
 		return nil, nil, err
 	}
-	routeTable := router.NewRouteTable(dataData)
+	routeTable, err := router.NewRouteTable(dataData)
+	if err != nil {
+		cleanup()
+		return nil, nil, err
+	}
 	discovery, cleanup2, err := client.NewDiscovery(registry, gate)
 	if err != nil {
 		cleanup()

@@ -228,6 +228,7 @@ const (
 
 type target struct {
 	boot, addr, nonce string
+	sid               int64
 	result            outcome
 	until             time.Time
 }
@@ -254,7 +255,7 @@ func (o observer) sweepScoped(parent context.Context, service string) (map[strin
 	for _, row := range challenges.Kvs {
 		id := strings.TrimPrefix(string(row.Key), prefix)
 		if entry, ok := nodes[id]; ok && entry.addr != "" && row.Lease != 0 && segment(string(row.Value)) {
-			batch = append(batch, target{boot: id, addr: entry.addr, nonce: string(row.Value)})
+			batch = append(batch, target{boot: id, addr: entry.addr, nonce: string(row.Value), sid: entry.sid})
 			if o.sid <= 0 || entry.sid == o.sid {
 				ownBoots[id] = true
 			}
@@ -280,17 +281,21 @@ func (o observer) sweepScoped(parent context.Context, service string) (map[strin
 	return boots, ownBoots
 }
 
-// A closed boot is still a healthy witness. Commit the challenge vote
-// independently of the business admission decision.
+// A closed boot is still a healthy witness within its own SID. Commit the
+// challenge vote independently of the business admission decision.
 func reportBatch(ctx context.Context, batch []target, report func(target, string) bool) map[string]time.Time {
-	ref := witness(batch)
-	if ref == "" {
+	refs := witnessesBySID(batch)
+	if len(refs) == 0 {
 		return nil
 	}
 	boots := make(map[string]time.Time)
 	for _, t := range batch {
 		if ctx.Err() != nil {
 			return nil
+		}
+		ref := refs[t.sid]
+		if ref == "" {
+			continue
 		}
 		evidence := t.evidence(ref)
 		if evidence == "" || !report(t, evidence) {
@@ -393,20 +398,23 @@ func exchange[Req, Resp any](ctx context.Context, open func(context.Context, ...
 	return out, stream.Trailer(), nil
 }
 
-func witness(batch []target) string {
+func witnessesBySID(batch []target) map[int64]string {
+	refs := make(map[int64]string)
 	for _, t := range batch {
-		if t.result == healthy {
-			return t.boot
+		if t.result == healthy && t.boot != "" && t.sid >= 0 {
+			if _, ok := refs[t.sid]; !ok {
+				refs[t.sid] = t.boot
+			}
 		}
 	}
-	return ""
+	return refs
 }
 
 func (t target) evidence(ref string) string {
 	if t.result == healthy {
 		return t.boot
 	}
-	if t.result == failed && ref != t.boot {
+	if t.result == failed && ref != "" && ref != t.boot {
 		return ref
 	}
 	return ""

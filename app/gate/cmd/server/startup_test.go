@@ -24,10 +24,13 @@ import (
 	"github.com/go-pantheon/janus/app/gate/internal/admission"
 	"github.com/go-pantheon/janus/app/gate/internal/client"
 	"github.com/go-pantheon/janus/app/gate/internal/conf"
+	"github.com/go-pantheon/janus/app/gate/internal/data"
 	"github.com/go-pantheon/janus/app/gate/internal/intra/net/service"
+	"github.com/go-pantheon/janus/app/gate/internal/router"
 	"github.com/go-pantheon/janus/app/gate/internal/server"
 	"github.com/redis/go-redis/v9"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/protobuf/types/known/durationpb"
 )
 
 type stubConfigSource struct {
@@ -354,6 +357,25 @@ func TestStartGateValidationBeforeControlListener(t *testing.T) {
 	badZoneSnap := validTestSnapshot()
 	badZoneSnap.bootstrap.Label.Zone = 1 << 31
 	deps.loadConfig = func(string) (*gateSnapshot, string, error) { return badZoneSnap, "", nil }
+	_, stage, err = startGate(nil, deps)
+	require.Error(t, err)
+	require.Equal(t, stageConfigRequired, stage)
+	require.Zero(t, listenCalls)
+
+	// Invalid label.service or negative route table TTL must fail before control listen.
+	for _, badSvc := range []string{"", "bad_service", "janus.gate.interface.sid.1"} {
+		badSvcSnap := validTestSnapshot()
+		badSvcSnap.bootstrap.Label.Service = badSvc
+		deps.loadConfig = func(string) (*gateSnapshot, string, error) { return badSvcSnap, "", nil }
+		_, stage, err = startGate(nil, deps)
+		require.Error(t, err, "service=%q", badSvc)
+		require.Equal(t, stageConfigRequired, stage)
+		require.Zero(t, listenCalls)
+	}
+
+	badTTLSnap := validTestSnapshot()
+	badTTLSnap.bootstrap.Data.GatewayRouteTableAliveDuration = durationpb.New(-time.Second)
+	deps.loadConfig = func(string) (*gateSnapshot, string, error) { return badTTLSnap, "", nil }
 	_, stage, err = startGate(nil, deps)
 	require.Error(t, err)
 	require.Equal(t, stageConfigRequired, stage)
@@ -801,4 +823,56 @@ func indentYAML(s string) string {
 		b.WriteByte('\n')
 	}
 	return b.String()
+}
+
+//nolint:paralleltest // mutates process-wide env and profile globals via startGate
+func TestStartGateWiredRouteTableNamespace(t *testing.T) {
+	clearGateStartupEnv(t)
+
+	for _, tc := range []struct {
+		name    string
+		multi   string
+		sid     string
+		wantKey string
+	}{
+		{name: "single-default", wantKey: "r_janus.gate.interface_{local}_{42}"},
+		{name: "single-sid7-legacy", sid: "7", wantKey: "r_janus.gate.interface_{local}_{42}"},
+		{name: "multi-sid-default1", multi: "1", wantKey: "r_janus.gate.interface.sid.1_{local}_{42}"},
+		{name: "multi-sid7", multi: "1", sid: "7", wantKey: "r_janus.gate.interface.sid.7_{local}_{42}"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			clearGateStartupEnv(t)
+			if tc.multi != "" {
+				t.Setenv(service.MultiSIDEnv, tc.multi)
+			}
+			if tc.sid != "" {
+				t.Setenv(service.ServerIDEnv, tc.sid)
+			}
+			snap := validTestSnapshot()
+			var builtKey string
+			deps := startupDeps{
+				loadConfig:   func(string) (*gateSnapshot, string, error) { return snap, "", nil },
+				initSecurity: func(*conf.Secret) error { return nil },
+				initTrace:    func(string, string, string, string) error { return nil },
+				initXLog:     func(string, string, string, string, string, string, string) *slog.Logger { return slog.Default() },
+				listen:       func(*admission.Gate) (io.Closer, error) { return &fakeCloser{}, nil },
+				buildApp: func(_ *conf.Server, _ *conf.Label, _ *conf.Registry, _ *conf.Data, _ *slog.Logger, _ *health.Server, _ *admission.Gate, _ *server.Deployment) (*kratos.App, func(), error) {
+					rdb := redis.NewClient(&redis.Options{Addr: "127.0.0.1:0"})
+					rt, err := router.NewRouteTable(&data.Data{Rdb: rdb, GatewayRouteTableAliveDuration: 2 * time.Second})
+					_ = rdb.Close()
+					if err != nil {
+						return nil, nil, err
+					}
+					builtKey = rt.BuildKey("local", 42)
+					return kratos.New(), func() {}, nil
+				},
+			}
+			rt, stage, err := startGate(nil, deps)
+			require.NoError(t, err)
+			require.Empty(t, stage)
+			require.Equal(t, tc.wantKey, builtKey)
+			rt.logGate.RestoreIfClosed()
+			_ = rt.control.Close()
+		})
+	}
 }

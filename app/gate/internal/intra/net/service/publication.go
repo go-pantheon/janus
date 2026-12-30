@@ -8,7 +8,6 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/go-pantheon/fabrica-kit/profile"
 	"github.com/go-pantheon/fabrica-kit/xerrors"
 	"github.com/go-pantheon/fabrica-net/xnet"
 	"github.com/go-pantheon/janus/app/gate/internal/router"
@@ -28,11 +27,14 @@ func (s *Service) publishRoute(ctx context.Context, ss xnet.Session, renew bool)
 	if err := s.checkSession(ss); err != nil {
 		return err
 	}
+	if s.gateRT == nil || s.gateRT.RouteTable == nil {
+		return errors.New("route table is nil")
+	}
 	write, cancel := context.WithTimeout(ctx, 2*time.Second)
 	defer cancel()
 	var err error
 	if renew {
-		err = s.gateRT.RenewSelf(write, ss.Color(), ss.UID(), profile.GRPCEndpoint())
+		err = router.RenewRouteTable(write, s.gateRT, ss.Color(), ss.UID())
 	} else {
 		err = router.AddRouteTable(write, s.gateRT, ss.Color(), ss.UID())
 	}
