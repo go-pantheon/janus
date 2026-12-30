@@ -522,6 +522,24 @@ func TestDownlinkExpectNoPacketDeadlineAndErrors(t *testing.T) {
 			require.ErrorIs(t, cErr.expectNoPacket(t.Context(), 50*time.Millisecond), readErr)
 		}
 
+		for _, readErr := range []error{io.EOF, net.ErrClosed} {
+			ctxDuringRead, cancelDuringRead := context.WithCancel(t.Context())
+			cErr := newClient(&fakeDeadlineSetter{}, func() (xnet.Pack, func(), error) {
+				cancelDuringRead()
+				return nil, nil, readErr
+			})
+			err := cErr.expectNoPacket(ctxDuringRead, 50*time.Millisecond)
+			require.ErrorIs(t, err, readErr)
+			require.NotErrorIs(t, err, context.Canceled)
+		}
+
+		ctxTimeoutCancel, cancelTimeoutRead := context.WithCancel(t.Context())
+		cTimeout := newClient(&fakeDeadlineSetter{}, func() (xnet.Pack, func(), error) {
+			cancelTimeoutRead()
+			return nil, nil, os.ErrDeadlineExceeded
+		})
+		require.ErrorIs(t, cTimeout.expectNoPacket(ctxTimeoutCancel, 50*time.Millisecond), context.Canceled)
+
 		require.Error(t, c.expectNoPacket(t.Context(), 0))
 	})
 

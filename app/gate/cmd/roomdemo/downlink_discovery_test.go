@@ -159,19 +159,23 @@ func TestValidateEmptyPushReceiptVsWrongScope(t *testing.T) {
 }
 
 type chanNoticeClient struct {
-	client   *downlinkClient
-	packets  chan xnet.Pack
-	mu       sync.Mutex
-	wake     chan struct{}
-	deadline time.Time
-	failErr  error
-	readDone chan struct{}
+	client    *downlinkClient
+	packets   chan xnet.Pack
+	mu        sync.Mutex
+	wake      chan struct{}
+	deadline  time.Time
+	failErr   error
+	entered   chan struct{}
+	enterOnce sync.Once
+	readDone  chan struct{}
+	unblock   <-chan struct{}
 }
 
 func newChanNoticeClient(uid int64) *chanNoticeClient {
 	c := &chanNoticeClient{
 		packets:  make(chan xnet.Pack, 16),
 		wake:     make(chan struct{}),
+		entered:  make(chan struct{}),
 		readDone: make(chan struct{}),
 	}
 	c.client = &downlinkClient{
@@ -214,11 +218,15 @@ func (c *chanNoticeClient) pushNotice(t *testing.T, text string) {
 }
 
 func (c *chanNoticeClient) decode() (xnet.Pack, func(), error) {
+	c.enterOnce.Do(func() {
+		close(c.entered)
+	})
 	for {
 		c.mu.Lock()
 		dl := c.deadline
 		wake := c.wake
 		fErr := c.failErr
+		unblock := c.unblock
 		c.mu.Unlock()
 		if fErr != nil {
 			select {
@@ -231,7 +239,7 @@ func (c *chanNoticeClient) decode() (xnet.Pack, func(), error) {
 
 		var timer *time.Timer
 		var timerCh <-chan time.Time
-		if !dl.IsZero() {
+		if unblock == nil && !dl.IsZero() {
 			wait := time.Until(dl)
 			if wait <= 0 {
 				return nil, nil, os.ErrDeadlineExceeded
@@ -245,6 +253,16 @@ func (c *chanNoticeClient) decode() (xnet.Pack, func(), error) {
 				timer.Stop()
 			}
 			return raw, func() {}, nil
+		case <-unblock:
+			if timer != nil {
+				timer.Stop()
+			}
+			select {
+			case <-c.readDone:
+			default:
+				close(c.readDone)
+			}
+			return nil, nil, os.ErrDeadlineExceeded
 		case <-timerCh:
 			return nil, nil, os.ErrDeadlineExceeded
 		case <-wake:
@@ -454,6 +472,10 @@ func TestDownlinkDiscoveryOrchestrationInMemory(t *testing.T) {
 		c2 := newChanNoticeClient(82)
 		cWC := newChanNoticeClient(101)
 		cWSID := newChanNoticeClient(102)
+		cancelDone := make(chan struct{})
+		for _, peer := range []*chanNoticeClient{cWS, cKCP, c2, cWC, cWSID} {
+			peer.unblock = cancelDone
+		}
 		topo := &downlinkTopology{
 			c1:          c1.client,
 			cWS:         cWS.client,
@@ -465,18 +487,63 @@ func TestDownlinkDiscoveryOrchestrationInMemory(t *testing.T) {
 		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 		defer cancel()
 
-		cancelDone := make(chan struct{})
-		c1.fail(io.EOF)
 		go func() {
 			defer close(cancelDone)
+			// Wait until both c1 and peer c2 are parked inside decode() past ctx.Err(),
+			// so verifyDiscoveryTerminalQuiet cannot finish before parent cancel completes.
+			<-c1.entered
+			<-c2.entered
+			c1.fail(io.EOF)
 			<-c1.readDone
 			cancel()
 		}()
 
-		err := verifyDiscoveryTerminalQuiet(ctx, topo, 50*time.Millisecond)
+		err := verifyDiscoveryTerminalQuiet(ctx, topo, 5*time.Second)
 		<-cancelDone
 		require.ErrorIs(t, err, io.EOF)
 		require.ErrorIs(t, err, context.Canceled)
+	})
+
+	t.Run("terminal_quiet_peer_cancel_first_still_preserves_reader_eof", func(t *testing.T) {
+		t.Parallel()
+		c1 := newChanNoticeClient(17)
+		cWS := newChanNoticeClient(downlinkWSUID)
+		cKCP := newChanNoticeClient(downlinkKCPUID)
+		c2 := newChanNoticeClient(82)
+		cWC := newChanNoticeClient(101)
+		cWSID := newChanNoticeClient(102)
+		peerCancelUnblock := make(chan struct{})
+		for _, peer := range []*chanNoticeClient{cWS, cKCP, c2, cWC, cWSID} {
+			peer.unblock = peerCancelUnblock
+		}
+		topo := &downlinkTopology{
+			c1:          c1.client,
+			cWS:         cWS.client,
+			cKCP:        cKCP.client,
+			c2:          c2.client,
+			cWrongColor: cWC.client,
+			cWrongSID:   cWSID.client,
+		}
+		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+		defer cancel()
+
+		driverDone := make(chan struct{})
+		go func() {
+			defer close(driverDone)
+			<-c1.entered
+			<-c2.entered
+			// Cancel parent ctx and unblock c2 first so c2 reports context.Canceled
+			// before c1 returns io.EOF; both errors must remain in the chain.
+			cancel()
+			close(peerCancelUnblock)
+			<-c2.readDone
+			c1.fail(io.EOF)
+		}()
+
+		err := verifyDiscoveryTerminalQuiet(ctx, topo, 5*time.Second)
+		<-driverDone
+		require.ErrorIs(t, err, context.Canceled)
+		require.ErrorIs(t, err, io.EOF)
 	})
 
 	t.Run("finish_emits_no_marker_on_close_error_or_cancel", func(t *testing.T) {

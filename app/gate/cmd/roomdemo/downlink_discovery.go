@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/url"
 	"os"
 	"os/exec"
@@ -172,7 +173,9 @@ func (c *downlinkClient) readNoticeUntilCtx(ctx context.Context, want string) er
 
 	var p pkt.Packet
 	if err := c.readPacket(&p); err != nil {
-		if cause := context.Cause(ctx); cause != nil {
+		var netErr net.Error
+		isTimeout := (errors.As(err, &netErr) && netErr.Timeout()) || errors.Is(err, os.ErrDeadlineExceeded)
+		if cause := context.Cause(ctx); cause != nil && isTimeout {
 			return fmt.Errorf("uid=%d 等待公开公告 %q 未达或已取消: %w", c.uid, want, cause)
 		}
 		return fmt.Errorf("uid=%d 读取公开公告 %q 失败: %w", c.uid, want, err)
@@ -221,18 +224,20 @@ func runDownlinkDiscoveryToWithOptions(
 	if out == nil {
 		return errors.New("动态发现下行演示输出目标为空")
 	}
-
-	profile.Init("janus.gate.service", profile.ProfileDev, downlinkTargetColor, 1, "demo", "janus-room")
-	profile.SetGRPCEndpoint(&url.URL{Scheme: "grpc", Host: "127.0.0.1:0"})
-
 	until, ok := ctx.Deadline()
 	if !ok {
 		return errors.New("动态发现下行演示需要运行期限")
+	}
+	if err := ctx.Err(); err != nil {
+		return fmt.Errorf("动态发现下行演示启动前上下文已结束: %w", err)
 	}
 	// NewLoopbackGate requires until within 20s of now.
 	if maxUntil := time.Now().Add(19 * time.Second); until.After(maxUntil) {
 		until = maxUntil
 	}
+
+	profile.Init("janus.gate.service", profile.ProfileDev, downlinkTargetColor, 1, "demo", "janus-room")
+	profile.SetGRPCEndpoint(&url.URL{Scheme: "grpc", Host: "127.0.0.1:0"})
 
 	topo, err := startDownlinkTopology(ctx, until, creds)
 	if err != nil {
@@ -428,7 +433,7 @@ func runDiscoveryInvokeAndReaders(
 
 func verifyDiscoveryTerminalQuiet(ctx context.Context, topo *downlinkTopology, quietWindow time.Duration) error {
 	eg, quietCtx := errgroup.WithContext(ctx)
-	for _, target := range []struct {
+	targets := []struct {
 		label  string
 		client *downlinkClient
 	}{
@@ -438,15 +443,19 @@ func verifyDiscoveryTerminalQuiet(ctx context.Context, topo *downlinkTopology, q
 		{label: "gwB-TCP", client: topo.c2},
 		{label: "错色-TCP", client: topo.cWrongColor},
 		{label: "错服-TCP", client: topo.cWrongSID},
-	} {
+	}
+	readerErrs := make([]error, len(targets))
+	for i, target := range targets {
 		eg.Go(func() error {
 			if qErr := target.client.expectNoPacket(quietCtx, quietWindow); qErr != nil {
-				return fmt.Errorf("动态发现终态静默校验(%s)失败: %w", target.label, qErr)
+				readerErrs[i] = fmt.Errorf("动态发现终态静默校验(%s)失败: %w", target.label, qErr)
+				return readerErrs[i]
 			}
 			return nil
 		})
 	}
-	return preserveParentCtxErr(ctx, eg.Wait())
+	egErr := eg.Wait()
+	return combineDiscoveryStepErrors(ctx.Err(), egErr, nil, readerErrs)
 }
 
 func finishDownlinkDiscovery(ctx context.Context, topo *downlinkTopology, out io.Writer, afterClose func() error) error {

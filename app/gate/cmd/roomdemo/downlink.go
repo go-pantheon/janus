@@ -390,17 +390,18 @@ func (c *downlinkClient) expectNoPacket(ctx context.Context, quiet time.Duration
 	if err == nil {
 		return fmt.Errorf("uid=%d 收到非预期下行包: mod=%d seq=%d data=%q", c.uid, p.Mod, p.Seq, string(p.Data))
 	}
+	var netErr net.Error
+	isTimeout := (errors.As(err, &netErr) && netErr.Timeout()) || errors.Is(err, os.ErrDeadlineExceeded)
+	if !isTimeout {
+		return fmt.Errorf("uid=%d 静默校验异常: %w", c.uid, err)
+	}
 	if ctxErr := ctx.Err(); ctxErr != nil {
 		return fmt.Errorf("uid=%d 静默校验期间上下文结束: %w", c.uid, ctxErr)
 	}
-	var netErr net.Error
-	if (errors.As(err, &netErr) && netErr.Timeout()) || errors.Is(err, os.ErrDeadlineExceeded) {
-		if ctxCapped && time.Now().Before(wantDeadline) {
-			return fmt.Errorf("uid=%d 上下文截止早于静默窗口: %w", c.uid, context.DeadlineExceeded)
-		}
-		return nil
+	if ctxCapped && time.Now().Before(wantDeadline) {
+		return fmt.Errorf("uid=%d 上下文截止早于静默窗口: %w", c.uid, context.DeadlineExceeded)
 	}
-	return fmt.Errorf("uid=%d 静默校验异常: %w", c.uid, err)
+	return nil
 }
 
 func waitBroadcastSession(ctx context.Context, svc *service.Service, color string, sid int64) error {
