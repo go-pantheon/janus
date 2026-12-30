@@ -4,6 +4,7 @@ import (
 	"context"
 	"log/slog"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/go-pantheon/fabrica-net/xnet"
@@ -33,10 +34,13 @@ type Service struct {
 	guildEnabled bool
 	metrics      *slimetric.Recorder
 
-	broadcastMu      sync.RWMutex
-	broadcastWorkers map[xnet.Worker]*broadcastTarget
-	broadcastTimeout time.Duration
-	principals       principalLocks
+	broadcastMu       sync.RWMutex
+	broadcastWorkers  map[xnet.Worker]*broadcastTarget
+	broadcastTimeout  time.Duration
+	broadcastBatches  atomic.Int32
+	broadcastPoolSize int
+	broadcastOrder    func([]*broadcastTarget)
+	principals        principalLocks
 }
 
 // SetRecorder injects an isolated SLI metrics recorder (for tests).

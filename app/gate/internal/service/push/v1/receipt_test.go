@@ -116,7 +116,7 @@ func TestPushServiceResultTrailers(t *testing.T) {
 		require.Empty(t, tr.Get(TrailerRejected), tc.name)
 	}
 
-	// Drain error mid-fanout returns Unavailable with no rejected trailer.
+	// Drain error before enqueue returns Unavailable with no trailers.
 	qOut, fOut, errOut = 0, 0, admission.ErrClosed
 	var tr metadata.MD
 	resp, err := client.Push(ctx, req, grpc.Trailer(&tr))
@@ -124,4 +124,34 @@ func TestPushServiceResultTrailers(t *testing.T) {
 	require.Nil(t, resp)
 	require.Empty(t, tr.Get(TrailerRejected))
 	require.Empty(t, tr.Get(TrailerQueued))
+	require.Empty(t, tr.Get(TrailerFailed))
+
+	// Batch concurrency limit returns Unavailable with no trailers.
+	qOut, fOut, errOut = 0, 0, service.ErrBroadcastBusy
+	tr = nil
+	resp, err = client.Push(ctx, req, grpc.Trailer(&tr))
+	require.Equal(t, codes.Unavailable, status.Code(err))
+	require.Nil(t, resp)
+	require.Empty(t, tr.Get(TrailerRejected))
+	require.Empty(t, tr.Get(TrailerQueued))
+	require.Empty(t, tr.Get(TrailerFailed))
+
+	// Real deadline/cancel returns DeadlineExceeded/Canceled (unknown, no trailers).
+	for _, tc := range []struct {
+		name     string
+		err      error
+		wantCode codes.Code
+	}{
+		{name: "deadline", err: context.DeadlineExceeded, wantCode: codes.DeadlineExceeded},
+		{name: "canceled", err: context.Canceled, wantCode: codes.Canceled},
+	} {
+		qOut, fOut, errOut = 0, 0, tc.err
+		tr = nil
+		resp, callErr := client.Push(ctx, req, grpc.Trailer(&tr))
+		require.Equal(t, tc.wantCode, status.Code(callErr), tc.name)
+		require.Nil(t, resp, tc.name)
+		require.Empty(t, tr.Get(TrailerRejected), tc.name)
+		require.Empty(t, tr.Get(TrailerQueued), tc.name)
+		require.Empty(t, tr.Get(TrailerFailed), tc.name)
+	}
 }

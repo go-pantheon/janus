@@ -184,6 +184,9 @@ func (s *PushService) Push(ctx context.Context, req *servicev1.PushRequest) (*se
 		if errors.Is(err, admission.ErrClosed) {
 			return nil, status.Error(codes.Unavailable, "gateway unavailable")
 		}
+		if errors.Is(err, service.ErrBroadcastBusy) {
+			return nil, status.Error(codes.Unavailable, "broadcast busy")
+		}
 		if errors.Is(err, service.ErrInvalidBroadcast) {
 			_ = grpc.SetTrailer(ctx, metadata.Pairs(TrailerRejected, "1"))
 			return nil, status.Error(codes.InvalidArgument, "invalid broadcast packet")
@@ -192,6 +195,9 @@ func (s *PushService) Push(ctx context.Context, req *servicev1.PushRequest) (*se
 			return nil, status.FromContextError(err).Err()
 		}
 		return nil, status.Error(codes.Internal, "broadcast failed")
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, status.FromContextError(err).Err()
 	}
 
 	if err := grpc.SetTrailer(ctx, metadata.Pairs(

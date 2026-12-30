@@ -6,6 +6,7 @@ import (
 	"crypto/ed25519"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"net"
 	"net/netip"
@@ -14,6 +15,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/go-kratos/kratos/v3/transport/grpc"
@@ -35,16 +37,22 @@ import (
 	seq "github.com/go-pantheon/janus/gen/api/client/sequence"
 	"golang.org/x/sync/errgroup"
 	grpcgo "google.golang.org/grpc"
+	"google.golang.org/protobuf/proto"
 )
 
 const (
-	downlinkNoticeFirst  = "公告一"
-	downlinkNoticeSecond = "公告二"
-	downlinkSiblingName  = "roma-broadcast"
-	downlinkSentLine     = "DOWNLINK_SENT"
-	downlinkPartialLine  = "DOWNLINK_PARTIAL"
-	downlinkTargetColor  = demoColor
-	downlinkTargetSID    = int64(1)
+	downlinkNoticeFirst     = "公告一"
+	downlinkNoticeSecond    = "公告二"
+	downlinkNoticeThird     = "公告三"
+	downlinkSiblingName     = "roma-broadcast"
+	downlinkSentLine        = "DOWNLINK_SENT"
+	downlinkPartialLine     = "DOWNLINK_PARTIAL"
+	downlinkSlowPartialLine = "DOWNLINK_SLOW_PARTIAL"
+	downlinkSlowOKLine      = "DOWNLINK_SLOW_OK"
+	downlinkTargetColor     = demoColor
+	downlinkTargetSID       = int64(1)
+	downlinkSlowWorkerCount = 16
+	downlinkSlowBaseUID     = int64(201)
 )
 
 type downlinkGateway struct {
@@ -334,6 +342,144 @@ func siblingBroadcastInvoker() (downlinkInvoker, error) {
 	}, nil
 }
 
+type slowQueueWorker struct {
+	xnet.Worker
+	wid      uint64
+	session  xnet.Session
+	queue    chan xnet.Pack
+	attempts atomic.Int32
+}
+
+func newSlowQueueWorker(wid uint64, ss xnet.Session) *slowQueueWorker {
+	q := make(chan xnet.Pack, 1)
+	q <- xnet.Pack{1}
+	return &slowQueueWorker{
+		wid:     wid,
+		session: ss,
+		queue:   q,
+	}
+}
+
+func (w *slowQueueWorker) WID() uint64           { return w.wid }
+func (w *slowQueueWorker) Session() xnet.Session { return w.session }
+
+func (w *slowQueueWorker) Push(ctx context.Context, pack xnet.Pack) error {
+	return w.PushGuarded(ctx, pack, xnet.WriteGuard{})
+}
+
+func (w *slowQueueWorker) PushGuarded(ctx context.Context, pack xnet.Pack, guard xnet.WriteGuard) error {
+	if guard.BeforeWrite == nil {
+		return errors.New("missing reply write guard")
+	}
+	w.attempts.Add(1)
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	select {
+	case <-guard.Retired:
+		return context.Canceled
+	default:
+	}
+	select {
+	case w.queue <- pack:
+		return nil
+	case <-guard.Retired:
+		return context.Canceled
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func buildSignedHandshakePack(sid int64, ticket string, clientKey ed25519.PrivateKey) (xnet.Pack, error) {
+	_, public, err := ecdh.GenKeyPair()
+	if err != nil {
+		return nil, err
+	}
+	sig, err := certificate.Sign(clientKey, public[:])
+	if err != nil {
+		return nil, err
+	}
+	hello, err := proto.Marshal(&msg.CSHandshake{
+		Token:     ticket,
+		Pub:       public[:],
+		Sign:      sig.Sign,
+		Timestamp: time.Now().Unix(),
+		ServerId:  sid,
+	})
+	if err != nil {
+		return nil, err
+	}
+	return proto.Marshal(&pkt.Packet{
+		Mod:  int32(mod.ModuleID_System),
+		Seq:  int32(seq.SystemSeq_Handshake),
+		Data: hello,
+	})
+}
+
+func registerSlowBroadcastWorkers(
+	ctx context.Context,
+	gw *downlinkGateway,
+	creds *credentials,
+	count int,
+) ([]*slowQueueWorker, func(), error) {
+	type registeredWorker struct {
+		worker *slowQueueWorker
+		cancel context.CancelFunc
+	}
+	entries := make([]registeredWorker, 0, count)
+	workers := make([]*slowQueueWorker, 0, count)
+	cleanup := func() {
+		for _, entry := range entries {
+			if entry.worker != nil {
+				gw.svc.UnregisterBroadcastWorker(entry.worker)
+			}
+			if entry.cancel != nil {
+				entry.cancel()
+			}
+		}
+	}
+
+	for i := range count {
+		uid := downlinkSlowBaseUID + int64(i)
+		ticket, err := creds.issueTicket(uid, 0, downlinkTargetColor)
+		if err != nil {
+			cleanup()
+			return nil, nil, fmt.Errorf("签发慢端 uid=%d 票据失败: %w", uid, err)
+		}
+		handshakePack, err := buildSignedHandshakePack(downlinkTargetSID, ticket, creds.clientKey)
+		if err != nil {
+			cleanup()
+			return nil, nil, fmt.Errorf("构造慢端 uid=%d 握手失败: %w", uid, err)
+		}
+		workerCtx, cancel := context.WithCancel(ctx)
+		_, ss, err := gw.svc.Auth(workerCtx, handshakePack)
+		if err != nil {
+			cancel()
+			cleanup()
+			return nil, nil, fmt.Errorf("慢端 uid=%d 认证失败: %w", uid, err)
+		}
+		if err := gw.svc.OnConnected(workerCtx, ss); err != nil {
+			cancel()
+			cleanup()
+			return nil, nil, fmt.Errorf("慢端 uid=%d 建连失败: %w", uid, err)
+		}
+		if err := gw.svc.RegisterPublication(workerCtx, ss); err != nil {
+			cancel()
+			cleanup()
+			return nil, nil, fmt.Errorf("慢端 uid=%d 发布登记失败: %w", uid, err)
+		}
+		w := newSlowQueueWorker(uint64(uid), ss)
+		if err := gw.svc.RegisterBroadcastWorker(w); err != nil {
+			cancel()
+			cleanup()
+			return nil, nil, fmt.Errorf("慢端 uid=%d 注册广播 Worker 失败: %w", uid, err)
+		}
+		entries = append(entries, registeredWorker{worker: w, cancel: cancel})
+		workers = append(workers, w)
+	}
+	return workers, cleanup, nil
+}
+
 func runDownlink(ctx context.Context) error {
 	invoker, err := siblingBroadcastInvoker()
 	if err != nil {
@@ -343,10 +489,10 @@ func runDownlink(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	return runDownlinkWith(ctx, creds, invoker)
+	return runDownlinkTo(ctx, creds, invoker, os.Stdout)
 }
 
-func runDownlinkWith(ctx context.Context, creds *credentials, invoke downlinkInvoker) (err error) {
+func runDownlinkTo(ctx context.Context, creds *credentials, invoke downlinkInvoker, out io.Writer) (err error) {
 	profile.Init("janus.gate.service", profile.ProfileDev, downlinkTargetColor, 1, "demo", "janus-room")
 	profile.SetGRPCEndpoint(&url.URL{Scheme: "grpc", Host: "127.0.0.1:0"})
 
@@ -460,12 +606,60 @@ func runDownlinkWith(ctx context.Context, creds *credentials, invoke downlinkInv
 		return err
 	}
 
-	// Verify no resend on c1, no second packet on c2, and zero packets on wrong color/SID.
+	// Step 3: same-gateway slow full-queue isolation ("公告三") on gw2 with 16 full-queue workers + real TCP c2.
+	return verifyDownlinkSlowIsolation(ctx, gw2, creds, invoke, bothGates, c1, c2, cWrongColor, cWrongSID, out)
+}
+
+func verifyDownlinkSlowIsolation(
+	ctx context.Context,
+	gw2 *downlinkGateway,
+	creds *credentials,
+	invoke downlinkInvoker,
+	bothGates string,
+	c1, c2, cWrongColor, cWrongSID *downlinkClient,
+	out io.Writer,
+) error {
+	slowWorkers, closeSlow, err := registerSlowBroadcastWorkers(ctx, gw2, creds, downlinkSlowWorkerCount)
+	if err != nil {
+		return err
+	}
+	defer closeSlow()
+	if got := gw2.svc.ActiveBroadcastSessions(downlinkTargetColor, downlinkTargetSID); got != 1+downlinkSlowWorkerCount {
+		return fmt.Errorf("网关 2 活跃广播会话数不符: 得到 %d，预期 %d", got, 1+downlinkSlowWorkerCount)
+	}
+
+	out3, err := invoke(ctx, "--downlink-slow", bothGates)
+	if err != nil {
+		return err
+	}
+	if !hasStandaloneLine(out3, downlinkSlowPartialLine) {
+		return fmt.Errorf("兄弟程序未输出独立行 %s: %q", downlinkSlowPartialLine, strings.TrimSpace(out3))
+	}
+	if err := c1.readNotice(ctx, downlinkNoticeThird); err != nil {
+		return err
+	}
+	if err := c2.readNotice(ctx, downlinkNoticeThird); err != nil {
+		return err
+	}
+
+	// Verify no resend on c1/c2, zero packets on wrong color/SID, and exact 1 attempt per slow worker.
 	eg, quietCtx := errgroup.WithContext(ctx)
 	for _, client := range []*downlinkClient{c1, c2, cWrongColor, cWrongSID} {
 		eg.Go(func() error {
 			return client.expectNoPacket(quietCtx, 250*time.Millisecond)
 		})
 	}
-	return eg.Wait()
+	if err := eg.Wait(); err != nil {
+		return err
+	}
+	for _, w := range slowWorkers {
+		if got := w.attempts.Load(); got != 1 {
+			return fmt.Errorf("慢端 uid=%d 尝试次数不符: 得到 %d，预期 1", w.session.UID(), got)
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	_, err = fmt.Fprintln(out, downlinkSlowOKLine)
+	return err
 }

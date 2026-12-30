@@ -62,7 +62,7 @@ Player 客户端按服务发现结果拨号，网关不再构造 Player 的 Redi
 
 同一 Janus 的 TCP 和 WS 共用一张会话表，按颜色和 UID 隔离。认证时保留连接顺序，握手回复写完才生效。倒序完成的旧握手不能夺回连接。切换会取消旧隧道，包括正在绑定的请求。网关在出队、加密之前复核当时入队的绑定对象。已经交给传输层的字节无法撤回。不同网关之间不共享会话计数器，不能用这个机制实现全局单点登录或支付撤权。
 
-同一条隧道内，主动推送使用空命令 ID，内部 Index 从 1 连续递增。新绑定另行计数。Janus 核对会话、完整写权、推送类型和序号，拒绝跳号、重复和过期消息。对外推送的 Index 仍为 0，普通回复沿用请求 Index。原 Redis 订阅消息缺少写权与会话凭据，Janus 已移除这个入口。Player 走已绑定的隧道推送。Room 的现有业务通过命令响应和重读详情同步，尚未提供通用的跨网关房间广播。全服公开公告使用顶层权威登记的下行封包号（`ModuleID_Announcement=7`、`AnnouncementSeq_PublicNotice=1`、`obj=0`、`data_version=0`，`1..1024` 字节无控制符 UTF-8 纯文本），仅在启用 `PANTHEON_GATE_BROADCAST_CALLERS` 时经直连 gRPC `PushService.Push` 向匹配 `(color, sid)` 的存活 TCP 会话限时 `PushGuarded` 入队，不走私信通道，也不改变 WS/KCP 与 Player 隧道。
+同一条隧道内，主动推送使用空命令 ID，内部 Index 从 1 连续递增。新绑定另行计数。Janus 核对会话、完整写权、推送类型和序号，拒绝跳号、重复和过期消息。对外推送的 Index 仍为 0，普通回复沿用请求 Index。原 Redis 订阅消息缺少写权与会话凭据，Janus 已移除这个入口。Player 走已绑定的隧道推送。Room 的现有业务通过命令响应和重读详情同步，尚未提供通用的跨网关房间广播。全服公开公告使用顶层权威登记的下行封包号（`ModuleID_Announcement=7`、`AnnouncementSeq_PublicNotice=1`、`obj=0`、`data_version=0`，`1..1024` 字节无控制符 UTF-8 纯文本），仅在启用 `PANTHEON_GATE_BROADCAST_CALLERS` 时经直连 gRPC `PushService.Push` 向匹配 `(color, sid)` 的存活 TCP 会话限时 `PushGuarded` 入队，不走私信通道，也不改变 WS/KCP 与 Player 隧道。单个网关 `Service` 限制最多 2 批并发广播、每批最多 8 个固定 worker（总上限 16），批满时以 `ErrBroadcastBusy` 快速返回 gRPC `Unavailable` 且不附带 trailer；单批总期限取调用方期限与 5 秒较小者，预留汇总回执与每轮调度余量并按轮数摊分单连接锁等待+入队预算（上限 200ms），全程保留 `principalLocks`、`BeforeWrite` 与锁内就绪复查，返回前等待全部 worker 退出。排空发生在首次入队尝试前返回 `Unavailable`（无 trailer），发生在扇出过程中则将剩余存活目标计入 `failed`；内部单连接/轮次预算到期计为准确失败并附带回执 trailer，真实调用期限到期或取消必须返回 `DeadlineExceeded`/`Canceled`（unknown，无 trailer，上游不重试）。
 
 查询不存在或已关闭的房间时，网关按该操作原有错误码回复并清理失败的绑定。同一条连接可以继续访问其他房间。业务拒绝不会触发换主。
 
