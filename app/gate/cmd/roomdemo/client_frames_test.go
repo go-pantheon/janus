@@ -36,20 +36,17 @@ func makeTestFrame(t *testing.T, name, kind string, valid bool, p *pkt.Packet) c
 	t.Helper()
 	raw, err := proto.Marshal(p)
 	require.NoError(t, err)
-	pktHex := hex.EncodeToString(raw)
-	dataHex := hex.EncodeToString(p.Data)
 	return clientFrame{
-		Name:      &name,
-		Kind:      &kind,
-		Valid:     &valid,
-		PacketHex: &pktHex,
-		DataHex:   &dataHex,
+		Name:      name,
+		Kind:      kind,
+		Valid:     valid,
+		PacketHex: hex.EncodeToString(raw),
+		DataHex:   hex.EncodeToString(p.Data),
 	}
 }
 
 func makeValidContractDoc(t *testing.T) clientFramesDocument {
 	t.Helper()
-	ver := clientFramesVersion
 	leader := base.GuildActor{UID: guildLeaderUID, SID: guildLeaderSID}
 	member := base.GuildActor{UID: guildApp1UID, SID: guildApp1SID}
 	applicant := base.GuildActor{UID: guildApp2UID, SID: guildApp2SID}
@@ -78,7 +75,7 @@ func makeValidContractDoc(t *testing.T) clientFramesDocument {
 	errUnavailable := base.EncodeGuildErrorReply(base.GuildCodeUnavailable)
 
 	return clientFramesDocument{
-		Version: &ver,
+		Version: clientFramesVersion,
 		Frames: []clientFrame{
 			makeTestFrame(t, "notice_1", frameKindNotice, true, &n1Pkt),
 			makeTestFrame(t, "notice_2", frameKindNotice, true, &n2Pkt),
@@ -140,8 +137,8 @@ func TestRunClientFramesValidAndOrder(t *testing.T) {
 	require.True(t, strings.HasSuffix(got, "\n"))
 	lines := strings.Split(strings.TrimSuffix(got, "\n"), "\n")
 	require.Len(t, lines, 3)
-	require.Equal(t, *doc.Frames[0].PacketHex, lines[0])
-	require.Equal(t, *doc.Frames[1].PacketHex, lines[1])
+	require.Equal(t, doc.Frames[0].PacketHex, lines[0])
+	require.Equal(t, doc.Frames[1].PacketHex, lines[1])
 	require.Equal(t, clientFramesOKLine, lines[2])
 
 	// Adding a third distinct valid notice still forwards only the first two in order.
@@ -155,25 +152,59 @@ func TestRunClientFramesValidAndOrder(t *testing.T) {
 	require.NoError(t, runClientFrames(bytes.NewReader(marshalDoc(t, doc)), &out))
 	lines = strings.Split(strings.TrimSuffix(out.String(), "\n"), "\n")
 	require.Len(t, lines, 3)
-	require.Equal(t, *doc.Frames[0].PacketHex, lines[0])
-	require.Equal(t, *doc.Frames[1].PacketHex, lines[1])
+	require.Equal(t, doc.Frames[0].PacketHex, lines[0])
+	require.Equal(t, doc.Frames[1].PacketHex, lines[1])
 	require.Equal(t, clientFramesOKLine, lines[2])
 }
 
 func TestRunClientFramesRejectsMalformedDocuments(t *testing.T) {
 	t.Parallel()
 
+	validJSON := string(marshalDoc(t, makeValidContractDoc(t)))
 	badInputs := []struct {
 		name string
 		raw  string
 	}{
 		{"empty", ""},
 		{"bad_json", "{"},
+		{"null_root", "null"},
+		{"array_root", "[]"},
 		{"wrong_version", `{"version":2,"frames":[]}`},
+		{"float_version", strings.Replace(validJSON, `"version":1`, `"version":1.0`, 1)},
+		{"string_version", strings.Replace(validJSON, `"version":1`, `"version":"1"`, 1)},
+		{"null_version", strings.Replace(validJSON, `"version":1`, `"version":null`, 1)},
+		{"missing_version", strings.Replace(validJSON, `"version":1,`, "", 1)},
+		{"uppercase_top_version", strings.Replace(validJSON, `"version":1`, `"Version":1`, 1)},
+		{"duplicate_top_version", strings.Replace(validJSON, `"version":1`, `"version":2,"version":1`, 1)},
+		{"duplicate_top_version_same", strings.Replace(validJSON, `"version":1`, `"version":1,"version":1`, 1)},
+		{"uppercase_top_frames", strings.Replace(validJSON, `"frames":[`, `"Frames":[`, 1)},
+		{"null_frames", `{"version":1,"frames":null}`},
+		{"missing_frames", `{"version":1}`},
 		{"empty_frames", `{"version":1,"frames":[]}`},
-		{"unknown_field", `{"version":1,"extra":true,"frames":[]}`},
-		{"trailing_token", string(marshalDoc(t, makeValidContractDoc(t))) + " {}"},
-		{"missing_valid_field", `{"version":1,"frames":[{"name":"a","kind":"notice","packet_hex":"0a","data_hex":""}]}`},
+		{"null_frame_element", strings.Replace(validJSON, `"frames":[`, `"frames":[null,`, 1)},
+		{"unknown_top_field", strings.Replace(validJSON, `"version":1`, `"version":1,"extra":true`, 1)},
+		{"trailing_token", validJSON + " {}"},
+		// Case-sensitive frame keys, duplicate frame keys, escaped duplicate keys, missing keys, null fields.
+		{"frame_uppercase_valid", strings.Replace(validJSON, `"valid":true`, `"Valid":true`, 1)},
+		{"frame_mixed_case_override", strings.Replace(validJSON, `"valid":true`, `"valid":false,"Valid":true`, 1)},
+		{"frame_duplicate_valid", strings.Replace(validJSON, `"valid":true`, `"valid":false,"valid":true`, 1)},
+		{"frame_escaped_duplicate_valid", strings.Replace(validJSON, `"valid":true`, `"valid":false,"\u0076alid":true`, 1)},
+		{"frame_uppercase_name", strings.Replace(validJSON, `"name":"notice_1"`, `"Name":"notice_1"`, 1)},
+		{"frame_uppercase_kind", strings.Replace(validJSON, `"kind":"notice"`, `"Kind":"notice"`, 1)},
+		{"frame_uppercase_packet_hex", strings.Replace(validJSON, `"packet_hex":`, `"Packet_Hex":`, 1)},
+		{"frame_uppercase_data_hex", strings.Replace(validJSON, `"data_hex":`, `"Data_Hex":`, 1)},
+		{"frame_missing_valid", strings.Replace(validJSON, `,"valid":true`, "", 1)},
+		{"frame_missing_name", strings.Replace(validJSON, `"name":"notice_1",`, "", 1)},
+		{"frame_missing_kind", strings.Replace(validJSON, `,"kind":"notice"`, "", 1)},
+		{"frame_missing_packet_hex", strings.Replace(validJSON, `,"packet_hex":"`+makeValidContractDoc(t).Frames[0].PacketHex+`"`, "", 1)},
+		{"frame_missing_data_hex", strings.Replace(validJSON, `,"data_hex":"`+makeValidContractDoc(t).Frames[0].DataHex+`"`, "", 1)},
+		{"frame_null_valid", strings.Replace(validJSON, `"valid":true`, `"valid":null`, 1)},
+		{"frame_null_name", strings.Replace(validJSON, `"name":"notice_1"`, `"name":null`, 1)},
+		{"frame_null_kind", strings.Replace(validJSON, `"kind":"notice"`, `"kind":null`, 1)},
+		{"frame_null_packet_hex", strings.Replace(validJSON, `"packet_hex":"`+makeValidContractDoc(t).Frames[0].PacketHex+`"`, `"packet_hex":null`, 1)},
+		{"frame_null_data_hex", strings.Replace(validJSON, `"data_hex":"`+makeValidContractDoc(t).Frames[0].DataHex+`"`, `"data_hex":null`, 1)},
+		{"frame_string_valid", strings.Replace(validJSON, `"valid":true`, `"valid":"true"`, 1)},
+		{"frame_unknown_key", strings.Replace(validJSON, `"valid":true`, `"valid":true,"extra":1`, 1)},
 	}
 	for _, tc := range badInputs {
 		var out bytes.Buffer
@@ -193,22 +224,19 @@ func TestRunClientFramesRejectsMutationsAndMissingCoverage(t *testing.T) {
 		{
 			name: "uppercase_packet_hex",
 			mutate: func(d *clientFramesDocument) {
-				up := strings.ToUpper(*d.Frames[0].PacketHex)
-				d.Frames[0].PacketHex = &up
+				d.Frames[0].PacketHex = strings.ToUpper(d.Frames[0].PacketHex)
 			},
 		},
 		{
 			name: "mismatched_data_hex",
 			mutate: func(d *clientFramesDocument) {
-				bad := "00"
-				d.Frames[0].DataHex = &bad
+				d.Frames[0].DataHex = "00"
 			},
 		},
 		{
 			name: "duplicate_frame_name",
 			mutate: func(d *clientFramesDocument) {
-				dup := *d.Frames[0].Name
-				d.Frames[1].Name = &dup
+				d.Frames[1].Name = d.Frames[0].Name
 			},
 		},
 		{
@@ -263,43 +291,37 @@ func TestRunClientFramesRejectsMutationsAndMissingCoverage(t *testing.T) {
 		{
 			name: "invalid_notice_marked_valid",
 			mutate: func(d *clientFramesDocument) {
-				v := true
-				d.Frames[11].Valid = &v
+				d.Frames[11].Valid = true
 			},
 		},
 		{
 			name: "valid_notice_marked_invalid",
 			mutate: func(d *clientFramesDocument) {
-				v := false
-				d.Frames[0].Valid = &v
+				d.Frames[0].Valid = false
 			},
 		},
 		{
 			name: "invalid_guild_req_marked_valid",
 			mutate: func(d *clientFramesDocument) {
-				v := true
-				d.Frames[12].Valid = &v
+				d.Frames[12].Valid = true
 			},
 		},
 		{
 			name: "valid_guild_req_marked_invalid",
 			mutate: func(d *clientFramesDocument) {
-				v := false
-				d.Frames[2].Valid = &v
+				d.Frames[2].Valid = false
 			},
 		},
 		{
 			name: "invalid_guild_reply_marked_valid",
 			mutate: func(d *clientFramesDocument) {
-				v := true
-				d.Frames[13].Valid = &v
+				d.Frames[13].Valid = true
 			},
 		},
 		{
 			name: "valid_guild_reply_marked_invalid",
 			mutate: func(d *clientFramesDocument) {
-				v := false
-				d.Frames[6].Valid = &v
+				d.Frames[6].Valid = false
 			},
 		},
 		{

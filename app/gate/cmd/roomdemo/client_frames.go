@@ -8,6 +8,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"strconv"
 	"strings"
 
 	"github.com/go-pantheon/janus/app/gate/internal/intra/net/service"
@@ -27,16 +28,16 @@ const (
 )
 
 type clientFramesDocument struct {
-	Version *int          `json:"version"`
+	Version int           `json:"version"`
 	Frames  []clientFrame `json:"frames"`
 }
 
 type clientFrame struct {
-	Name      *string `json:"name"`
-	Kind      *string `json:"kind"`
-	Valid     *bool   `json:"valid"`
-	PacketHex *string `json:"packet_hex"`
-	DataHex   *string `json:"data_hex"`
+	Name      string `json:"name"`
+	Kind      string `json:"kind"`
+	Valid     bool   `json:"valid"`
+	PacketHex string `json:"packet_hex"`
+	DataHex   string `json:"data_hex"`
 }
 
 type clientFramesSummary struct {
@@ -101,23 +102,196 @@ func parseClientFramesDocument(in io.Reader) (*clientFramesDocument, error) {
 	if len(raw) > maxClientFramesBytes {
 		return nil, fmt.Errorf("帧样例输入超过上限 %d 字节", maxClientFramesBytes)
 	}
-	dec := json.NewDecoder(bytes.NewReader(raw))
-	dec.DisallowUnknownFields()
-	var doc clientFramesDocument
-	if err := dec.Decode(&doc); err != nil {
-		return nil, fmt.Errorf("解析帧样例 JSON 失败: %w", err)
+	if !json.Valid(raw) {
+		return nil, errors.New("解析帧样例 JSON 失败: 语法无效")
 	}
-	var trailing any
-	if err := dec.Decode(&trailing); !errors.Is(err, io.EOF) {
+
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.UseNumber()
+	if err := expectJSONDelim(dec, '{', "顶层必须为 JSON 对象"); err != nil {
+		return nil, err
+	}
+
+	var doc clientFramesDocument
+	seen := make(map[string]struct{}, 2)
+	for dec.More() {
+		key, err := readJSONString(dec, "顶层键")
+		if err != nil {
+			return nil, err
+		}
+		if _, dup := seen[key]; dup {
+			return nil, fmt.Errorf("顶层键重复: %q", key)
+		}
+		seen[key] = struct{}{}
+
+		switch key {
+		case "version":
+			v, err := readJSONStrictInt(dec, "version")
+			if err != nil {
+				return nil, err
+			}
+			doc.Version = v
+		case "frames":
+			frames, err := parseClientFramesArray(dec)
+			if err != nil {
+				return nil, err
+			}
+			doc.Frames = frames
+		default:
+			return nil, fmt.Errorf("顶层存在未允许键: %q", key)
+		}
+	}
+	if err := expectJSONDelim(dec, '}', "顶层对象未正常闭合"); err != nil {
+		return nil, err
+	}
+	if _, err := dec.Token(); !errors.Is(err, io.EOF) {
 		return nil, errors.New("帧样例 JSON 后存在多余内容")
 	}
-	if doc.Version == nil || *doc.Version != clientFramesVersion {
+	if _, ok := seen["version"]; !ok {
+		return nil, errors.New("顶层缺少必填键 version")
+	}
+	if _, ok := seen["frames"]; !ok {
+		return nil, errors.New("顶层缺少必填键 frames")
+	}
+	if doc.Version != clientFramesVersion {
 		return nil, fmt.Errorf("帧样例 version 必须为 %d", clientFramesVersion)
 	}
 	if len(doc.Frames) == 0 {
 		return nil, errors.New("帧样例 frames 不能为空")
 	}
 	return &doc, nil
+}
+
+func parseClientFramesArray(dec *json.Decoder) ([]clientFrame, error) {
+	if err := expectJSONDelim(dec, '[', "frames 必须为 JSON 数组"); err != nil {
+		return nil, err
+	}
+	var frames []clientFrame
+	for dec.More() {
+		frame, err := parseClientFrameObject(dec, len(frames))
+		if err != nil {
+			return nil, err
+		}
+		frames = append(frames, frame)
+	}
+	if err := expectJSONDelim(dec, ']', "frames 数组未正常闭合"); err != nil {
+		return nil, err
+	}
+	return frames, nil
+}
+
+func parseClientFrameObject(dec *json.Decoder, idx int) (clientFrame, error) {
+	if err := expectJSONDelim(dec, '{', fmt.Sprintf("frames[%d] 必须为 JSON 对象", idx)); err != nil {
+		return clientFrame{}, err
+	}
+	var frame clientFrame
+	seen := make(map[string]struct{}, 5)
+	for dec.More() {
+		key, err := readJSONString(dec, fmt.Sprintf("frames[%d] 键", idx))
+		if err != nil {
+			return clientFrame{}, err
+		}
+		if _, dup := seen[key]; dup {
+			return clientFrame{}, fmt.Errorf("frames[%d] 键重复: %q", idx, key)
+		}
+		seen[key] = struct{}{}
+
+		switch key {
+		case "name":
+			v, err := readJSONString(dec, fmt.Sprintf("frames[%d].name", idx))
+			if err != nil {
+				return clientFrame{}, err
+			}
+			frame.Name = v
+		case "kind":
+			v, err := readJSONString(dec, fmt.Sprintf("frames[%d].kind", idx))
+			if err != nil {
+				return clientFrame{}, err
+			}
+			frame.Kind = v
+		case "valid":
+			v, err := readJSONBool(dec, fmt.Sprintf("frames[%d].valid", idx))
+			if err != nil {
+				return clientFrame{}, err
+			}
+			frame.Valid = v
+		case "packet_hex":
+			v, err := readJSONString(dec, fmt.Sprintf("frames[%d].packet_hex", idx))
+			if err != nil {
+				return clientFrame{}, err
+			}
+			frame.PacketHex = v
+		case "data_hex":
+			v, err := readJSONString(dec, fmt.Sprintf("frames[%d].data_hex", idx))
+			if err != nil {
+				return clientFrame{}, err
+			}
+			frame.DataHex = v
+		default:
+			return clientFrame{}, fmt.Errorf("frames[%d] 存在未允许键: %q", idx, key)
+		}
+	}
+	if err := expectJSONDelim(dec, '}', fmt.Sprintf("frames[%d] 对象未正常闭合", idx)); err != nil {
+		return clientFrame{}, err
+	}
+	for _, reqKey := range []string{"name", "kind", "valid", "packet_hex", "data_hex"} {
+		if _, ok := seen[reqKey]; !ok {
+			return clientFrame{}, fmt.Errorf("frames[%d] 缺少必填键 %q", idx, reqKey)
+		}
+	}
+	return frame, nil
+}
+
+func expectJSONDelim(dec *json.Decoder, want json.Delim, msg string) error {
+	tok, err := dec.Token()
+	if err != nil {
+		return fmt.Errorf("%s: %w", msg, err)
+	}
+	d, ok := tok.(json.Delim)
+	if !ok || d != want {
+		return errors.New(msg)
+	}
+	return nil
+}
+
+func readJSONString(dec *json.Decoder, field string) (string, error) {
+	tok, err := dec.Token()
+	if err != nil {
+		return "", fmt.Errorf("读取 %s 失败: %w", field, err)
+	}
+	s, ok := tok.(string)
+	if !ok {
+		return "", fmt.Errorf("%s 必须为非 null 字符串", field)
+	}
+	return s, nil
+}
+
+func readJSONBool(dec *json.Decoder, field string) (bool, error) {
+	tok, err := dec.Token()
+	if err != nil {
+		return false, fmt.Errorf("读取 %s 失败: %w", field, err)
+	}
+	b, ok := tok.(bool)
+	if !ok {
+		return false, fmt.Errorf("%s 必须为非 null 布尔值", field)
+	}
+	return b, nil
+}
+
+func readJSONStrictInt(dec *json.Decoder, field string) (int, error) {
+	tok, err := dec.Token()
+	if err != nil {
+		return 0, fmt.Errorf("读取 %s 失败: %w", field, err)
+	}
+	num, ok := tok.(json.Number)
+	if !ok {
+		return 0, fmt.Errorf("%s 必须为非 null 整数", field)
+	}
+	n, err := strconv.ParseInt(string(num), 10, 64)
+	if err != nil {
+		return 0, fmt.Errorf("%s 必须为严格十进制整数", field)
+	}
+	return int(n), nil
 }
 
 func decodeLowerHex(raw string, allowEmpty bool) ([]byte, error) {
@@ -140,23 +314,20 @@ func decodeLowerHex(raw string, allowEmpty bool) ([]byte, error) {
 }
 
 func validateClientFrame(idx int, f clientFrame, seenNames map[string]struct{}, summary *clientFramesSummary) error {
-	if f.Name == nil || strings.TrimSpace(*f.Name) == "" {
+	if strings.TrimSpace(f.Name) == "" {
 		return fmt.Errorf("frames[%d] 缺少非空 name", idx)
 	}
-	name := *f.Name
+	name := f.Name
 	if _, dup := seenNames[name]; dup {
 		return fmt.Errorf("帧名重复: %q", name)
 	}
 	seenNames[name] = struct{}{}
-	if f.Kind == nil || f.Valid == nil || f.PacketHex == nil || f.DataHex == nil {
-		return fmt.Errorf("帧 %q 缺少必填字段", name)
-	}
 
-	packetBytes, err := decodeLowerHex(*f.PacketHex, false)
+	packetBytes, err := decodeLowerHex(f.PacketHex, false)
 	if err != nil {
 		return fmt.Errorf("帧 %q packet_hex 无效: %w", name, err)
 	}
-	dataBytes, err := decodeLowerHex(*f.DataHex, true)
+	dataBytes, err := decodeLowerHex(f.DataHex, true)
 	if err != nil {
 		return fmt.Errorf("帧 %q data_hex 无效: %w", name, err)
 	}
@@ -169,15 +340,15 @@ func validateClientFrame(idx int, f clientFrame, seenNames map[string]struct{}, 
 		return err
 	}
 
-	switch *f.Kind {
+	switch f.Kind {
 	case frameKindNotice:
-		return validateNoticeFrame(name, *f.Valid, &p, packetBytes, summary)
+		return validateNoticeFrame(name, f.Valid, &p, packetBytes, summary)
 	case frameKindGuildRequest:
-		return validateGuildRequestFrame(name, *f.Valid, &p, packetBytes, summary)
+		return validateGuildRequestFrame(name, f.Valid, &p, packetBytes, summary)
 	case frameKindGuildReply:
-		return validateGuildReplyFrame(name, *f.Valid, &p, packetBytes, summary)
+		return validateGuildReplyFrame(name, f.Valid, &p, packetBytes, summary)
 	default:
-		return fmt.Errorf("帧 %q 未知 kind=%q", name, *f.Kind)
+		return fmt.Errorf("帧 %q 未知 kind=%q", name, f.Kind)
 	}
 }
 
