@@ -203,6 +203,83 @@ func startEnvGatewayWithAuthObserver(ctx context.Context, rooms roomv1.TunnelSer
 	return startGatewayWithService(ctx, svc, players != nil, rooms != nil, guildEnabled, logger, authObserver)
 }
 
+const maxGatewayBindAttempts = 3
+
+type gatewayBindOps struct {
+	probeAddr func(context.Context) (string, error)
+	newServer func(string) (*tcp.Server, error)
+	start     func(context.Context, *tcp.Server) error
+	stop      func(*tcp.Server) error
+}
+
+func probeLoopbackAddr(ctx context.Context) (string, error) {
+	// Endpoint reports the configured literal :0. Let the OS choose a port,
+	// then require Fabrica to bind that exact address before sharing it.
+	probe, err := (&net.ListenConfig{}).Listen(ctx, "tcp4", "127.0.0.1:0")
+	if err != nil {
+		return "", err
+	}
+	addr := probe.Addr().String()
+	if err := probe.Close(); err != nil {
+		return "", err
+	}
+	return addr, nil
+}
+
+func newGatewayBindOps(svc *service.Service, player, room, guild bool, logger *slog.Logger, authObserver *sidAuthObserver) gatewayBindOps {
+	return gatewayBindOps{
+		probeAddr: probeLoopbackAddr,
+		newServer: func(addr string) (*tcp.Server, error) {
+			cfg := netconf.Default()
+			cfg.Worker.WorkerSize = 1
+			return tcp.NewServer(addr, demoGateway{Service: svc, player: player, room: room, guild: guild, authObserver: authObserver}, server.WithConf(cfg), server.WithLogger(logger),
+				server.WithAfterConnect(func(_ server.InspectorFunc) server.InspectorFunc {
+					return func(ctx context.Context, w xnet.Worker) error { return svc.RegisterPublication(ctx, w.Session()) }
+				}))
+		},
+		start: func(ctx context.Context, srv *tcp.Server) error {
+			return srv.Start(ctx)
+		},
+		stop: stopGateway,
+	}
+}
+
+func startGatewayWithOps(ctx context.Context, ops gatewayBindOps) (*tcp.Server, string, error) {
+	var lastErr error
+	for attempt := 1; attempt <= maxGatewayBindAttempts; attempt++ {
+		if err := ctx.Err(); err != nil {
+			return nil, "", err
+		}
+		addr, err := ops.probeAddr(ctx)
+		if err != nil {
+			return nil, "", err
+		}
+		srv, err := ops.newServer(addr)
+		if err != nil {
+			return nil, "", err
+		}
+		if err := ctx.Err(); err != nil {
+			return nil, "", err
+		}
+		startErr := ops.start(ctx, srv)
+		if startErr == nil {
+			return srv, addr, nil
+		}
+		retryable := errors.Is(startErr, syscall.EADDRINUSE)
+		if stopErr := ops.stop(srv); stopErr != nil {
+			return nil, "", errors.Join(startErr, stopErr)
+		}
+		if !retryable {
+			return nil, "", startErr
+		}
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return nil, "", errors.Join(startErr, ctxErr)
+		}
+		lastErr = startErr
+	}
+	return nil, "", lastErr
+}
+
 func startGatewayWithService(ctx context.Context, svc *service.Service, player, room, guild bool, logger *slog.Logger, authObserver *sidAuthObserver) (*tcp.Server, string, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, "", err
@@ -210,32 +287,7 @@ func startGatewayWithService(ctx context.Context, svc *service.Service, player, 
 	if logger == nil {
 		logger = slog.New(slog.DiscardHandler)
 	}
-	// Endpoint reports the configured literal :0. Let the OS choose a port,
-	// then require Fabrica to bind that exact address before sharing it.
-	probe, err := (&net.ListenConfig{}).Listen(ctx, "tcp4", "127.0.0.1:0")
-	if err != nil {
-		return nil, "", err
-	}
-	addr := probe.Addr().String()
-	if err := probe.Close(); err != nil {
-		return nil, "", err
-	}
-	cfg := netconf.Default()
-	cfg.Worker.WorkerSize = 1
-	srv, err := tcp.NewServer(addr, demoGateway{Service: svc, player: player, room: room, guild: guild, authObserver: authObserver}, server.WithConf(cfg), server.WithLogger(logger),
-		server.WithAfterConnect(func(_ server.InspectorFunc) server.InspectorFunc {
-			return func(ctx context.Context, w xnet.Worker) error { return svc.RegisterPublication(ctx, w.Session()) }
-		}))
-	if err != nil {
-		return nil, "", err
-	}
-	if err := ctx.Err(); err != nil {
-		return nil, "", err
-	}
-	if err := srv.Start(ctx); err != nil {
-		return nil, "", errors.Join(err, stopGateway(srv))
-	}
-	return srv, addr, nil
+	return startGatewayWithOps(ctx, newGatewayBindOps(svc, player, room, guild, logger, authObserver))
 }
 
 func stopGateway(srv *tcp.Server) error {

@@ -4,12 +4,16 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/base64"
+	"errors"
+	"fmt"
 	"log/slog"
 	"math"
 	"net"
+	"syscall"
 	"testing"
 	"time"
 
+	tcp "github.com/go-pantheon/fabrica-net/tcp/server"
 	"github.com/go-pantheon/janus/app/gate/internal/client/probe"
 	"github.com/go-pantheon/janus/app/gate/internal/intra/net/service"
 	"github.com/go-pantheon/janus/app/gate/internal/intra/net/tunnels/base"
@@ -72,8 +76,13 @@ func TestDemoGatewayPlayerGuildGate(t *testing.T) {
 	require.NotContains(t, err.Error(), "玩家演示不支持模块")
 }
 
+// Serialized in-process so immediate post-stop original-address rebind checks
+// do not race with sibling listener tests in the same package run.
+// Note: in-process serialization cannot prevent another host process from
+// claiming the released ephemeral port.
+//
+//nolint:paralleltest // immediate post-stop original-address rebind check requires in-process serialization
 func TestGatewayListener(t *testing.T) {
-	t.Parallel()
 	creds, err := testCredentials()
 	require.NoError(t, err)
 	run, stop := context.WithTimeout(t.Context(), 5*time.Second)
@@ -213,8 +222,12 @@ func TestGatewayDomainServiceStrictAuth(t *testing.T) {
 	}
 }
 
+// Serialized in-process (including domain subtests) to keep immediate
+// post-stop original-address rebind assertions free of in-process contention
+// without adding retry to the leak check.
+//
+//nolint:paralleltest // immediate post-stop original-address rebind check requires in-process serialization
 func TestGatewayForDomainListener(t *testing.T) {
-	t.Parallel()
 	creds, err := testCredentials()
 	require.NoError(t, err)
 
@@ -229,7 +242,6 @@ func TestGatewayForDomainListener(t *testing.T) {
 		{name: "green_sid5_cs0", domain: gatewayDomain{sid: 5, color: "green", zone: demoZone}, uid: 21, csSID: 0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			t.Parallel()
 			run, stop := context.WithTimeout(t.Context(), 5*time.Second)
 			defer stop()
 			g, withdraw := probe.NewLoopbackGate("", "domain-listener-"+tc.name, time.Now().Add(5*time.Second))
@@ -264,4 +276,272 @@ func TestGatewayForDomainListener(t *testing.T) {
 			require.NoError(t, l.Close())
 		})
 	}
+}
+
+func newTestBindService(t *testing.T, name string) (*service.Service, func()) {
+	t.Helper()
+	g, withdraw := probe.NewLoopbackGate("", name, time.Now().Add(5*time.Second))
+	svc, err := newDomainGatewayService(slog.New(slog.DiscardHandler), defaultGatewayDomain(), &router.RouteTable{RouteTable: new(offlineDirectory)}, nil, nil, g, false)
+	require.NoError(t, err)
+	return svc, withdraw
+}
+
+func openPlaceholderListener(t *testing.T, ctx context.Context) (string, func()) {
+	t.Helper()
+	placeholder, err := (&net.ListenConfig{}).Listen(ctx, "tcp4", "127.0.0.1:0")
+	require.NoError(t, err)
+	closed := false
+	t.Cleanup(func() {
+		if !closed {
+			_ = placeholder.Close()
+		}
+	})
+	return placeholder.Addr().String(), func() {
+		closed = true
+		require.NoError(t, placeholder.Close())
+	}
+}
+
+func assertPlaceholderHeld(t *testing.T, ctx context.Context, addr string) {
+	t.Helper()
+	second, err := (&net.ListenConfig{}).Listen(ctx, "tcp4", addr)
+	if second != nil {
+		_ = second.Close()
+	}
+	require.ErrorIs(t, err, syscall.EADDRINUSE)
+}
+
+func TestGatewayBindRetryWithPlaceholder(t *testing.T) {
+	t.Parallel()
+
+	t.Run("placeholder_retry_switches_port", func(t *testing.T) {
+		t.Parallel()
+		run, stop := context.WithTimeout(t.Context(), 5*time.Second)
+		defer stop()
+
+		placeholderAddr, closePlaceholder := openPlaceholderListener(t, run)
+		svc, withdraw := newTestBindService(t, "bind-retry-switch")
+		defer withdraw()
+
+		baseOps := newGatewayBindOps(svc, false, false, false, slog.New(slog.DiscardHandler), nil)
+		var probeCalls int
+		var created []*tcp.Server
+		var stopped []*tcp.Server
+		ops := gatewayBindOps{
+			probeAddr: func(ctx context.Context) (string, error) {
+				probeCalls++
+				if probeCalls == 1 {
+					return placeholderAddr, nil
+				}
+				return baseOps.probeAddr(ctx)
+			},
+			newServer: func(addr string) (*tcp.Server, error) {
+				srv, err := baseOps.newServer(addr)
+				if err == nil {
+					created = append(created, srv)
+				}
+				return srv, err
+			},
+			start: baseOps.start,
+			stop: func(srv *tcp.Server) error {
+				stopped = append(stopped, srv)
+				return baseOps.stop(srv)
+			},
+		}
+
+		srv, addr, err := startGatewayWithOps(run, ops)
+		require.NoError(t, err)
+		require.NotNil(t, srv)
+		defer func() { require.NoError(t, stopGateway(srv)) }()
+
+		require.Regexp(t, "^127[.]0[.]0[.]1:[1-9][0-9]*$", addr)
+		require.NotEqual(t, placeholderAddr, addr)
+		require.GreaterOrEqual(t, probeCalls, 2)
+		require.LessOrEqual(t, probeCalls, maxGatewayBindAttempts)
+		require.Len(t, created, probeCalls)
+		require.Len(t, stopped, probeCalls-1)
+		require.Same(t, created[0], stopped[0])
+		require.NotSame(t, created[0], srv)
+
+		assertPlaceholderHeld(t, run, placeholderAddr)
+		closePlaceholder()
+	})
+
+	t.Run("persistent_occupancy_exhausts_attempts", func(t *testing.T) {
+		t.Parallel()
+		run, stop := context.WithTimeout(t.Context(), 5*time.Second)
+		defer stop()
+
+		placeholderAddr, closePlaceholder := openPlaceholderListener(t, run)
+		svc, withdraw := newTestBindService(t, "bind-retry-exhaust")
+		defer withdraw()
+
+		baseOps := newGatewayBindOps(svc, false, false, false, slog.New(slog.DiscardHandler), nil)
+		var probeCalls int
+		var created []*tcp.Server
+		var stopped []*tcp.Server
+		ops := gatewayBindOps{
+			probeAddr: func(context.Context) (string, error) {
+				probeCalls++
+				return placeholderAddr, nil
+			},
+			newServer: func(addr string) (*tcp.Server, error) {
+				srv, err := baseOps.newServer(addr)
+				if err == nil {
+					created = append(created, srv)
+				}
+				return srv, err
+			},
+			start: baseOps.start,
+			stop: func(srv *tcp.Server) error {
+				stopped = append(stopped, srv)
+				return baseOps.stop(srv)
+			},
+		}
+
+		srv, addr, err := startGatewayWithOps(run, ops)
+		require.ErrorIs(t, err, syscall.EADDRINUSE)
+		require.Nil(t, srv)
+		require.Empty(t, addr)
+		require.Equal(t, maxGatewayBindAttempts, probeCalls)
+		require.Len(t, created, maxGatewayBindAttempts)
+		require.Len(t, stopped, maxGatewayBindAttempts)
+		for i := range created {
+			require.Same(t, created[i], stopped[i])
+		}
+		require.NotSame(t, created[0], created[1])
+		require.NotSame(t, created[1], created[2])
+		require.NotSame(t, created[0], created[2])
+
+		assertPlaceholderHeld(t, run, placeholderAddr)
+		closePlaceholder()
+	})
+}
+
+func TestGatewayBindRetryFailureBranches(t *testing.T) {
+	t.Parallel()
+
+	t.Run("non_eaddrinuse_does_not_retry", func(t *testing.T) {
+		t.Parallel()
+		wantErr := fmt.Errorf("permission denied: %w", syscall.EACCES)
+		var attempts, stops int
+		ops := gatewayBindOps{
+			probeAddr: func(context.Context) (string, error) {
+				attempts++
+				return "127.0.0.1:41001", nil
+			},
+			newServer: func(string) (*tcp.Server, error) { return new(tcp.Server), nil },
+			start:     func(context.Context, *tcp.Server) error { return wantErr },
+			stop: func(*tcp.Server) error {
+				stops++
+				return nil
+			},
+		}
+
+		srv, addr, err := startGatewayWithOps(t.Context(), ops)
+		require.ErrorIs(t, err, syscall.EACCES)
+		require.Nil(t, srv)
+		require.Empty(t, addr)
+		require.Equal(t, 1, attempts)
+		require.Equal(t, 1, stops)
+	})
+
+	t.Run("cleanup_failure_stops_retry_and_joins_errors", func(t *testing.T) {
+		t.Parallel()
+		stopErr := errors.New("cleanup failed")
+		var attempts, stops int
+		ops := gatewayBindOps{
+			probeAddr: func(context.Context) (string, error) {
+				attempts++
+				return "127.0.0.1:41002", nil
+			},
+			newServer: func(string) (*tcp.Server, error) { return new(tcp.Server), nil },
+			start: func(context.Context, *tcp.Server) error {
+				return fmt.Errorf("listen failed: %w", syscall.EADDRINUSE)
+			},
+			stop: func(*tcp.Server) error {
+				stops++
+				return stopErr
+			},
+		}
+
+		srv, addr, err := startGatewayWithOps(t.Context(), ops)
+		require.ErrorIs(t, err, syscall.EADDRINUSE)
+		require.ErrorIs(t, err, stopErr)
+		require.Nil(t, srv)
+		require.Empty(t, addr)
+		require.Equal(t, 1, attempts)
+		require.Equal(t, 1, stops)
+	})
+
+	t.Run("cleanup_eaddrinuse_does_not_trigger_retry_for_other_start_err", func(t *testing.T) {
+		t.Parallel()
+		startErr := errors.New("start failed")
+		var attempts, stops int
+		ops := gatewayBindOps{
+			probeAddr: func(context.Context) (string, error) {
+				attempts++
+				return "127.0.0.1:41003", nil
+			},
+			newServer: func(string) (*tcp.Server, error) { return new(tcp.Server), nil },
+			start:     func(context.Context, *tcp.Server) error { return startErr },
+			stop: func(*tcp.Server) error {
+				stops++
+				return syscall.EADDRINUSE
+			},
+		}
+
+		srv, addr, err := startGatewayWithOps(t.Context(), ops)
+		require.ErrorIs(t, err, startErr)
+		require.ErrorIs(t, err, syscall.EADDRINUSE)
+		require.Nil(t, srv)
+		require.Empty(t, addr)
+		require.Equal(t, 1, attempts)
+		require.Equal(t, 1, stops)
+	})
+
+	t.Run("canceled_context_stops_retry", func(t *testing.T) {
+		t.Parallel()
+
+		preCanceled, cancelPre := context.WithCancel(t.Context())
+		cancelPre()
+		var preAttempts int
+		srv, addr, err := startGatewayWithOps(preCanceled, gatewayBindOps{
+			probeAddr: func(context.Context) (string, error) {
+				preAttempts++
+				return "127.0.0.1:41004", nil
+			},
+			newServer: func(string) (*tcp.Server, error) { return new(tcp.Server), nil },
+			start:     func(context.Context, *tcp.Server) error { return syscall.EADDRINUSE },
+			stop:      func(*tcp.Server) error { return nil },
+		})
+		require.ErrorIs(t, err, context.Canceled)
+		require.Nil(t, srv)
+		require.Empty(t, addr)
+		require.Zero(t, preAttempts)
+
+		ctx, cancel := context.WithCancel(t.Context())
+		var attempts, stops int
+		srv, addr, err = startGatewayWithOps(ctx, gatewayBindOps{
+			probeAddr: func(context.Context) (string, error) {
+				attempts++
+				return "127.0.0.1:41005", nil
+			},
+			newServer: func(string) (*tcp.Server, error) { return new(tcp.Server), nil },
+			start: func(context.Context, *tcp.Server) error {
+				cancel()
+				return fmt.Errorf("listen failed: %w", syscall.EADDRINUSE)
+			},
+			stop: func(*tcp.Server) error {
+				stops++
+				return nil
+			},
+		})
+		require.ErrorIs(t, err, syscall.EADDRINUSE)
+		require.ErrorIs(t, err, context.Canceled)
+		require.Nil(t, srv)
+		require.Empty(t, addr)
+		require.Equal(t, 1, attempts)
+		require.Equal(t, 1, stops)
+	})
 }
