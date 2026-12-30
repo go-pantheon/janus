@@ -35,7 +35,7 @@ func run(args []string) error {
 	raw := flags.String("room", "72", "正整数房间 ID")
 	resume := flags.Bool("resume", false, "回收后仅重读两名成员的房间详情")
 	journey := flags.Bool("player-journey", false, "通过 TCP 验证玩家存档与业务时间")
-	downlink := flags.Bool("downlink", false, "通过双网关验证公开公告直推下行")
+	downlink := flags.Bool("downlink", false, "通过双网关验证 TCP/WS/KCP 公开公告直推下行")
 	guildPhase := flags.String("guild", "", "公会演示阶段：setup|approve|restore")
 	guildHealth := flags.Bool("guild-health", false, "验证公会独立健康探针降级与恢复")
 	clientFrames := flags.Bool("client-frames", false, "对照权威样例校验公告与公会客户端帧")

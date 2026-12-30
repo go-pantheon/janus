@@ -16,6 +16,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -55,12 +56,17 @@ const (
 	downlinkPartialLine     = "DOWNLINK_PARTIAL"
 	downlinkSlowPartialLine = "DOWNLINK_SLOW_PARTIAL"
 	downlinkSlowOKLine      = "DOWNLINK_SLOW_OK"
+	downlinkTransportOKLine = "DOWNLINK_TRANSPORT_OK"
 	downlinkTargetColor     = demoColor
 	downlinkTargetSID       = demoSID
 	downlinkWrongColor      = "green"
 	downlinkWrongSID        = int64(2)
 	downlinkSlowWorkerCount = 16
 	downlinkSlowBaseUID     = int64(201)
+	downlinkWSUID           = int64(201)
+	downlinkKCPUID          = int64(202)
+	downlinkQuietWindow     = 250 * time.Millisecond
+	downlinkDrainTimeout    = 3 * time.Second
 )
 
 type downlinkGateway struct {
@@ -79,57 +85,61 @@ func startDownlinkGateway(ctx context.Context, until time.Time) (*downlinkGatewa
 	return startDownlinkGatewayForDomain(ctx, until, gatewayDomain{sid: downlinkTargetSID, color: downlinkTargetColor, zone: demoZone})
 }
 
+func newDownlinkTCPBindOps(logger *slog.Logger, rt *router.RouteTable, svc *service.Service) gatewayBindOps {
+	return gatewayBindOps{
+		probeAddr: reserveLoopbackAddr,
+		newServer: func(addr string) (*tcp.Server, error) {
+			cfg := &conf.Server{Tcp: &conf.Server_TCP{Addr: addr}}
+			return gateserver.NewTCPServer(cfg, logger, rt, svc)
+		},
+		start: func(ctx context.Context, srv *tcp.Server) error {
+			return srv.Start(ctx)
+		},
+		stop: stopGateway,
+	}
+}
+
 func startDownlinkGatewayForDomain(ctx context.Context, until time.Time, domain gatewayDomain) (*downlinkGateway, error) {
 	if err := domain.validate(); err != nil {
+		return nil, err
+	}
+	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
 	logger := slog.New(slog.DiscardHandler)
 	g, withdraw := probe.NewLoopbackGate("", "downlink", until)
 
-	tcpAddr, err := reserveLoopbackAddr(ctx)
-	if err != nil {
-		withdraw()
-		return nil, err
-	}
-	grpcLis, err := (&net.ListenConfig{}).Listen(ctx, "tcp4", "127.0.0.1:0")
-	if err != nil {
-		withdraw()
-		return nil, err
-	}
-	grpcAddr := grpcLis.Addr().String()
-
 	directory := new(offlineDirectory)
 	rt := &router.RouteTable{RouteTable: directory}
 	svc, err := newDomainGatewayService(logger, domain, rt, nil, nil, g, false)
 	if err != nil {
-		_ = grpcLis.Close()
 		withdraw()
 		return nil, err
 	}
+
+	tcpSrv, tcpAddr, err := startGatewayWithOps(ctx, newDownlinkTCPBindOps(logger, rt, svc))
+	if err != nil {
+		withdraw()
+		return nil, err
+	}
+
+	grpcLis, err := (&net.ListenConfig{}).Listen(ctx, "tcp4", "127.0.0.1:0")
+	if err != nil {
+		withdraw()
+		return nil, errors.Join(err, stopGateway(tcpSrv))
+	}
+	grpcAddr := grpcLis.Addr().String()
 
 	cfg := &conf.Server{
 		Tcp:  &conf.Server_TCP{Addr: tcpAddr},
 		Grpc: &conf.Server_GRPC{Network: "tcp4", Addr: grpcAddr},
 	}
-	tcpSrv, err := gateserver.NewTCPServer(cfg, logger, rt, svc)
-	if err != nil {
-		_ = grpcLis.Close()
-		withdraw()
-		return nil, err
-	}
 	ps, err := pushv1.NewPushServiceWithCallers(logger, svc, g, []netip.Addr{netip.AddrFrom4([4]byte{127, 0, 0, 1})})
 	if err != nil {
-		_ = grpcLis.Close()
 		withdraw()
-		return nil, err
+		return nil, errors.Join(err, grpcLis.Close(), stopGateway(tcpSrv))
 	}
 	grpcSrv := gateserver.NewGRPCServer(cfg, logger, ps, g)
-
-	if err := tcpSrv.Start(ctx); err != nil {
-		_ = grpcLis.Close()
-		withdraw()
-		return nil, errors.Join(err, stopGateway(tcpSrv))
-	}
 
 	serveErr := make(chan error, 1)
 	go func() {
@@ -157,15 +167,29 @@ func startDownlinkGatewayForDomain(ctx context.Context, until time.Time, domain 
 func (gw *downlinkGateway) stop() error {
 	stopCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
-	gw.withdraw()
+	if gw.withdraw != nil {
+		gw.withdraw()
+	}
 	var err error
-	err = errors.Join(err, gw.grpcSrv.Stop(stopCtx))
-	err = errors.Join(err, stopGateway(gw.tcpSrv))
-	select {
-	case serveErr := <-gw.serveErr:
-		err = errors.Join(err, serveErr)
-	case <-stopCtx.Done():
-		err = errors.Join(err, stopCtx.Err())
+	if gw.grpcSrv != nil {
+		if stopErr := gw.grpcSrv.Stop(stopCtx); stopErr != nil {
+			err = errors.Join(err, fmt.Errorf("停止网关 gRPC 失败: %w", stopErr))
+		}
+	}
+	if gw.tcpSrv != nil {
+		if stopErr := stopGateway(gw.tcpSrv); stopErr != nil {
+			err = errors.Join(err, fmt.Errorf("停止网关 TCP 失败: %w", stopErr))
+		}
+	}
+	if gw.serveErr != nil {
+		select {
+		case serveErr := <-gw.serveErr:
+			if serveErr != nil {
+				err = errors.Join(err, fmt.Errorf("网关 gRPC 服务退出异常: %w", serveErr))
+			}
+		case <-stopCtx.Done():
+			err = errors.Join(err, fmt.Errorf("等待网关 gRPC 退出超时: %w", stopCtx.Err()))
+		}
 	}
 	return err
 }
@@ -182,9 +206,21 @@ func reserveLoopbackAddr(ctx context.Context) (string, error) {
 	return addr, nil
 }
 
+type readDeadlineSetter interface {
+	SetReadDeadline(time.Time) error
+}
+
 type downlinkClient struct {
 	*roomClient
-	conn net.Conn
+	conn           readDeadlineSetter
+	closeTransport func() error
+}
+
+func (c *downlinkClient) finalizeTransport() error {
+	if c == nil || c.closeTransport == nil {
+		return nil
+	}
+	return c.closeTransport()
 }
 
 func dialDownlinkClient(
@@ -279,12 +315,18 @@ func handshakeWithSIDHook(
 }
 
 func (c *downlinkClient) readNotice(ctx context.Context, want string) error {
+	if c == nil || c.roomClient == nil || c.conn == nil {
+		return errors.New("下行客户端未初始化")
+	}
+	if err := ctx.Err(); err != nil {
+		return fmt.Errorf("uid=%d 读取公开公告前上下文已结束: %w", c.uid, err)
+	}
 	deadline := time.Now().Add(3 * time.Second)
 	if d, ok := ctx.Deadline(); ok && d.Before(deadline) {
 		deadline = d
 	}
 	if err := c.conn.SetReadDeadline(deadline); err != nil {
-		return err
+		return fmt.Errorf("uid=%d 设置公告读截止失败: %w", c.uid, err)
 	}
 	var p pkt.Packet
 	if err := c.readPacket(&p); err != nil {
@@ -303,20 +345,38 @@ func (c *downlinkClient) readNotice(ctx context.Context, want string) error {
 }
 
 func (c *downlinkClient) expectNoPacket(ctx context.Context, quiet time.Duration) error {
-	deadline := time.Now().Add(quiet)
+	if c == nil || c.roomClient == nil || c.conn == nil {
+		return errors.New("下行客户端未初始化")
+	}
+	if quiet <= 0 {
+		return fmt.Errorf("uid=%d 静默校验窗口必须大于 0: %s", c.uid, quiet)
+	}
+	if err := ctx.Err(); err != nil {
+		return fmt.Errorf("uid=%d 静默校验取消: %w", c.uid, err)
+	}
+	wantDeadline := time.Now().Add(quiet)
+	deadline := wantDeadline
+	ctxCapped := false
 	if d, ok := ctx.Deadline(); ok && d.Before(deadline) {
 		deadline = d
+		ctxCapped = true
 	}
 	if err := c.conn.SetReadDeadline(deadline); err != nil {
-		return err
+		return fmt.Errorf("uid=%d 设置静默读截止失败: %w", c.uid, err)
 	}
 	var p pkt.Packet
 	err := c.readPacket(&p)
 	if err == nil {
 		return fmt.Errorf("uid=%d 收到非预期下行包: mod=%d seq=%d data=%q", c.uid, p.Mod, p.Seq, string(p.Data))
 	}
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return fmt.Errorf("uid=%d 静默校验期间上下文结束: %w", c.uid, ctxErr)
+	}
 	var netErr net.Error
-	if errors.As(err, &netErr) && netErr.Timeout() {
+	if (errors.As(err, &netErr) && netErr.Timeout()) || errors.Is(err, os.ErrDeadlineExceeded) {
+		if ctxCapped && time.Now().Before(wantDeadline) {
+			return fmt.Errorf("uid=%d 上下文截止早于静默窗口: %w", c.uid, context.DeadlineExceeded)
+		}
 		return nil
 	}
 	return fmt.Errorf("uid=%d 静默校验异常: %w", c.uid, err)
@@ -332,6 +392,25 @@ func waitBroadcastSession(ctx context.Context, svc *service.Service, color strin
 		select {
 		case <-ctx.Done():
 			return fmt.Errorf("等待网关登记 (%s,%d) 会话超时: %w", color, sid, ctx.Err())
+		case <-ticker.C:
+		}
+	}
+}
+
+func waitDownlinkBroadcastCount(ctx context.Context, svc *service.Service, color string, sid int64, want int) error {
+	if want < 0 {
+		return fmt.Errorf("预期网关会话数非法: %d", want)
+	}
+	ticker := time.NewTicker(10 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		got := svc.ActiveBroadcastSessions(color, sid)
+		if got == want {
+			return nil
+		}
+		select {
+		case <-ctx.Done():
+			return fmt.Errorf("等待网关 (%s,%d) 活跃广播会话数变为 %d 超时（当前 %d）: %w", color, sid, want, got, ctx.Err())
 		case <-ticker.C:
 		}
 	}
@@ -585,26 +664,138 @@ func runDownlink(ctx context.Context) error {
 }
 
 type downlinkTopology struct {
-	gw1          *downlinkGateway
-	gw2          *downlinkGateway
-	gwWrongColor *downlinkGateway
-	gwWrongSID   *downlinkGateway
-	c1           *downlinkClient
-	c2           *downlinkClient
-	cWrongColor  *downlinkClient
-	cWrongSID    *downlinkClient
-	closers      []func()
+	gw1           *downlinkGateway
+	gw1Transports *downlinkTransports
+	gw2           *downlinkGateway
+	gwWrongColor  *downlinkGateway
+	gwWrongSID    *downlinkGateway
+	c1            *downlinkClient
+	cWS           *downlinkClient
+	cKCP          *downlinkClient
+	c2            *downlinkClient
+	cWrongColor   *downlinkClient
+	cWrongSID     *downlinkClient
+	cancelClients context.CancelFunc
+	drainTimeout  time.Duration
+	closeWSOnce   func()
+	closers       []func()
+	closed        bool
+}
+
+func (t *downlinkTopology) setWSClient(client *downlinkClient, cleanup func()) {
+	var once sync.Once
+	closeOnce := func() {
+		if cleanup != nil {
+			once.Do(cleanup)
+		}
+	}
+	t.cWS = client
+	t.closeWSOnce = closeOnce
+	t.closers = append(t.closers, closeOnce)
+}
+
+func (t *downlinkTopology) disconnectWS() {
+	if t.closeWSOnce != nil {
+		t.closeWSOnce()
+		t.closeWSOnce = nil
+	}
+	t.cWS = nil
+}
+
+func (t *downlinkTopology) reconnectWS(ctx context.Context, creds *credentials) error {
+	if t.gw1Transports == nil {
+		return errors.New("网关 1 扩展传输未启动")
+	}
+	cWS, closeWS, err := dialDownlinkWS(ctx, t.gw1Transports.wsURL, downlinkWSUID, creds)
+	if err != nil {
+		return fmt.Errorf("重连网关 1 WS 客户端失败: %w", err)
+	}
+	t.setWSClient(cWS, closeWS)
+	return nil
+}
+
+func (t *downlinkTopology) waitClientsDrained() error {
+	timeout := t.drainTimeout
+	if timeout <= 0 {
+		timeout = downlinkDrainTimeout
+	}
+	waitCtx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	var err error
+	for _, item := range []struct {
+		label string
+		gw    *downlinkGateway
+	}{
+		{label: "网关 1", gw: t.gw1},
+		{label: "网关 2", gw: t.gw2},
+		{label: "错色网关", gw: t.gwWrongColor},
+		{label: "错服网关", gw: t.gwWrongSID},
+	} {
+		if item.gw == nil || item.gw.svc == nil {
+			continue
+		}
+		if wErr := waitDownlinkBroadcastCount(waitCtx, item.gw.svc, item.gw.domain.color, item.gw.domain.sid, 0); wErr != nil {
+			err = errors.Join(err, fmt.Errorf("等待%s广播会话归零失败: %w", item.label, wErr))
+		}
+	}
+	return err
 }
 
 func (t *downlinkTopology) close() error {
-	for i := len(t.closers) - 1; i >= 0; i-- {
-		t.closers[i]()
+	if t == nil || t.closed {
+		return nil
 	}
-	var err error
-	for _, gw := range []*downlinkGateway{t.gwWrongSID, t.gwWrongColor, t.gw2, t.gw1} {
-		if gw != nil {
-			err = errors.Join(err, gw.stop())
+	t.closed = true
+	clients := []*downlinkClient{t.cWS, t.cKCP, t.cWrongSID, t.cWrongColor, t.c2, t.c1}
+	for i := len(t.closers) - 1; i >= 0; i-- {
+		if t.closers[i] != nil {
+			t.closers[i]()
 		}
+	}
+	t.closers = nil
+	t.closeWSOnce = nil
+	t.cWS = nil
+
+	var err error
+	if drainErr := t.waitClientsDrained(); drainErr != nil {
+		err = errors.Join(err, drainErr)
+	}
+	for _, item := range []struct {
+		label string
+		gw    *downlinkGateway
+	}{
+		{label: "错服网关", gw: t.gwWrongSID},
+		{label: "错色网关", gw: t.gwWrongColor},
+		{label: "网关 2", gw: t.gw2},
+	} {
+		if item.gw != nil {
+			if stopErr := item.gw.stop(); stopErr != nil {
+				err = errors.Join(err, fmt.Errorf("清理%s失败: %w", item.label, stopErr))
+			}
+		}
+	}
+	if t.gw1Transports != nil {
+		if closeErr := t.gw1Transports.close(); closeErr != nil {
+			err = errors.Join(err, fmt.Errorf("清理网关 1 扩展传输(WS/KCP)失败: %w", closeErr))
+		}
+	}
+	if t.gw1 != nil {
+		if stopErr := t.gw1.stop(); stopErr != nil {
+			err = errors.Join(err, fmt.Errorf("清理网关 1 失败: %w", stopErr))
+		}
+	}
+	for _, client := range clients {
+		if closeErr := client.finalizeTransport(); closeErr != nil {
+			var uid int64
+			if client != nil && client.roomClient != nil {
+				uid = client.uid
+			}
+			err = errors.Join(err, fmt.Errorf("释放客户端底层传输(uid=%d)失败: %w", uid, closeErr))
+		}
+	}
+	if t.cancelClients != nil {
+		t.cancelClients()
+		t.cancelClients = nil
 	}
 	return err
 }
@@ -614,7 +805,10 @@ func startDownlinkTopology(ctx context.Context, until time.Time, creds *credenti
 	wrongColorDomain := gatewayDomain{sid: downlinkTargetSID, color: downlinkWrongColor, zone: demoZone}
 	wrongSIDDomain := gatewayDomain{sid: downlinkWrongSID, color: downlinkTargetColor, zone: demoZone}
 
-	topo := &downlinkTopology{}
+	clientCtx, cancelClients := context.WithCancel(ctx)
+	topo := &downlinkTopology{
+		cancelClients: cancelClients,
+	}
 	ok := false
 	defer func() {
 		if !ok {
@@ -625,6 +819,9 @@ func startDownlinkTopology(ctx context.Context, until time.Time, creds *credenti
 	var err error
 	if topo.gw1, err = startDownlinkGatewayForDomain(ctx, until, targetDomain); err != nil {
 		return nil, fmt.Errorf("启动网关 1 失败: %w", err)
+	}
+	if topo.gw1Transports, err = startDownlinkTransports(ctx, topo.gw1.svc); err != nil {
+		return nil, fmt.Errorf("启动网关 1 扩展传输失败: %w", err)
 	}
 	if topo.gw2, err = startDownlinkGatewayForDomain(ctx, until, targetDomain); err != nil {
 		return nil, fmt.Errorf("启动网关 2 失败: %w", err)
@@ -654,15 +851,34 @@ func startDownlinkTopology(ctx context.Context, until time.Time, creds *credenti
 		if tErr != nil {
 			return nil, tErr
 		}
-		client, cleanup, dErr := dialDownlinkClient(ctx, spec.gw.tcpAddr, spec.uid, spec.csSID, ticket, creds.clientKey, creds.serverKey)
+		client, cleanup, dErr := dialDownlinkClient(clientCtx, spec.gw.tcpAddr, spec.uid, spec.csSID, ticket, creds.clientKey, creds.serverKey)
 		if dErr != nil {
 			return nil, fmt.Errorf("连接%s失败: %w", spec.label, dErr)
 		}
 		topo.closers = append(topo.closers, cleanup)
 		*spec.dst = client
-		if wErr := waitBroadcastSession(ctx, spec.gw.svc, spec.gw.domain.color, spec.gw.domain.sid); wErr != nil {
+		if wErr := waitDownlinkBroadcastCount(ctx, spec.gw.svc, spec.gw.domain.color, spec.gw.domain.sid, 1); wErr != nil {
 			return nil, wErr
 		}
+	}
+
+	cWS, closeWS, err := dialDownlinkWS(clientCtx, topo.gw1Transports.wsURL, downlinkWSUID, creds)
+	if err != nil {
+		return nil, fmt.Errorf("连接网关 1 WS 客户端失败: %w", err)
+	}
+	topo.setWSClient(cWS, closeWS)
+	if err := waitDownlinkBroadcastCount(ctx, topo.gw1.svc, targetDomain.color, targetDomain.sid, 2); err != nil {
+		return nil, err
+	}
+
+	cKCP, closeKCP, err := dialDownlinkKCP(clientCtx, topo.gw1Transports.kcpAddr, downlinkKCPUID, creds)
+	if err != nil {
+		return nil, fmt.Errorf("连接网关 1 KCP 客户端失败: %w", err)
+	}
+	topo.cKCP = cKCP
+	topo.closers = append(topo.closers, closeKCP)
+	if err := waitDownlinkBroadcastCount(ctx, topo.gw1.svc, targetDomain.color, targetDomain.sid, 3); err != nil {
+		return nil, err
 	}
 
 	ok = true
@@ -670,6 +886,16 @@ func startDownlinkTopology(ctx context.Context, until time.Time, creds *credenti
 }
 
 func runDownlinkTo(ctx context.Context, creds *credentials, invoke downlinkInvoker, out io.Writer) (err error) {
+	return runDownlinkToWithCloser(ctx, creds, invoke, out, nil)
+}
+
+func runDownlinkToWithCloser(
+	ctx context.Context,
+	creds *credentials,
+	invoke downlinkInvoker,
+	out io.Writer,
+	afterClose func() error,
+) (err error) {
 	profile.Init("janus.gate.service", profile.ProfileDev, downlinkTargetColor, 1, "demo", "janus-room")
 	profile.SetGRPCEndpoint(&url.URL{Scheme: "grpc", Host: "127.0.0.1:0"})
 
@@ -688,87 +914,173 @@ func runDownlinkTo(ctx context.Context, creds *credentials, invoke downlinkInvok
 	}
 	defer func() { err = errors.Join(err, topo.close()) }()
 
+	if err := executeDownlinkSteps(ctx, topo, creds, invoke); err != nil {
+		return err
+	}
+	closeErr := topo.close()
+	if afterClose != nil {
+		closeErr = errors.Join(closeErr, afterClose())
+	}
+	if closeErr != nil {
+		return fmt.Errorf("下行演示收尾清理失败: %w", closeErr)
+	}
+	if err := ctx.Err(); err != nil {
+		return fmt.Errorf("下行演示收尾前上下文已结束: %w", err)
+	}
+	return writeDownlinkSuccessMarkers(out)
+}
+
+func writeDownlinkSuccessMarkers(out io.Writer) error {
+	if _, err := fmt.Fprintln(out, downlinkSlowOKLine); err != nil {
+		return err
+	}
+	_, err := fmt.Fprintln(out, downlinkTransportOKLine)
+	return err
+}
+
+func executeDownlinkSteps(ctx context.Context, topo *downlinkTopology, creds *credentials, invoke downlinkInvoker) error {
 	closedAddr, err := reserveLoopbackAddr(ctx)
 	if err != nil {
 		return fmt.Errorf("预留未开端口失败: %w", err)
 	}
 
-	// Step 1: dual-gateway public notice ("公告一") to blue SID 1, plus isolation checks on wrong color/SID gateways.
+	if got := topo.gw1.svc.ActiveBroadcastSessions(downlinkTargetColor, downlinkTargetSID); got != 3 {
+		return fmt.Errorf("步骤 1 前网关 1 活跃广播会话数不符: 得到 %d，预期 3", got)
+	}
+
+	// Step 1: dual-gateway public notice ("公告一") to blue SID 1 across TCP/WS/KCP on gw1 + TCP on gw2,
+	// plus isolation checks on wrong color/SID gateways.
 	bothGates := topo.gw1.grpcAddr + "," + topo.gw2.grpcAddr
 	out1, err := invoke(ctx, "--downlink", bothGates)
 	if err != nil {
-		return err
+		return fmt.Errorf("步骤 1 广播调用失败: %w", err)
 	}
 	if !hasStandaloneLine(out1, downlinkSentLine) {
 		return fmt.Errorf("兄弟程序未输出独立行 %s: %q", downlinkSentLine, strings.TrimSpace(out1))
 	}
 	if err := verifyWrongScopePush(ctx, topo.gwWrongColor.grpcAddr, downlinkTargetColor, downlinkTargetSID, downlinkNoticeFirst); err != nil {
-		return err
+		return fmt.Errorf("步骤 1 错色隔离校验失败: %w", err)
 	}
 	if err := verifyWrongScopePush(ctx, topo.gwWrongSID.grpcAddr, downlinkTargetColor, downlinkTargetSID, downlinkNoticeFirst); err != nil {
-		return err
+		return fmt.Errorf("步骤 1 错服隔离校验失败: %w", err)
 	}
 	if err := topo.c1.readNotice(ctx, downlinkNoticeFirst); err != nil {
-		return err
+		return fmt.Errorf("步骤 1 网关 1 TCP 接收公告一失败: %w", err)
+	}
+	if err := topo.cWS.readNotice(ctx, downlinkNoticeFirst); err != nil {
+		return fmt.Errorf("步骤 1 网关 1 WS 接收公告一失败: %w", err)
+	}
+	if err := topo.cKCP.readNotice(ctx, downlinkNoticeFirst); err != nil {
+		return fmt.Errorf("步骤 1 网关 1 KCP 接收公告一失败: %w", err)
 	}
 	if err := topo.c2.readNotice(ctx, downlinkNoticeFirst); err != nil {
-		return err
+		return fmt.Errorf("步骤 1 网关 2 TCP 接收公告一失败: %w", err)
 	}
 
-	// Step 2: partial failure ("公告二") with gate2 replaced by unopened port.
+	// Terminal quiet check on the retiring WS client before closing it, then wait for gw1 active sessions 3 -> 2.
+	if err := topo.cWS.expectNoPacket(ctx, downlinkQuietWindow); err != nil {
+		return fmt.Errorf("步骤 1 断连前旧 WS 静默校验失败: %w", err)
+	}
+	topo.disconnectWS()
+	if err := waitDownlinkBroadcastCount(ctx, topo.gw1.svc, downlinkTargetColor, downlinkTargetSID, 2); err != nil {
+		return fmt.Errorf("步骤 1 断连旧 WS 后等待会话数 3->2 失败: %w", err)
+	}
+
+	// Step 2: partial failure ("公告二") with gate2 replaced by unopened port; gw1 TCP + KCP both receive once.
 	partialGates := topo.gw1.grpcAddr + "," + closedAddr
 	out2, err := invoke(ctx, "--downlink-partial", partialGates)
 	if err != nil {
-		return err
+		return fmt.Errorf("步骤 2 部分失败广播调用失败: %w", err)
 	}
 	if !hasStandaloneLine(out2, downlinkPartialLine) {
 		return fmt.Errorf("兄弟程序未输出独立行 %s: %q", downlinkPartialLine, strings.TrimSpace(out2))
 	}
 	if err := topo.c1.readNotice(ctx, downlinkNoticeSecond); err != nil {
-		return err
+		return fmt.Errorf("步骤 2 网关 1 TCP 接收公告二失败: %w", err)
+	}
+	if err := topo.cKCP.readNotice(ctx, downlinkNoticeSecond); err != nil {
+		return fmt.Errorf("步骤 2 网关 1 KCP 接收公告二失败: %w", err)
 	}
 
-	// Step 3: same-gateway slow full-queue isolation ("公告三") on gw2 with 16 full-queue workers + real TCP c2.
-	return verifyDownlinkSlowIsolation(ctx, topo.gw2, creds, invoke, bothGates, topo.c1, topo.c2, topo.cWrongColor, topo.cWrongSID, out)
+	// Reconnect WS on gw1 and wait for active sessions 2 -> 3 before Step 3.
+	if err := topo.reconnectWS(ctx, creds); err != nil {
+		return fmt.Errorf("步骤 2 重连 WS 失败: %w", err)
+	}
+	if err := waitDownlinkBroadcastCount(ctx, topo.gw1.svc, downlinkTargetColor, downlinkTargetSID, 3); err != nil {
+		return fmt.Errorf("步骤 2 重连 WS 后等待会话数 2->3 失败: %w", err)
+	}
+
+	// Step 3: same-gateway slow full-queue isolation ("公告三") on gw2 with 16 full-queue workers + real TCP c2,
+	// while gw1 TCP + reconnected WS + KCP all receive once.
+	return verifyDownlinkSlowIsolation(ctx, topo, creds, invoke, bothGates)
 }
 
 func verifyDownlinkSlowIsolation(
 	ctx context.Context,
-	gw2 *downlinkGateway,
+	topo *downlinkTopology,
 	creds *credentials,
 	invoke downlinkInvoker,
 	bothGates string,
-	c1, c2, cWrongColor, cWrongSID *downlinkClient,
-	out io.Writer,
 ) error {
-	slowWorkers, closeSlow, err := registerSlowBroadcastWorkers(ctx, gw2, creds, downlinkSlowWorkerCount)
+	slowWorkers, closeSlow, err := registerSlowBroadcastWorkers(ctx, topo.gw2, creds, downlinkSlowWorkerCount)
 	if err != nil {
-		return err
+		return fmt.Errorf("步骤 3 注册慢端失败: %w", err)
 	}
-	defer closeSlow()
-	if got := gw2.svc.ActiveBroadcastSessions(downlinkTargetColor, downlinkTargetSID); got != 1+downlinkSlowWorkerCount {
+	slowClosed := false
+	closeSlowOnce := func() {
+		if !slowClosed {
+			slowClosed = true
+			closeSlow()
+		}
+	}
+	defer closeSlowOnce()
+
+	if got := topo.gw1.svc.ActiveBroadcastSessions(downlinkTargetColor, downlinkTargetSID); got != 3 {
+		return fmt.Errorf("网关 1 活跃广播会话数不符: 得到 %d，预期 3", got)
+	}
+	if got := topo.gw2.svc.ActiveBroadcastSessions(downlinkTargetColor, downlinkTargetSID); got != 1+downlinkSlowWorkerCount {
 		return fmt.Errorf("网关 2 活跃广播会话数不符: 得到 %d，预期 %d", got, 1+downlinkSlowWorkerCount)
 	}
 
 	out3, err := invoke(ctx, "--downlink-slow", bothGates)
 	if err != nil {
-		return err
+		return fmt.Errorf("步骤 3 慢端隔离广播调用失败: %w", err)
 	}
 	if !hasStandaloneLine(out3, downlinkSlowPartialLine) {
 		return fmt.Errorf("兄弟程序未输出独立行 %s: %q", downlinkSlowPartialLine, strings.TrimSpace(out3))
 	}
-	if err := c1.readNotice(ctx, downlinkNoticeThird); err != nil {
-		return err
+	if err := topo.c1.readNotice(ctx, downlinkNoticeThird); err != nil {
+		return fmt.Errorf("步骤 3 网关 1 TCP 接收公告三失败: %w", err)
 	}
-	if err := c2.readNotice(ctx, downlinkNoticeThird); err != nil {
-		return err
+	if err := topo.cWS.readNotice(ctx, downlinkNoticeThird); err != nil {
+		return fmt.Errorf("步骤 3 网关 1 WS 接收公告三失败: %w", err)
+	}
+	if err := topo.cKCP.readNotice(ctx, downlinkNoticeThird); err != nil {
+		return fmt.Errorf("步骤 3 网关 1 KCP 接收公告三失败: %w", err)
+	}
+	if err := topo.c2.readNotice(ctx, downlinkNoticeThird); err != nil {
+		return fmt.Errorf("步骤 3 网关 2 TCP 接收公告三失败: %w", err)
 	}
 
-	// Verify no resend on c1/c2, zero packets on wrong color/SID, and exact 1 attempt per slow worker.
+	// Verify no resend on c1/cWS/cKCP/c2, zero packets on wrong color/SID, and exact 1 attempt per slow worker.
+	// WS and KCP clients are never read again after this terminal quiet check.
 	eg, quietCtx := errgroup.WithContext(ctx)
-	for _, client := range []*downlinkClient{c1, c2, cWrongColor, cWrongSID} {
+	for _, target := range []struct {
+		label  string
+		client *downlinkClient
+	}{
+		{label: "gw1-TCP", client: topo.c1},
+		{label: "gw1-WS", client: topo.cWS},
+		{label: "gw1-KCP", client: topo.cKCP},
+		{label: "gw2-TCP", client: topo.c2},
+		{label: "错色-TCP", client: topo.cWrongColor},
+		{label: "错服-TCP", client: topo.cWrongSID},
+	} {
 		eg.Go(func() error {
-			return client.expectNoPacket(quietCtx, 250*time.Millisecond)
+			if qErr := target.client.expectNoPacket(quietCtx, downlinkQuietWindow); qErr != nil {
+				return fmt.Errorf("步骤 3 终态静默校验(%s)失败: %w", target.label, qErr)
+			}
+			return nil
 		})
 	}
 	if err := eg.Wait(); err != nil {
@@ -779,9 +1091,9 @@ func verifyDownlinkSlowIsolation(
 			return fmt.Errorf("慢端 uid=%d 尝试次数不符: 得到 %d，预期 1", w.session.UID(), got)
 		}
 	}
-	if err := ctx.Err(); err != nil {
-		return err
+	closeSlowOnce()
+	if got := topo.gw2.svc.ActiveBroadcastSessions(downlinkTargetColor, downlinkTargetSID); got != 1 {
+		return fmt.Errorf("清理慢端后网关 2 活跃广播会话数不符: 得到 %d，预期 1", got)
 	}
-	_, err = fmt.Fprintln(out, downlinkSlowOKLine)
-	return err
+	return nil
 }

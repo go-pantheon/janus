@@ -64,7 +64,10 @@ func NewWebSocketServer(c *conf.Server, logger *slog.Logger, rt *router.RouteTab
 		opts = append(opts, server.WithLogger(logger))
 	}
 
-	opts = append(opts, server.WithAfterConnect(afterConnect(svc)))
+	opts = append(opts,
+		server.WithAfterConnect(afterBroadcastConnect(svc)),
+		server.WithAfterDisconnect(afterBroadcastDisconnect(svc)),
+	)
 
 	s, err := ws.NewServer(c.Ws.Addr, c.Ws.Path, svc, opts...)
 	if err != nil {

@@ -50,8 +50,8 @@ func NewTCPServer(c *conf.Server, logger *slog.Logger, rt *router.RouteTable, sv
 	}
 
 	opts = append(opts,
-		server.WithAfterConnect(afterTCPConnect(svc)),
-		server.WithAfterDisconnect(afterTCPDisconnect(svc)),
+		server.WithAfterConnect(afterBroadcastConnect(svc)),
+		server.WithAfterDisconnect(afterBroadcastDisconnect(svc)),
 	)
 
 	s, err := tcp.NewServer(c.Tcp.Addr, svc, opts...)
@@ -62,29 +62,28 @@ func NewTCPServer(c *conf.Server, logger *slog.Logger, rt *router.RouteTable, sv
 	return s, nil
 }
 
-func afterConnect(svc *service.Service) server.Inspector {
+func afterBroadcastConnect(svc *service.Service) server.Inspector {
 	return func(f server.InspectorFunc) server.InspectorFunc {
 		return func(ctx context.Context, w xnet.Worker) error {
-			return svc.RegisterPublication(ctx, w.Session())
-		}
-	}
-}
-
-func afterTCPConnect(svc *service.Service) server.Inspector {
-	return func(f server.InspectorFunc) server.InspectorFunc {
-		return func(ctx context.Context, w xnet.Worker) error {
+			if w == nil {
+				return errors.New("worker is nil")
+			}
 			if err := svc.RegisterPublication(ctx, w.Session()); err != nil {
 				return err
 			}
 			if err := svc.RegisterBroadcastWorker(w); err != nil {
 				return err
 			}
-			return f(ctx, w)
+			if err := f(ctx, w); err != nil {
+				svc.UnregisterBroadcastWorker(w)
+				return err
+			}
+			return nil
 		}
 	}
 }
 
-func afterTCPDisconnect(svc *service.Service) server.Inspector {
+func afterBroadcastDisconnect(svc *service.Service) server.Inspector {
 	return func(f server.InspectorFunc) server.InspectorFunc {
 		return func(ctx context.Context, w xnet.Worker) error {
 			svc.UnregisterBroadcastWorker(w)

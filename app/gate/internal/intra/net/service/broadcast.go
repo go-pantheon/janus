@@ -177,7 +177,7 @@ func EncodePublicNoticePacket(mod, seq int32, obj int64, dataVersion uint64, dat
 	})
 }
 
-// RegisterBroadcastWorker registers an authenticated live TCP worker for public broadcasts.
+// RegisterBroadcastWorker registers an authenticated live transport worker (TCP/WS/KCP) for public broadcasts.
 func (s *Service) RegisterBroadcastWorker(w xnet.Worker) error {
 	if w == nil {
 		return errors.New("broadcast worker is nil")
@@ -214,7 +214,7 @@ func (s *Service) RegisterBroadcastWorker(w xnet.Worker) error {
 	return nil
 }
 
-// UnregisterBroadcastWorker removes the exact TCP worker reference on disconnect.
+// UnregisterBroadcastWorker removes the exact transport worker reference on disconnect.
 // Safe to call even if handshake failed before RegisterBroadcastWorker ran.
 func (s *Service) UnregisterBroadcastWorker(w xnet.Worker) {
 	if w == nil {
@@ -232,7 +232,7 @@ func (s *Service) isBroadcastWorkerRegistered(w xnet.Worker) bool {
 	return ok
 }
 
-// ActiveBroadcastSessions returns the count of registered active TCP sessions
+// ActiveBroadcastSessions returns the count of registered active transport sessions
 // matching the given color and SID.
 func (s *Service) ActiveBroadcastSessions(color string, sid int64) int {
 	s.broadcastMu.RLock()
@@ -337,7 +337,7 @@ func checkBroadcastTotalDeadline(ctx context.Context, callDeadline, now time.Tim
 }
 
 // BroadcastPublicNotice enqueues one validated public announcement packet to all
-// currently active TCP sessions matching (color, sid) using a bounded worker pool
+// currently active transport sessions (TCP/WS/KCP) matching (color, sid) using a bounded worker pool
 // per batch (max 2 concurrent batches x 8 workers = 16 workers per Service).
 // Each connection uses PushGuarded with a bounded deadline shared between lock
 // wait and queue send, serialized with Connect generation cutovers.

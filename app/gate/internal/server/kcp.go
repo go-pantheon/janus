@@ -48,7 +48,10 @@ func NewKCPServer(c *conf.Server, logger *slog.Logger, rt *router.RouteTable, sv
 		opts = append(opts, server.WithLogger(logger))
 	}
 
-	opts = append(opts, server.WithAfterConnect(afterConnect(svc)))
+	opts = append(opts,
+		server.WithAfterConnect(afterBroadcastConnect(svc)),
+		server.WithAfterDisconnect(afterBroadcastDisconnect(svc)),
+	)
 
 	s, err := kcp.NewServer(c.Kcp.Addr, svc, opts...)
 	if err != nil {

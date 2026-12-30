@@ -28,9 +28,9 @@ etcd 使用受信且地址稳定的同一集群。自定义部署要求启动时
 
 - 下行封包号已在顶层 `api/api-client` 正式登记并定向生成（保留 `api/client` gitlink、`Packet` 及 `1..6` 模块不变）：`ModuleID_Announcement=7`、`AnnouncementSeq_PublicNotice=1`、`obj=0`、`data_version=0`，`data` 为 `1..1024` 字节合法 UTF-8 纯文本且不含控制字符。
 - 调用方通过单值 gRPC metadata `x-pantheon-color`（`[a-z][a-z0-9-]{0,31}`）与 `x-pantheon-sid`（规范正 `int64`）指定广播范围；会话 SID 由网关启动授权域及票据校验固定。
-- Janus 仅在 TCP 接入的 `afterConnect`/`afterDisconnect` 登记与按 Worker 引用注销会话，不改动 WS/KCP。单连接入队使用既有 `PushGuarded`，锁等待与队列入队共享有界期限，并与 `Connect` 换代串行，重查换代后绝不向旧连接入队，写前 `BeforeWrite` 再次核对会话有效；排空期间拒绝入队，不承诺实收、不补发。
+- Janus 在 TCP、WS、KCP 接入路径统一使用 `afterBroadcastConnect`/`afterBroadcastDisconnect`（先发布网关目录、再登记广播会话，任一阶段失败不得残留，断线按 Worker 引用精确注销），三传输共用同一 `Service` 与会话表（保留原有授权域、WS Origin 白名单、换代 guard 与 R71 有界并发池，不改客户端封包协议）。单连接入队使用既有 `PushGuarded`，锁等待与队列入队共享有界期限，并与 `Connect` 换代串行，重查换代后绝不向旧连接入队，写前 `BeforeWrite` 再次核对会话有效；排空期间拒绝入队，不承诺实收、不补发。
 - 正常执行完返回 gRPC `OK`，`PushResponse.pushed` 仅在 `queued>0 && failed==0` 时为 `true`，trailer 以单值非负整数返回 `x-pantheon-queued` 与 `x-pantheon-failed`；入队前显式拒绝以单值 `x-pantheon-rejected=1` 配 `PermissionDenied` 或 `InvalidArgument`。
-- 独立包双网关演示入口为 `janus-room --downlink`（纯回环，调用同目录 `roma-broadcast`）。回退顺序：先停止上游直发，再关闭 Janus 接收白名单。
+- 独立包双网关演示入口为 `janus-room --downlink`（纯回环，调用同目录 `roma-broadcast`，含 gw1 同 `Service` 下 TCP/WS/KCP 三传输直推、跨协议换代、WS 断线注销与重连验证，顺序输出 `DOWNLINK_SLOW_OK`、`DOWNLINK_TRANSPORT_OK` 与末行 `DOWNLINK_OK`）。回退顺序：先停止上游直发，再关闭 Janus 接收白名单。
 
 ## 网关区服授权域（PANTHEON_SID）
 
