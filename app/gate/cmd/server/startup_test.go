@@ -161,7 +161,7 @@ func clearGateStartupEnv(t *testing.T) {
 	}
 }
 
-func TestSnapshotSourceNoWatchAndNoopWatcher(t *testing.T) {
+func TestSnapshotConfigNeverCallsWatchAndClosesCleanly(t *testing.T) {
 	t.Parallel()
 
 	underlying := &stubConfigSource{
@@ -169,18 +169,26 @@ func TestSnapshotSourceNoWatchAndNoopWatcher(t *testing.T) {
 			return []*config.KeyValue{{Key: "k", Value: []byte("v")}}, nil
 		},
 	}
-	src := newSnapshotSource(underlying)
-	kvs, err := src.Load()
-	require.NoError(t, err)
-	require.Len(t, kvs, 1)
-
-	w, err := src.Watch()
-	require.NoError(t, err)
+	c := newSnapshotConfig(underlying)
+	require.NoError(t, c.Load())
 	require.Zero(t, underlying.watchCalls.Load())
 
-	_, err = w.Next()
-	require.ErrorIs(t, err, context.Canceled)
-	require.NoError(t, w.Stop())
+	var out map[string]string
+	require.NoError(t, c.Scan(&out))
+	require.Equal(t, map[string]string{"k": "v"}, out)
+	require.NoError(t, c.Close())
+	require.Zero(t, underlying.watchCalls.Load())
+	require.Error(t, c.Scan(&out))
+
+	failing := &stubConfigSource{
+		load: func() ([]*config.KeyValue, error) {
+			return nil, errors.New("load boom")
+		},
+	}
+	c2 := newSnapshotConfig(underlying, failing)
+	require.Error(t, c2.Load())
+	require.Zero(t, underlying.watchCalls.Load())
+	require.Zero(t, failing.watchCalls.Load())
 }
 
 //nolint:paralleltest // mutates process-wide env and default loggers

@@ -17,7 +17,6 @@ import (
 	"sync/atomic"
 
 	"github.com/go-kratos/kratos/v3"
-	"github.com/go-kratos/kratos/v3/config"
 	"github.com/go-kratos/kratos/v3/config/env"
 	"github.com/go-kratos/kratos/v3/config/file"
 	"github.com/go-kratos/kratos/v3/transport/http"
@@ -76,34 +75,6 @@ func writeStartupFailure(w io.Writer, stage string) {
 		stage = stageDependencyInit
 	}
 	_, _ = fmt.Fprintf(w, "%s startup failed stage=%s\n", startupServiceName, stage)
-}
-
-// snapshotSource wraps a Kratos config.Source so Load runs once while Watch
-// never starts an asynchronous file/env watcher or retains the underlying source.
-type snapshotSource struct {
-	load func() ([]*config.KeyValue, error)
-}
-
-func newSnapshotSource(src config.Source) config.Source {
-	return snapshotSource{load: src.Load}
-}
-
-func (s snapshotSource) Load() ([]*config.KeyValue, error) {
-	return s.load()
-}
-
-func (snapshotSource) Watch() (config.Watcher, error) {
-	return noopWatcher{}, nil
-}
-
-type noopWatcher struct{}
-
-func (noopWatcher) Next() ([]*config.KeyValue, error) {
-	return nil, context.Canceled
-}
-
-func (noopWatcher) Stop() error {
-	return nil
 }
 
 type configHandle interface {
@@ -315,11 +286,9 @@ func loadGateConfig(confPath string) (*gateSnapshot, string, error) {
 	if err != nil {
 		return nil, stageConfigLoad, err
 	}
-	c := config.New(
-		config.WithSource(
-			newSnapshotSource(env.NewSource(profile.OrgPrefix)),
-			newSnapshotSource(file.NewSource(absPath)),
-		),
+	c := newSnapshotConfig(
+		env.NewSource(profile.OrgPrefix),
+		file.NewSource(absPath),
 	)
 	return loadGateConfigHandle(c)
 }

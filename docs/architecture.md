@@ -8,7 +8,7 @@
 
 ## 启动配置错误分类与日志保护
 
-`app/gate/cmd/server` 保留 `-drain-status`、`-drain` 与既有部署/准入逻辑，以 `-conf <目录>` 读取一次性配置快照（保留 `env -> file` 优先级），通过 `snapshotSource` 封装 `Source.Load` 且不启动真实异步 `Watch`（空 `Watcher` 不持有源，`Next` 立即返回 `context.Canceled`，`Stop` 无副作用）。配置加载、解码、关闭、必需字段与部署/健康/密钥校验均在控制监听 `g.Listen()` 之前完成；首次使用 Redis 前一次性安装固定安全摘要 `redis.SetLogger`（不回显原始地址/DSN），Discovery 与注册 etcd 客户端统一使用 `zap.NewNop()`；全流程静默默认 `slog`、标准 `log` 与延迟切换 handler，直至 `Registration.Start` 在原 Redis 准入与真实 `registrar.Register` 成功后、主动取消启动上下文前排除取消/失败/退场竞态再安装 `xlog.Init` 并开启正常业务日志。启动失败及失败清理统一向 `stderr` 输出固定格式 `gate startup failed stage=<stage>` 并以非零退出，不包含配置原值、DSN、路径、原始错误、参数原文或 `profile`/`node` 标签（覆盖 `arguments`、`mode`、`config_load`、`config_scan`、`config_required`、`config_close`、`dependency_init`、`startup_panic`）。
+`app/gate/cmd/server` 保留 `-drain-status`、`-drain` 与既有部署/准入逻辑，以 `-conf <目录>` 读取一次性配置快照（保留 `env -> file` 优先级），通过同步一次性 `snapshotConfig` 直接调用各 `Source.Load` 完成解码、深度合并、`${key:default}` 占位符解析与 `Scan`（绝不调用 `Watch`，不启动异步 watcher 协程，也不触发 Kratos 包级日志）。配置加载、解码、关闭、必需字段与部署/健康/密钥校验均在控制监听 `g.Listen()` 之前完成；首次使用 Redis 前一次性安装固定安全摘要 `redis.SetLogger`（不回显原始地址/DSN），Discovery 与注册 etcd 客户端统一使用 `zap.NewNop()`；全流程静默默认 `slog`、标准 `log` 与延迟切换 handler，直至 `Registration.Start` 在原 Redis 准入与真实 `registrar.Register` 成功后、主动取消启动上下文前排除取消/失败/退场竞态再安装 `xlog.Init` 并开启正常业务日志。启动失败及失败清理统一向 `stderr` 输出固定格式 `gate startup failed stage=<stage>` 并以非零退出，不包含配置原值、DSN、路径、原始错误、参数原文或 `profile`/`node` 标签（覆盖 `arguments`、`mode`、`config_load`、`config_scan`、`config_required`、`config_close`、`dependency_init`、`startup_panic`）。
 
 ## 发布故障期间的网关准入
 
