@@ -626,7 +626,12 @@ func registerSlowBroadcastWorkers(
 	return workers, cleanup, nil
 }
 
-func verifyWrongScopePush(ctx context.Context, grpcAddr, color string, sid int64, text string) (retErr error) {
+func callScopePush(
+	ctx context.Context,
+	grpcAddr, color string,
+	sid int64,
+	text string,
+) (resp *pushv1pb.PushResponse, tr metadata.MD, callErr, closeErr error) {
 	conn, err := grpcgo.NewClient(
 		"passthrough:///"+grpcAddr,
 		grpcgo.WithTransportCredentials(insecure.NewCredentials()),
@@ -634,11 +639,11 @@ func verifyWrongScopePush(ctx context.Context, grpcAddr, color string, sid int64
 		grpcgo.WithDisableRetry(),
 	)
 	if err != nil {
-		return err
+		return nil, nil, err, nil
 	}
 	defer func() {
-		if closeErr := conn.Close(); closeErr != nil {
-			retErr = errors.Join(retErr, fmt.Errorf("关闭错域网关 %s gRPC 连接失败: %w", grpcAddr, closeErr))
+		if err := conn.Close(); err != nil {
+			closeErr = fmt.Errorf("关闭错域网关 %s gRPC 连接失败: %w", grpcAddr, err)
 		}
 	}()
 
@@ -649,8 +654,7 @@ func verifyWrongScopePush(ctx context.Context, grpcAddr, color string, sid int64
 		pushv1.MetadataSID, strconv.FormatInt(sid, 10),
 	))
 
-	var tr metadata.MD
-	resp, err := pushv1pb.NewPushServiceClient(conn).Push(callCtx, &pushv1pb.PushRequest{
+	resp, callErr = pushv1pb.NewPushServiceClient(conn).Push(callCtx, &pushv1pb.PushRequest{
 		Body: &pushv1pb.PushBody{
 			Mod:         service.PublicNoticeMod,
 			Seq:         service.PublicNoticeSeq,
@@ -659,21 +663,42 @@ func verifyWrongScopePush(ctx context.Context, grpcAddr, color string, sid int64
 			Data:        []byte(text),
 		},
 	}, grpcgo.Trailer(&tr))
-	if err != nil {
-		code := status.Code(err)
-		if (code == codes.PermissionDenied || code == codes.InvalidArgument) &&
-			len(tr.Get(pushv1.TrailerRejected)) == 1 && tr.Get(pushv1.TrailerRejected)[0] == "1" {
-			return nil
-		}
-		return fmt.Errorf("错域网关 %s 推送返回非预期错误: %w", grpcAddr, err)
+	return resp, tr, callErr, closeErr
+}
+
+func validateEmptyPushReceipt(grpcAddr string, resp *pushv1pb.PushResponse, tr metadata.MD, callErr error) error {
+	if callErr != nil {
+		return fmt.Errorf("同色异服网关 %s 未返回 empty 成功回执: %w", grpcAddr, callErr)
 	}
 	qVals := tr.Get(pushv1.TrailerQueued)
 	fVals := tr.Get(pushv1.TrailerFailed)
-	if resp.GetPushed() || len(qVals) != 1 || len(fVals) != 1 || qVals[0] != "0" || fVals[0] != "0" || len(tr.Get(pushv1.TrailerRejected)) != 0 {
+	if resp == nil || resp.GetPushed() || len(qVals) != 1 || len(fVals) != 1 || qVals[0] != "0" || fVals[0] != "0" || len(tr.Get(pushv1.TrailerRejected)) != 0 {
 		return fmt.Errorf("错域网关 %s 发生非预期投递: pushed=%t queued=%v failed=%v rejected=%v",
 			grpcAddr, resp.GetPushed(), qVals, fVals, tr.Get(pushv1.TrailerRejected))
 	}
 	return nil
+}
+
+func validateWrongScopePushReceipt(grpcAddr string, resp *pushv1pb.PushResponse, tr metadata.MD, callErr error) error {
+	if callErr != nil {
+		code := status.Code(callErr)
+		if (code == codes.PermissionDenied || code == codes.InvalidArgument) &&
+			len(tr.Get(pushv1.TrailerRejected)) == 1 && tr.Get(pushv1.TrailerRejected)[0] == "1" {
+			return nil
+		}
+		return fmt.Errorf("错域网关 %s 推送返回非预期错误: %w", grpcAddr, callErr)
+	}
+	return validateEmptyPushReceipt(grpcAddr, resp, tr, nil)
+}
+
+func verifyWrongScopePush(ctx context.Context, grpcAddr, color string, sid int64, text string) error {
+	resp, tr, callErr, closeErr := callScopePush(ctx, grpcAddr, color, sid, text)
+	return errors.Join(validateWrongScopePushReceipt(grpcAddr, resp, tr, callErr), closeErr)
+}
+
+func verifyEmptyScopePush(ctx context.Context, grpcAddr, color string, sid int64, text string) error {
+	resp, tr, callErr, closeErr := callScopePush(ctx, grpcAddr, color, sid, text)
+	return errors.Join(validateEmptyPushReceipt(grpcAddr, resp, tr, callErr), closeErr)
 }
 
 func runDownlink(ctx context.Context) error {

@@ -1,6 +1,8 @@
 package main
 
 import (
+	"bytes"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -26,8 +28,20 @@ func TestInvalidRoomArgs(t *testing.T) {
 		{"--downlink=1"},
 		{"--downlink", "--downlink"},
 		{"--downlink", "--"},
+		{"--downlink", "--help"},
+		{"--downlink", "-h"},
+		{"--help", "--downlink"},
+		{"-h", "--downlink"},
+		{"-downlink", "--help"},
+		{"--help", "-downlink"},
+		{"--downlink=false", "--help"},
+		{"--downlink=true", "-h"},
+		{"--help", "--downlink=false"},
+		{"-h", "--downlink=true"},
 	} {
-		require.ErrorContains(t, run(badDownlink), "用法: janus-room --downlink", "args=%v", badDownlink)
+		var out bytes.Buffer
+		require.ErrorContains(t, runWithOutput(badDownlink, &out), "用法: janus-room --downlink", "args=%v", badDownlink)
+		require.Empty(t, out.String(), "args=%v", badDownlink)
 	}
 
 	require.ErrorContains(t, run([]string{"--downlink-discovery", "--room", "72"}), "--downlink-discovery")
@@ -44,11 +58,33 @@ func TestInvalidRoomArgs(t *testing.T) {
 		{"--downlink-discovery=1"},
 		{"--downlink-discovery", "--downlink-discovery"},
 		{"--downlink-discovery", "--"},
+		{"--downlink-discovery", "--help"},
+		{"--downlink-discovery", "-h"},
+		{"--help", "--downlink-discovery"},
+		{"-h", "--downlink-discovery"},
+		{"-downlink-discovery", "--help"},
+		{"--help", "-downlink-discovery"},
+		{"--downlink-discovery=false", "--help"},
+		{"--downlink-discovery=true", "-h"},
+		{"--help", "--downlink-discovery=false"},
+		{"-h", "--downlink-discovery=true"},
 	} {
-		require.ErrorContains(t, run(badDiscovery), "用法: janus-room --downlink-discovery", "args=%v", badDiscovery)
+		var out bytes.Buffer
+		require.ErrorContains(t, runWithOutput(badDiscovery, &out), "用法: janus-room --downlink-discovery", "args=%v", badDiscovery)
+		require.Empty(t, out.String(), "args=%v", badDiscovery)
 	}
 
-	require.NoError(t, run([]string{"--help"}))
+	for _, helpArg := range []string{"--help", "-h"} {
+		var out bytes.Buffer
+		require.NoError(t, runWithOutput([]string{helpArg}, &out), "arg=%s", helpArg)
+		helpText := out.String()
+		require.Contains(t, helpText, "janus-room --downlink\n")
+		require.Contains(t, helpText, "janus-room --downlink-discovery\n")
+		for _, tok := range strings.Fields(helpText) {
+			require.NotEqual(t, "-downlink", tok)
+			require.NotEqual(t, "-downlink-discovery", tok)
+		}
+	}
 	require.ErrorContains(t, run([]string{"--guild", "invalid", "--addr", "127.0.0.1:1", "--boot", "demo"}), "setup|approve|restore")
 	require.ErrorContains(t, run([]string{"--guild", "", "--addr", "127.0.0.1:1", "--boot", "demo"}), "setup|approve|restore")
 	require.ErrorContains(t, run([]string{"--guild", "setup", "--room", "72", "--addr", "127.0.0.1:1", "--boot", "demo"}), "--guild")

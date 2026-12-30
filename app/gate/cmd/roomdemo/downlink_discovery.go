@@ -29,6 +29,8 @@ const (
 	downlinkDiscoveryDrainWait     = 3 * time.Second
 )
 
+var errDiscoveryDrainTimeout = errors.New("等待公开公告排空超时")
+
 func downlinkDiscoveryExpectedA() []string {
 	return []string{"发现1", "发现2", "发现5", "发现7"}
 }
@@ -80,6 +82,9 @@ func siblingBroadcastDiscoveryInvoker() (downlinkInvoker, error) {
 		cmd.Stdout = &stdout
 		cmd.Stderr = &stderr
 		if err := cmd.Run(); err != nil {
+			if ctxErr := cmdCtx.Err(); ctxErr != nil {
+				err = errors.Join(err, ctxErr)
+			}
 			return "", fmt.Errorf("%s %s 失败: %w (stderr=%s)", downlinkSiblingName, strings.Join(args, " "), err, strings.TrimSpace(stderr.String()))
 		}
 		return stdout.String(), nil
@@ -144,8 +149,8 @@ func (c *downlinkClient) readNoticeUntilCtx(ctx context.Context, want string) er
 	if c == nil || c.roomClient == nil || c.conn == nil {
 		return errors.New("下行客户端未初始化")
 	}
-	if err := ctx.Err(); err != nil {
-		return fmt.Errorf("uid=%d 读取公开公告 %q 前上下文已结束: %w", c.uid, want, err)
+	if cause := context.Cause(ctx); cause != nil {
+		return fmt.Errorf("uid=%d 读取公开公告 %q 前上下文已结束: %w", c.uid, want, cause)
 	}
 	deadline := time.Now().Add(18 * time.Second)
 	if d, ok := ctx.Deadline(); ok && d.Before(deadline) {
@@ -154,15 +159,21 @@ func (c *downlinkClient) readNoticeUntilCtx(ctx context.Context, want string) er
 	if err := c.conn.SetReadDeadline(deadline); err != nil {
 		return fmt.Errorf("uid=%d 设置公告读截止失败: %w", c.uid, err)
 	}
+	wakeDone := make(chan struct{})
 	stopWake := context.AfterFunc(ctx, func() {
+		defer close(wakeDone)
 		_ = c.conn.SetReadDeadline(time.Now())
 	})
-	defer stopWake()
+	defer func() {
+		if !stopWake() {
+			<-wakeDone
+		}
+	}()
 
 	var p pkt.Packet
 	if err := c.readPacket(&p); err != nil {
-		if ctxErr := ctx.Err(); ctxErr != nil {
-			return fmt.Errorf("uid=%d 等待公开公告 %q 未达或已取消: %w", c.uid, want, ctxErr)
+		if cause := context.Cause(ctx); cause != nil {
+			return fmt.Errorf("uid=%d 等待公开公告 %q 未达或已取消: %w", c.uid, want, cause)
 		}
 		return fmt.Errorf("uid=%d 读取公开公告 %q 失败: %w", c.uid, want, err)
 	}
@@ -225,14 +236,24 @@ func runDownlinkDiscoveryToWithOptions(
 
 	topo, err := startDownlinkTopology(ctx, until, creds)
 	if err != nil {
-		return err
+		return preserveParentCtxErr(ctx, err)
 	}
 	defer func() { err = errors.Join(err, topo.close()) }()
 
 	if err := executeDownlinkDiscoverySteps(ctx, topo, invoke, opts); err != nil {
-		return err
+		return preserveParentCtxErr(ctx, err)
 	}
 	return finishDownlinkDiscovery(ctx, topo, out, opts.afterClose)
+}
+
+func preserveParentCtxErr(ctx context.Context, err error) error {
+	if err == nil {
+		return nil
+	}
+	if parentErr := ctx.Err(); parentErr != nil && !errors.Is(err, parentErr) {
+		return errors.Join(err, parentErr)
+	}
+	return err
 }
 
 func checkDiscoveryTopologySessions(topo *downlinkTopology, phase string) error {
@@ -282,14 +303,44 @@ func executeDownlinkDiscoverySteps(
 	if err := verifyWrongScopePush(ctx, topo.gwWrongColor.grpcAddr, downlinkTargetColor, downlinkTargetSID, noticeProbe); err != nil {
 		return fmt.Errorf("动态发现错色隔离校验失败: %w", err)
 	}
-	if err := verifyWrongScopePush(ctx, topo.gwWrongSID.grpcAddr, downlinkTargetColor, downlinkTargetSID, noticeProbe); err != nil {
-		return fmt.Errorf("动态发现错服隔离校验失败: %w", err)
+	if err := verifyEmptyScopePush(ctx, topo.gwWrongSID.grpcAddr, downlinkTargetColor, downlinkTargetSID, noticeProbe); err != nil {
+		return fmt.Errorf("动态发现同色异服 empty 回执校验失败: %w", err)
 	}
 
 	if err := verifyDiscoveryTerminalQuiet(ctx, topo, opts.effectiveQuietWindow()); err != nil {
 		return err
 	}
 	return checkDiscoveryTopologySessions(topo, "广播后")
+}
+
+func combineDiscoveryStepErrors(parentErr, egErr, invokeErr error, readerErrs []error) error {
+	if egErr == nil {
+		return parentErr
+	}
+	errs := []error{egErr}
+	appendReal := func(candidate error) {
+		if candidate == nil || errors.Is(candidate, egErr) || errors.Is(candidate, context.Canceled) || errors.Is(candidate, errDiscoveryDrainTimeout) {
+			return
+		}
+		errs = append(errs, candidate)
+	}
+	appendReal(invokeErr)
+	for _, rErr := range readerErrs {
+		appendReal(rErr)
+	}
+	if parentErr != nil {
+		hasParent := false
+		for _, item := range errs {
+			if errors.Is(item, parentErr) {
+				hasParent = true
+				break
+			}
+		}
+		if !hasParent {
+			errs = append(errs, parentErr)
+		}
+	}
+	return errors.Join(errs...)
 }
 
 func runDiscoveryInvokeAndReaders(
@@ -300,36 +351,49 @@ func runDiscoveryInvokeAndReaders(
 	drainWait time.Duration,
 ) error {
 	eg, stepCtx := errgroup.WithContext(ctx)
-	readCtx, cancelRead := context.WithCancel(stepCtx)
-	defer cancelRead()
+	readCtx, cancelRead := context.WithCancelCause(stepCtx)
+	defer cancelRead(nil)
 
 	var (
 		drainTimerMu sync.Mutex
 		drainTimer   *time.Timer
+		drainDone    chan struct{}
 		drainStopped bool
 	)
 	stopDrainTimer := func() {
 		drainTimerMu.Lock()
 		drainStopped = true
-		if drainTimer != nil {
-			drainTimer.Stop()
-		}
+		timer := drainTimer
+		done := drainDone
+		drainTimer = nil
+		drainDone = nil
 		drainTimerMu.Unlock()
+		if timer != nil && !timer.Stop() && done != nil {
+			<-done
+		}
 	}
 	defer stopDrainTimer()
 
+	var invokeErr error
 	eg.Go(func() error {
-		out, invokeErr := invoke(stepCtx, downlinkDiscoveryFlag, aAddr, bAddr, dAddr)
-		if invokeErr != nil {
-			return fmt.Errorf("动态发现广播调用失败: %w", invokeErr)
+		out, callErr := invoke(stepCtx, downlinkDiscoveryFlag, aAddr, bAddr, dAddr)
+		if callErr != nil {
+			invokeErr = fmt.Errorf("动态发现广播调用失败: %w", callErr)
+			return invokeErr
 		}
 		wantOut := downlinkDiscoverySentLine + "\n"
 		if out != wantOut {
-			return fmt.Errorf("兄弟程序未按契约输出 %q: 得到 %q", wantOut, out)
+			invokeErr = fmt.Errorf("兄弟程序未按契约输出 %q: 得到 %q", wantOut, out)
+			return invokeErr
 		}
 		drainTimerMu.Lock()
 		if !drainStopped {
-			drainTimer = time.AfterFunc(drainWait, cancelRead)
+			done := make(chan struct{})
+			drainDone = done
+			drainTimer = time.AfterFunc(drainWait, func() {
+				defer close(done)
+				cancelRead(errDiscoveryDrainTimeout)
+			})
 		}
 		drainTimerMu.Unlock()
 		return nil
@@ -345,19 +409,21 @@ func runDiscoveryInvokeAndReaders(
 		{label: "网关 A KCP", client: topo.cKCP, wants: downlinkDiscoveryExpectedA()},
 		{label: "网关 B TCP", client: topo.c2, wants: downlinkDiscoveryExpectedB()},
 	}
-	for _, target := range readerTargets {
+	readerErrs := make([]error, len(readerTargets))
+	for i, target := range readerTargets {
 		eg.Go(func() error {
 			if err := target.client.readNoticeSequence(readCtx, target.wants); err != nil {
-				return fmt.Errorf("%s公告序列校验失败: %w", target.label, err)
+				readerErrs[i] = fmt.Errorf("%s公告序列校验失败: %w", target.label, err)
+				return readerErrs[i]
 			}
 			return nil
 		})
 	}
 
-	err := eg.Wait()
+	egErr := eg.Wait()
 	stopDrainTimer()
-	cancelRead()
-	return err
+	cancelRead(nil)
+	return combineDiscoveryStepErrors(ctx.Err(), egErr, invokeErr, readerErrs)
 }
 
 func verifyDiscoveryTerminalQuiet(ctx context.Context, topo *downlinkTopology, quietWindow time.Duration) error {
@@ -380,7 +446,7 @@ func verifyDiscoveryTerminalQuiet(ctx context.Context, topo *downlinkTopology, q
 			return nil
 		})
 	}
-	return eg.Wait()
+	return preserveParentCtxErr(ctx, eg.Wait())
 }
 
 func finishDownlinkDiscovery(ctx context.Context, topo *downlinkTopology, out io.Writer, afterClose func() error) error {

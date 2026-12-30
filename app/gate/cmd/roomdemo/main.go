@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/signal"
 	"strconv"
+	"strings"
 	"syscall"
 	"time"
 
@@ -30,8 +31,13 @@ func main() {
 }
 
 func run(args []string) error {
+	return runWithOutput(args, os.Stdout)
+}
+
+func runWithOutput(args []string, out io.Writer) error {
 	flags := flag.NewFlagSet("janus-room", flag.ContinueOnError)
 	flags.SetOutput(io.Discard)
+	flags.Usage = func() {}
 	raw := flags.String("room", "72", "正整数房间 ID")
 	resume := flags.Bool("resume", false, "回收后仅重读两名成员的房间详情")
 	journey := flags.Bool("player-journey", false, "通过 TCP 验证玩家存档与业务时间")
@@ -56,14 +62,15 @@ func run(args []string) error {
 	flags.StringVar(&peer.boot, "peer-boot", "", "对端 7 服 Player boot ID")
 	if err := flags.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
-			flags.SetOutput(os.Stdout)
-			flags.Usage()
-			return nil
+			if flagName, ok := findDownlinkFlag(args); ok {
+				return fmt.Errorf("用法: janus-room --%s", flagName)
+			}
+			return writeUsage(out, flags)
 		}
 		return err
 	}
 	if *clientFrames {
-		return runClientFramesCommand(flags, os.Stdin, os.Stdout)
+		return runClientFramesCommand(flags, os.Stdin, out)
 	}
 	if hasFlag(flags, "downlink-discovery") {
 		return runDownlinkDiscoveryCommand(args, flags)
@@ -79,13 +86,64 @@ func run(args []string) error {
 	}
 	if *sidMode {
 		d.name = playerService
-		return sidRunCommand(flags, d, wrong, os.Stdin, os.Stdout)
+		return sidRunCommand(flags, d, wrong, os.Stdin, out)
 	}
 	if *multiSID {
 		d.name = playerService
-		return multiSIDRunCommand(flags, d, peer, os.Stdin, os.Stdout)
+		return multiSIDRunCommand(flags, d, peer, os.Stdin, out)
 	}
 	return runLegacyCommand(flags, *raw, *resume, *journey, d, room)
+}
+
+func matchDownlinkFlag(arg string) (string, bool) {
+	for _, name := range []string{"downlink-discovery", "downlink"} {
+		if arg == "--"+name || arg == "-"+name ||
+			strings.HasPrefix(arg, "--"+name+"=") || strings.HasPrefix(arg, "-"+name+"=") {
+			return name, true
+		}
+	}
+	return "", false
+}
+
+func findDownlinkFlag(args []string) (string, bool) {
+	for _, arg := range args {
+		if name, ok := matchDownlinkFlag(arg); ok {
+			return name, true
+		}
+	}
+	return "", false
+}
+
+func writeUsage(out io.Writer, flags *flag.FlagSet) error {
+	var writeErr error
+	writef := func(format string, args ...any) {
+		if writeErr != nil {
+			return
+		}
+		_, writeErr = fmt.Fprintf(out, format, args...)
+	}
+	writef("Usage of janus-room:\n")
+	writef("  janus-room --downlink\n")
+	writef("    \t通过双网关验证 TCP/WS/KCP 公开公告直推下行（仅接受该单一参数）\n")
+	writef("  janus-room --downlink-discovery\n")
+	writef("    \t通过双网关与动态发现验证 TCP/WS/KCP 公开公告直推下行（仅接受该单一参数）\n")
+	flags.VisitAll(func(f *flag.Flag) {
+		if f.Name == "downlink" || f.Name == "downlink-discovery" {
+			return
+		}
+		name, usage := flag.UnquoteUsage(f)
+		if name != "" {
+			writef("  --%s %s\n", f.Name, name)
+		} else {
+			writef("  --%s\n", f.Name)
+		}
+		if f.DefValue != "" && f.DefValue != "false" {
+			writef("    \t%s (default %q)\n", usage, f.DefValue)
+		} else {
+			writef("    \t%s\n", usage)
+		}
+	})
+	return writeErr
 }
 
 func hasFlag(flags *flag.FlagSet, name string) bool {

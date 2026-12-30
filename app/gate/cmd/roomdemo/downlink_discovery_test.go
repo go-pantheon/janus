@@ -4,15 +4,28 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"io"
+	"log/slog"
+	"net"
+	"net/netip"
 	"os"
 	"sync"
 	"testing"
 	"time"
 
 	"github.com/go-pantheon/fabrica-net/xnet"
+	"github.com/go-pantheon/janus/app/gate/internal/client/probe"
+	"github.com/go-pantheon/janus/app/gate/internal/conf"
 	"github.com/go-pantheon/janus/app/gate/internal/intra/net/service"
+	gateserver "github.com/go-pantheon/janus/app/gate/internal/server"
+	pushv1 "github.com/go-pantheon/janus/app/gate/internal/service/push/v1"
 	pkt "github.com/go-pantheon/janus/gen/api/client/packet"
+	pushv1pb "github.com/go-pantheon/janus/gen/api/server/gate/service/push/v1"
 	"github.com/stretchr/testify/require"
+	grpcgo "google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/metadata"
+	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -87,18 +100,79 @@ func TestDownlinkDiscoveryInputAndMarkerValidation(t *testing.T) {
 	require.ErrorContains(t, validateDiscoveryPublicNoticePacket(17, nil, "发现1"), "为空")
 }
 
+func TestValidateEmptyPushReceiptVsWrongScope(t *testing.T) {
+	t.Parallel()
+
+	const addr = "127.0.0.1:41009"
+	emptyMD := metadata.Pairs(pushv1.TrailerQueued, "0", pushv1.TrailerFailed, "0")
+	emptyResp := &pushv1pb.PushResponse{Pushed: false}
+
+	// Valid empty receipt passes both empty-strict and static wrong-scope validators.
+	require.NoError(t, validateEmptyPushReceipt(addr, emptyResp, emptyMD, nil))
+	require.NoError(t, validateWrongScopePushReceipt(addr, emptyResp, emptyMD, nil))
+
+	// Explicit PermissionDenied / InvalidArgument with x-pantheon-rejected=1:
+	// static wrong-scope validator accepts it, but discovery same-color wrong-SID
+	// empty validator MUST reject it.
+	rejectedMD := metadata.Pairs(pushv1.TrailerRejected, "1")
+	for _, code := range []codes.Code{codes.PermissionDenied, codes.InvalidArgument} {
+		callErr := status.Error(code, "rejected")
+		require.NoError(t, validateWrongScopePushReceipt(addr, nil, rejectedMD, callErr))
+
+		err := validateEmptyPushReceipt(addr, nil, rejectedMD, callErr)
+		require.ErrorContains(t, err, "empty")
+		var grpcErr interface{ GRPCStatus() *status.Status }
+		require.ErrorAs(t, err, &grpcErr)
+		require.Equal(t, code, grpcErr.GRPCStatus().Code())
+	}
+
+	// Unrejected gRPC errors fail both validators.
+	for _, tc := range []struct {
+		name string
+		tr   metadata.MD
+		err  error
+	}{
+		{name: "permission_denied_without_rejected_trailer", tr: nil, err: status.Error(codes.PermissionDenied, "denied")},
+		{name: "unavailable", tr: rejectedMD, err: status.Error(codes.Unavailable, "down")},
+	} {
+		require.Error(t, validateEmptyPushReceipt(addr, nil, tc.tr, tc.err), tc.name)
+		require.Error(t, validateWrongScopePushReceipt(addr, nil, tc.tr, tc.err), tc.name)
+	}
+
+	// Non-empty or malformed OK receipts fail both validators.
+	for _, tc := range []struct {
+		name string
+		resp *pushv1pb.PushResponse
+		tr   metadata.MD
+	}{
+		{name: "nil_resp", resp: nil, tr: emptyMD},
+		{name: "pushed_true", resp: &pushv1pb.PushResponse{Pushed: true}, tr: emptyMD},
+		{name: "queued_nonzero", resp: emptyResp, tr: metadata.Pairs(pushv1.TrailerQueued, "1", pushv1.TrailerFailed, "0")},
+		{name: "failed_nonzero", resp: emptyResp, tr: metadata.Pairs(pushv1.TrailerQueued, "0", pushv1.TrailerFailed, "1")},
+		{name: "missing_failed", resp: emptyResp, tr: metadata.Pairs(pushv1.TrailerQueued, "0")},
+		{name: "duplicate_queued", resp: emptyResp, tr: metadata.Pairs(pushv1.TrailerQueued, "0", pushv1.TrailerQueued, "0", pushv1.TrailerFailed, "0")},
+		{name: "ok_with_rejected_trailer", resp: emptyResp, tr: metadata.Pairs(pushv1.TrailerQueued, "0", pushv1.TrailerFailed, "0", pushv1.TrailerRejected, "1")},
+	} {
+		require.ErrorContains(t, validateEmptyPushReceipt(addr, tc.resp, tc.tr, nil), "非预期投递", tc.name)
+		require.ErrorContains(t, validateWrongScopePushReceipt(addr, tc.resp, tc.tr, nil), "非预期投递", tc.name)
+	}
+}
+
 type chanNoticeClient struct {
 	client   *downlinkClient
 	packets  chan xnet.Pack
 	mu       sync.Mutex
 	wake     chan struct{}
 	deadline time.Time
+	failErr  error
+	readDone chan struct{}
 }
 
 func newChanNoticeClient(uid int64) *chanNoticeClient {
 	c := &chanNoticeClient{
-		packets: make(chan xnet.Pack, 16),
-		wake:    make(chan struct{}),
+		packets:  make(chan xnet.Pack, 16),
+		wake:     make(chan struct{}),
+		readDone: make(chan struct{}),
 	}
 	c.client = &downlinkClient{
 		roomClient: &roomClient{
@@ -120,6 +194,14 @@ func (c *chanNoticeClient) SetReadDeadline(t time.Time) error {
 	return nil
 }
 
+func (c *chanNoticeClient) fail(err error) {
+	c.mu.Lock()
+	c.failErr = err
+	close(c.wake)
+	c.wake = make(chan struct{})
+	c.mu.Unlock()
+}
+
 func (c *chanNoticeClient) pushNotice(t *testing.T, text string) {
 	t.Helper()
 	raw, err := proto.Marshal(&pkt.Packet{
@@ -136,7 +218,16 @@ func (c *chanNoticeClient) decode() (xnet.Pack, func(), error) {
 		c.mu.Lock()
 		dl := c.deadline
 		wake := c.wake
+		fErr := c.failErr
 		c.mu.Unlock()
+		if fErr != nil {
+			select {
+			case <-c.readDone:
+			default:
+				close(c.readDone)
+			}
+			return nil, nil, fErr
+		}
 
 		var timer *time.Timer
 		var timerCh <-chan time.Time
@@ -231,6 +322,8 @@ func TestDownlinkDiscoveryOrchestrationInMemory(t *testing.T) {
 		defer cancel()
 		err := runDiscoveryInvokeAndReaders(ctx, topo, invoke, "127.0.0.1:41001", "127.0.0.1:41002", "127.0.0.1:41003", 80*time.Millisecond)
 		require.ErrorContains(t, err, "发现7")
+		require.ErrorIs(t, err, errDiscoveryDrainTimeout)
+		require.NotErrorIs(t, err, context.Canceled)
 	})
 
 	t.Run("wrong_order_cancels_invoke_and_fails", func(t *testing.T) {
@@ -248,6 +341,7 @@ func TestDownlinkDiscoveryOrchestrationInMemory(t *testing.T) {
 		defer cancel()
 		err := runDiscoveryInvokeAndReaders(ctx, topo, invoke, "127.0.0.1:41001", "127.0.0.1:41002", "127.0.0.1:41003", 200*time.Millisecond)
 		require.ErrorContains(t, err, "公告正文不符")
+		require.NotErrorIs(t, err, context.Canceled)
 	})
 
 	t.Run("bad_stdout_and_invoker_error_wake_readers", func(t *testing.T) {
@@ -260,6 +354,7 @@ func TestDownlinkDiscoveryOrchestrationInMemory(t *testing.T) {
 			}, "127.0.0.1:41001", "127.0.0.1:41002", "127.0.0.1:41003", 200*time.Millisecond)
 			cancel()
 			require.ErrorContains(t, err, downlinkDiscoverySentLine)
+			require.NotErrorIs(t, err, context.Canceled)
 		}
 
 		topo, _, _, _, _ := newMockTopo()
@@ -270,6 +365,118 @@ func TestDownlinkDiscoveryOrchestrationInMemory(t *testing.T) {
 			return "", wantErr
 		}, "127.0.0.1:41001", "127.0.0.1:41002", "127.0.0.1:41003", 200*time.Millisecond)
 		require.ErrorIs(t, err, wantErr)
+		require.NotErrorIs(t, err, context.Canceled)
+	})
+
+	t.Run("parent_cancel_after_reader_eof_preserves_both_errors", func(t *testing.T) {
+		t.Parallel()
+		topo, c1, _, _, _ := newMockTopo()
+		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+		defer cancel()
+
+		invoke := func(callCtx context.Context, _ ...string) (string, error) {
+			// Force TCP reader to return EOF first before parent ctx cancels,
+			// deterministically reproducing errgroup first-error masking.
+			c1.fail(io.EOF)
+			<-c1.readDone
+			<-callCtx.Done()
+			cancel()
+			return "", callCtx.Err()
+		}
+
+		err := runDiscoveryInvokeAndReaders(ctx, topo, invoke, "127.0.0.1:41001", "127.0.0.1:41002", "127.0.0.1:41003", 200*time.Millisecond)
+		require.ErrorIs(t, err, io.EOF)
+		require.ErrorIs(t, err, context.Canceled)
+	})
+
+	t.Run("parent_deadline_after_reader_eof_preserves_both_errors", func(t *testing.T) {
+		t.Parallel()
+		topo, c1, _, _, _ := newMockTopo()
+		ctx, cancel := context.WithTimeout(t.Context(), 40*time.Millisecond)
+		defer cancel()
+
+		invoke := func(callCtx context.Context, _ ...string) (string, error) {
+			c1.fail(io.EOF)
+			<-c1.readDone
+			<-ctx.Done()
+			return "", callCtx.Err()
+		}
+
+		err := runDiscoveryInvokeAndReaders(ctx, topo, invoke, "127.0.0.1:41001", "127.0.0.1:41002", "127.0.0.1:41003", 200*time.Millisecond)
+		require.ErrorIs(t, err, io.EOF)
+		require.ErrorIs(t, err, context.DeadlineExceeded)
+	})
+
+	t.Run("invoker_real_error_racing_reader_eof_preserves_both_without_child_cancel", func(t *testing.T) {
+		t.Parallel()
+		topo, c1, _, _, _ := newMockTopo()
+		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+		defer cancel()
+
+		wantErr := errors.New("roma-broadcast exited 1")
+		invoke := func(callCtx context.Context, _ ...string) (string, error) {
+			c1.fail(io.EOF)
+			<-c1.readDone
+			<-callCtx.Done()
+			return "", wantErr
+		}
+
+		err := runDiscoveryInvokeAndReaders(ctx, topo, invoke, "127.0.0.1:41001", "127.0.0.1:41002", "127.0.0.1:41003", 200*time.Millisecond)
+		require.ErrorIs(t, err, io.EOF)
+		require.ErrorIs(t, err, wantErr)
+		require.NotErrorIs(t, err, context.Canceled)
+	})
+
+	t.Run("invoker_bad_stdout_racing_reader_eof_preserves_both_without_child_cancel", func(t *testing.T) {
+		t.Parallel()
+		topo, c1, _, _, _ := newMockTopo()
+		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+		defer cancel()
+
+		invoke := func(callCtx context.Context, _ ...string) (string, error) {
+			c1.fail(io.EOF)
+			<-c1.readDone
+			<-callCtx.Done()
+			return "WRONG\n", nil
+		}
+
+		err := runDiscoveryInvokeAndReaders(ctx, topo, invoke, "127.0.0.1:41001", "127.0.0.1:41002", "127.0.0.1:41003", 200*time.Millisecond)
+		require.ErrorIs(t, err, io.EOF)
+		require.ErrorContains(t, err, downlinkDiscoverySentLine)
+		require.NotErrorIs(t, err, context.Canceled)
+	})
+
+	t.Run("terminal_quiet_parent_cancel_after_eof_preserves_both_errors", func(t *testing.T) {
+		t.Parallel()
+		c1 := newChanNoticeClient(17)
+		cWS := newChanNoticeClient(downlinkWSUID)
+		cKCP := newChanNoticeClient(downlinkKCPUID)
+		c2 := newChanNoticeClient(82)
+		cWC := newChanNoticeClient(101)
+		cWSID := newChanNoticeClient(102)
+		topo := &downlinkTopology{
+			c1:          c1.client,
+			cWS:         cWS.client,
+			cKCP:        cKCP.client,
+			c2:          c2.client,
+			cWrongColor: cWC.client,
+			cWrongSID:   cWSID.client,
+		}
+		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+		defer cancel()
+
+		cancelDone := make(chan struct{})
+		c1.fail(io.EOF)
+		go func() {
+			defer close(cancelDone)
+			<-c1.readDone
+			cancel()
+		}()
+
+		err := verifyDiscoveryTerminalQuiet(ctx, topo, 50*time.Millisecond)
+		<-cancelDone
+		require.ErrorIs(t, err, io.EOF)
+		require.ErrorIs(t, err, context.Canceled)
 	})
 
 	t.Run("finish_emits_no_marker_on_close_error_or_cancel", func(t *testing.T) {
@@ -428,6 +635,7 @@ func TestDownlinkDiscoveryRejectsInvokerErrorAndCancel(t *testing.T) {
 			drainWait:   200 * time.Millisecond,
 		})
 		require.ErrorIs(t, err, wantErr)
+		require.NotErrorIs(t, err, context.Canceled)
 		require.Empty(t, out.String())
 	})
 
@@ -540,4 +748,88 @@ func TestDownlinkDiscoveryCloseErrorEmitsNoSuccessMarker(t *testing.T) {
 	})
 	require.ErrorIs(t, err, wantCloseErr)
 	require.Empty(t, out.String())
+}
+
+//nolint:paralleltest // startDownlinkGatewayForDomain uses process-wide security credentials
+func TestDownlinkDiscoveryWrongSIDRequiresEmptyReceipt(t *testing.T) {
+	creds, err := testCredentials()
+	require.NoError(t, err)
+
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	until := time.Now().Add(10 * time.Second)
+
+	wrongSIDDomain := gatewayDomain{sid: downlinkWrongSID, color: downlinkTargetColor, zone: demoZone}
+	gwWrongSID, err := startDownlinkGatewayForDomain(ctx, until, wrongSIDDomain)
+	require.NoError(t, err)
+	defer func() { require.NoError(t, gwWrongSID.stop()) }()
+
+	ticket, err := creds.issuePositiveTicket(102, wrongSIDDomain.sid, wrongSIDDomain.color)
+	require.NoError(t, err)
+	cWrongSID, closeWrongSID, err := dialDownlinkClient(ctx, gwWrongSID.tcpAddr, 102, wrongSIDDomain.sid, ticket, creds.clientKey, creds.serverKey)
+	require.NoError(t, err)
+	defer closeWrongSID()
+	require.NoError(t, waitBroadcastSession(ctx, gwWrongSID.svc, wrongSIDDomain.color, wrongSIDDomain.sid))
+
+	// Legitimate same-color wrong-SID call MUST succeed with empty (0 queued, 0 failed, pushed=false)
+	// and never deliver any packet to cWrongSID.
+	require.NoError(t, verifyEmptyScopePush(ctx, gwWrongSID.grpcAddr, downlinkTargetColor, downlinkTargetSID, "发现1"))
+	require.NoError(t, cWrongSID.expectNoPacket(ctx, 100*time.Millisecond))
+
+	// Counterexample 1: InvalidArgument + x-pantheon-rejected=1 is accepted by static verifyWrongScopePush
+	// but MUST be rejected by verifyEmptyScopePush.
+	require.NoError(t, verifyWrongScopePush(ctx, gwWrongSID.grpcAddr, "BAD_COLOR", downlinkTargetSID, "发现1"))
+	invalidErr := verifyEmptyScopePush(ctx, gwWrongSID.grpcAddr, "BAD_COLOR", downlinkTargetSID, "发现1")
+	require.ErrorContains(t, invalidErr, "empty")
+	var invalidGRPC interface{ GRPCStatus() *status.Status }
+	require.ErrorAs(t, invalidErr, &invalidGRPC)
+	require.Equal(t, codes.InvalidArgument, invalidGRPC.GRPCStatus().Code())
+
+	// Counterexample 2: PermissionDenied + x-pantheon-rejected=1 (non-allowlisted caller)
+	// is accepted by static verifyWrongScopePush but MUST be rejected by verifyEmptyScopePush.
+	deniedGate, deniedWithdraw := probe.NewLoopbackGate("", "downlink", until)
+	defer deniedWithdraw()
+	deniedLis, err := (&net.ListenConfig{}).Listen(ctx, "tcp4", "127.0.0.1:0")
+	require.NoError(t, err)
+	deniedAddr := deniedLis.Addr().String()
+	deniedPS, err := pushv1.NewPushServiceWithCallers(
+		slog.New(slog.DiscardHandler),
+		gwWrongSID.svc,
+		deniedGate,
+		[]netip.Addr{netip.AddrFrom4([4]byte{192, 0, 2, 1})},
+	)
+	require.NoError(t, err)
+	deniedSrv := gateserver.NewGRPCServer(
+		&conf.Server{Grpc: &conf.Server_GRPC{Network: "tcp4", Addr: deniedAddr}},
+		slog.New(slog.DiscardHandler),
+		deniedPS,
+		deniedGate,
+	)
+	serveErr := make(chan error, 1)
+	go func() {
+		sErr := deniedSrv.Serve(deniedLis)
+		if sErr != nil && !errors.Is(sErr, grpcgo.ErrServerStopped) && !errors.Is(sErr, net.ErrClosed) {
+			serveErr <- sErr
+			return
+		}
+		serveErr <- nil
+	}()
+	defer func() {
+		stopCtx, stopCancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer stopCancel()
+		require.NoError(t, deniedSrv.Stop(stopCtx))
+		require.NoError(t, <-serveErr)
+	}()
+
+	require.NoError(t, verifyWrongScopePush(ctx, deniedAddr, downlinkTargetColor, downlinkTargetSID, "发现1"))
+	deniedErr := verifyEmptyScopePush(ctx, deniedAddr, downlinkTargetColor, downlinkTargetSID, "发现1")
+	require.ErrorContains(t, deniedErr, "empty")
+	var deniedGRPC interface{ GRPCStatus() *status.Status }
+	require.ErrorAs(t, deniedErr, &deniedGRPC)
+	require.Equal(t, codes.PermissionDenied, deniedGRPC.GRPCStatus().Code())
+	require.NoError(t, cWrongSID.expectNoPacket(ctx, 100*time.Millisecond))
+
+	// Counterexample 3: matching delivery (queued=1) MUST be rejected by verifyEmptyScopePush.
+	require.ErrorContains(t, verifyEmptyScopePush(ctx, gwWrongSID.grpcAddr, wrongSIDDomain.color, wrongSIDDomain.sid, "二服公告"), "非预期投递")
+	require.NoError(t, cWrongSID.readNotice(ctx, "二服公告"))
 }
