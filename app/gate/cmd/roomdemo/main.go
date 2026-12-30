@@ -174,14 +174,7 @@ func runDownlinkCommand(flags *flag.FlagSet) error {
 	defer stop()
 	ctx, cancel := context.WithTimeout(ctx, 18*time.Second)
 	defer cancel()
-	if err := runDownlink(ctx); err != nil {
-		return err
-	}
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	_, err := fmt.Println("DOWNLINK_OK")
-	return err
+	return runDownlink(ctx)
 }
 
 func runGuildCommand(flags *flag.FlagSet, phase string, d staticService) error {

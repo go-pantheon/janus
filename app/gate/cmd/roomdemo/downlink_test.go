@@ -165,7 +165,7 @@ func TestDownlinkDualGatewayEndToEnd(t *testing.T) {
 	require.Equal(t, "--downlink", calls[0][0])
 	require.Equal(t, "--downlink-partial", calls[1][0])
 	require.Equal(t, "--downlink-slow", calls[2][0])
-	require.Equal(t, []string{downlinkSlowOKLine, downlinkTransportOKLine}, standaloneLines(out.String()))
+	require.Equal(t, []string{downlinkSlowOKLine, downlinkTransportOKLine, downlinkOKLine}, standaloneLines(out.String()))
 }
 
 //nolint:paralleltest // startDownlinkGateway uses process-wide security credentials
@@ -235,6 +235,7 @@ func TestDownlinkSlowRejectsMissingMarker(t *testing.T) {
 	require.ErrorContains(t, err, downlinkSlowPartialLine)
 	require.False(t, hasStandaloneLine(out.String(), downlinkSlowOKLine))
 	require.False(t, hasStandaloneLine(out.String(), downlinkTransportOKLine))
+	require.False(t, hasStandaloneLine(out.String(), downlinkOKLine))
 }
 
 //nolint:paralleltest // runDownlinkToWithCloser mutates process-wide profile endpoint
@@ -640,4 +641,81 @@ func TestDownlinkTopologyDrainTimeoutContinuesCleanup(t *testing.T) {
 	require.ErrorContains(t, closeErr, "当前 1")
 	require.ErrorContains(t, closeErr, "释放客户端底层传输(uid=202)失败")
 	require.Equal(t, []string{"cKCP.stream", "gw1.stop", "cKCP.finalize", "cancelClients"}, order)
+}
+
+type funcWriter struct {
+	write func([]byte) (int, error)
+}
+
+func (w funcWriter) Write(p []byte) (int, error) {
+	return w.write(p)
+}
+
+func TestWriteDownlinkSuccessMarkersCancellationAndErrors(t *testing.T) {
+	t.Parallel()
+
+	wantPayload := downlinkSlowOKLine + "\n" + downlinkTransportOKLine + "\n" + downlinkOKLine + "\n"
+
+	t.Run("writes_all_three_markers_in_single_write", func(t *testing.T) {
+		t.Parallel()
+		var buf bytes.Buffer
+		var writes int
+		w := funcWriter{write: func(p []byte) (int, error) {
+			writes++
+			return buf.Write(p)
+		}}
+		require.NoError(t, writeDownlinkSuccessMarkers(t.Context(), w))
+		require.Equal(t, 1, writes)
+		require.Equal(t, wantPayload, buf.String())
+	})
+
+	t.Run("canceled_before_write_emits_nothing", func(t *testing.T) {
+		t.Parallel()
+		ctx, cancel := context.WithCancel(t.Context())
+		cancel()
+		var buf bytes.Buffer
+		var writes int
+		w := funcWriter{write: func(p []byte) (int, error) {
+			writes++
+			return buf.Write(p)
+		}}
+		err := writeDownlinkSuccessMarkers(ctx, w)
+		require.ErrorIs(t, err, context.Canceled)
+		require.Zero(t, writes)
+		require.Empty(t, buf.String())
+	})
+
+	t.Run("canceled_during_write_still_succeeds_after_full_write", func(t *testing.T) {
+		t.Parallel()
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		var buf bytes.Buffer
+		var writes int
+		w := funcWriter{write: func(p []byte) (int, error) {
+			writes++
+			n, err := buf.Write(p)
+			cancel()
+			return n, err
+		}}
+		require.NoError(t, writeDownlinkSuccessMarkers(ctx, w))
+		require.ErrorIs(t, ctx.Err(), context.Canceled)
+		require.Equal(t, 1, writes)
+		require.Equal(t, wantPayload, buf.String())
+	})
+
+	t.Run("short_write_and_physical_write_errors_reported", func(t *testing.T) {
+		t.Parallel()
+		shortWriter := funcWriter{write: func(p []byte) (int, error) {
+			return len(p) - 1, nil
+		}}
+		require.ErrorIs(t, writeDownlinkSuccessMarkers(t.Context(), shortWriter), io.ErrShortWrite)
+
+		wantErr := errors.New("broken stdout pipe")
+		failWriter := funcWriter{write: func(p []byte) (int, error) {
+			return 5, wantErr
+		}}
+		require.ErrorIs(t, writeDownlinkSuccessMarkers(t.Context(), failWriter), wantErr)
+
+		require.Error(t, writeDownlinkSuccessMarkers(t.Context(), nil))
+	})
 }

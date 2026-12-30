@@ -57,6 +57,7 @@ const (
 	downlinkSlowPartialLine = "DOWNLINK_SLOW_PARTIAL"
 	downlinkSlowOKLine      = "DOWNLINK_SLOW_OK"
 	downlinkTransportOKLine = "DOWNLINK_TRANSPORT_OK"
+	downlinkOKLine          = "DOWNLINK_OK"
 	downlinkTargetColor     = demoColor
 	downlinkTargetSID       = demoSID
 	downlinkWrongColor      = "green"
@@ -924,18 +925,25 @@ func runDownlinkToWithCloser(
 	if closeErr != nil {
 		return fmt.Errorf("下行演示收尾清理失败: %w", closeErr)
 	}
-	if err := ctx.Err(); err != nil {
-		return fmt.Errorf("下行演示收尾前上下文已结束: %w", err)
-	}
-	return writeDownlinkSuccessMarkers(out)
+	return writeDownlinkSuccessMarkers(ctx, out)
 }
 
-func writeDownlinkSuccessMarkers(out io.Writer) error {
-	if _, err := fmt.Fprintln(out, downlinkSlowOKLine); err != nil {
-		return err
+func writeDownlinkSuccessMarkers(ctx context.Context, out io.Writer) error {
+	if err := ctx.Err(); err != nil {
+		return fmt.Errorf("下行演示输出成功标记前上下文已结束: %w", err)
 	}
-	_, err := fmt.Fprintln(out, downlinkTransportOKLine)
-	return err
+	if out == nil {
+		return errors.New("下行演示输出目标为空")
+	}
+	payload := downlinkSlowOKLine + "\n" + downlinkTransportOKLine + "\n" + downlinkOKLine + "\n"
+	n, err := io.WriteString(out, payload)
+	if err != nil {
+		return fmt.Errorf("输出下行成功标记失败: %w", err)
+	}
+	if n != len(payload) {
+		return fmt.Errorf("输出下行成功标记短写: %w (%d/%d)", io.ErrShortWrite, n, len(payload))
+	}
+	return nil
 }
 
 func executeDownlinkSteps(ctx context.Context, topo *downlinkTopology, creds *credentials, invoke downlinkInvoker) error {
