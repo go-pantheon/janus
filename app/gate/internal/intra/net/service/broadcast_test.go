@@ -1074,4 +1074,185 @@ func TestBroadcastPostSnapshotTotalDeadlineAndEmptyContrast(t *testing.T) {
 		require.Equal(t, 0, q)
 		require.Equal(t, 0, f)
 	})
+
+	t.Run("F3 empty snapshot drained during broadcastMu wait returns ErrClosed before deadline", func(t *testing.T) {
+		t.Parallel()
+		g := newReadyGate(t)
+		svc := NewGatewayService(slog.New(slog.DiscardHandler), &conf.Label{}, nil, nil, nil, g)
+
+		svc.broadcastMu.Lock()
+		var unlockOnce sync.Once
+		unlock := func() { unlockOnce.Do(svc.broadcastMu.Unlock) }
+		t.Cleanup(unlock)
+
+		type res struct {
+			q, f int
+			err  error
+		}
+		ch := make(chan res, 1)
+		go func() {
+			q, f, bErr := svc.BroadcastPublicNotice(t.Context(), "blue", 1, pack)
+			ch <- res{q: q, f: f, err: bErr}
+		}()
+
+		require.Eventually(t, func() bool {
+			return svc.broadcastBatches.Load() == 1
+		}, time.Second, time.Millisecond)
+
+		_, err = g.Drain(g.ID())
+		require.NoError(t, err)
+		unlock()
+
+		var got res
+		select {
+		case got = <-ch:
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for empty drained broadcast")
+		}
+		require.ErrorIs(t, got.err, admission.ErrClosed)
+		require.Equal(t, 0, got.q)
+		require.Equal(t, 0, got.f)
+	})
+}
+
+func waitPrincipalSlotWaiting(t *testing.T, svc *Service, color string, uid int64) {
+	t.Helper()
+	require.Eventually(t, func() bool {
+		svc.principals.mu.Lock()
+		defer svc.principals.mu.Unlock()
+		slot := svc.principals.slots[principalKey{color: color, uid: uid}]
+		return slot != nil && slot.refs >= 2
+	}, 2*time.Second, time.Millisecond)
+}
+
+func lockPrincipalCleanup(t *testing.T, svc *Service, color string, uid int64) func() {
+	t.Helper()
+	unlock, err := svc.acquirePrincipal(t.Context(), color, uid)
+	require.NoError(t, err)
+	var once sync.Once
+	rel := func() { once.Do(unlock) }
+	t.Cleanup(rel)
+	return rel
+}
+
+func runF3NineTargetBroadcast(
+	t *testing.T,
+	pack xnet.Pack,
+	target1PushErr error,
+	holdTarget1Lock bool,
+	triggerDrain bool,
+	releaseLastLock bool,
+) (q, f int, pushCalls int32, err error) {
+	t.Helper()
+	g := newReadyGate(t)
+	svc := NewGatewayService(slog.New(slog.DiscardHandler), &conf.Label{}, nil, nil, nil, g)
+	svc.broadcastTimeout = 45 * time.Millisecond
+	svc.broadcastOrder = sortTargetsByUID
+
+	var (
+		calls atomic.Int32
+		w9    *fakeBroadcastWorker
+	)
+	for uid := int64(1); uid <= 9; uid++ {
+		targetUID := uid
+		w := connectBroadcastWorker(t, svc, uint64(uid), uid, "blue", 1, func(_ context.Context, _ xnet.Pack, _ xnet.WriteGuard) error {
+			calls.Add(1)
+			if targetUID == 1 && target1PushErr != nil {
+				return target1PushErr
+			}
+			return nil
+		})
+		if uid == 9 {
+			w9 = w
+		}
+	}
+
+	startUID := int64(2)
+	if holdTarget1Lock {
+		startUID = 1
+	}
+	var unlock9 func()
+	for uid := startUID; uid <= 9; uid++ {
+		rel := lockPrincipalCleanup(t, svc, "blue", uid)
+		if uid == 9 {
+			unlock9 = rel
+		}
+	}
+
+	type res struct {
+		q, f int
+		err  error
+	}
+	ch := make(chan res, 1)
+	go func() {
+		bq, bf, bErr := svc.BroadcastPublicNotice(t.Context(), "blue", 1, pack)
+		ch <- res{q: bq, f: bf, err: bErr}
+	}()
+
+	waitPrincipalSlotWaiting(t, svc, "blue", 9)
+	if triggerDrain {
+		_, drainErr := g.Drain(g.ID())
+		require.NoError(t, drainErr)
+	}
+	svc.UnregisterBroadcastWorker(w9)
+	if releaseLastLock {
+		unlock9()
+	}
+
+	select {
+	case got := <-ch:
+		return got.q, got.f, calls.Load(), got.err
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for F3 nine-target broadcast")
+		return 0, 0, 0, nil
+	}
+}
+
+func TestBroadcastZeroAttemptDrainWithLastTargetUnregistered(t *testing.T) {
+	t.Parallel()
+
+	pack, err := EncodePublicNoticePacket(PublicNoticeMod, PublicNoticeSeq, 0, 0, []byte("F3零尝试排空"))
+	require.NoError(t, err)
+
+	// F3 counterexample: 9 ordered targets (8 workers + 1 in round 2), all 9 locks held.
+	// First 8 time out on lock wait; while target 9 waits on its lock, Drain fires and
+	// target 9 is unregistered. Both immediate unlock and hold-until-timeout must return ErrClosed.
+	t.Run("F3 9 targets drain and unregister last release immediately", func(t *testing.T) {
+		t.Parallel()
+		q, f, calls, bErr := runF3NineTargetBroadcast(t, pack, nil, true, true, true)
+		require.ErrorIs(t, bErr, admission.ErrClosed)
+		require.Equal(t, 0, q)
+		require.Equal(t, 0, f)
+		require.Zero(t, calls)
+	})
+
+	t.Run("F3 9 targets drain and unregister last hold until timeout", func(t *testing.T) {
+		t.Parallel()
+		q, f, calls, bErr := runF3NineTargetBroadcast(t, pack, nil, true, true, false)
+		require.ErrorIs(t, bErr, admission.ErrClosed)
+		require.Equal(t, 0, q)
+		require.Equal(t, 0, f)
+		require.Zero(t, calls)
+	})
+
+	// Contrast: same 9 targets without Drain; target 9 unregistered while waiting on lock -> failed=8 (target 9 skipped).
+	t.Run("F3 contrast without Drain unregistering 9th target reports failed 8", func(t *testing.T) {
+		t.Parallel()
+		q, f, calls, bErr := runF3NineTargetBroadcast(t, pack, nil, true, false, true)
+		require.NoError(t, bErr)
+		require.Equal(t, 0, q)
+		require.Equal(t, 8, f)
+		require.Zero(t, calls)
+	})
+
+	// Contrast: after target 1 attempted PushGuarded (even returning failed), Drain + unregister target 9
+	// preserves exact post-attempt receipt and does not count unregistered target 9 as failed.
+	t.Run("F3 contrast after attempted PushGuarded Drain and unregister preserves exact counts", func(t *testing.T) {
+		t.Parallel()
+		q, f, calls, bErr := runF3NineTargetBroadcast(t, pack, errors.New("send queue full"), false, true, true)
+		require.NoError(t, bErr)
+		require.Equal(t, 0, q)
+		require.Equal(t, 8, f, "targets 1..8 failed; unregistered target 9 skipped")
+		require.Equal(t, int32(1), calls)
+	})
 }

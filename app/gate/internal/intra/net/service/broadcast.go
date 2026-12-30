@@ -378,6 +378,9 @@ func (s *Service) broadcastPublicNoticeWithMaxTotal(
 	if err := checkBroadcastTotalDeadline(totalCtx, callDeadline, afterSnapshot); err != nil {
 		return 0, 0, err
 	}
+	if g := s.routes.Admission; g != nil && !g.Ready() {
+		return 0, 0, admission.ErrClosed
+	}
 	if len(targets) == 0 {
 		return 0, 0, nil
 	}
@@ -407,7 +410,7 @@ func (s *Service) broadcastPublicNoticeWithMaxTotal(
 	q := int(state.queued.Load())
 	f := int(state.failed.Load())
 	dl := int(state.drainedLive.Load())
-	if state.attempted.Load() == 0 && (dl > 0 || state.sawDrain.Load()) {
+	if state.attempted.Load() == 0 && (dl > 0 || state.sawDrain.Load() || (s.routes.Admission != nil && !s.routes.Admission.Ready())) {
 		return 0, 0, admission.ErrClosed
 	}
 	return q, f + dl, nil
