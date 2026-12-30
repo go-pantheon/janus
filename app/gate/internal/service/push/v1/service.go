@@ -176,11 +176,20 @@ func (s *PushService) Push(ctx context.Context, req *servicev1.PushRequest) (*se
 		return nil, status.FromContextError(err).Err()
 	}
 	if s.gate != nil && !s.gate.Ready() {
+		if err := ctx.Err(); err != nil {
+			return nil, status.FromContextError(err).Err()
+		}
 		return nil, status.Error(codes.Unavailable, "gateway unavailable")
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, status.FromContextError(err).Err()
 	}
 
 	queued, failed, err := s.svc.BroadcastPublicNotice(ctx, color, sid, raw)
 	if err != nil {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return nil, status.FromContextError(ctxErr).Err()
+		}
 		if errors.Is(err, admission.ErrClosed) {
 			return nil, status.Error(codes.Unavailable, "gateway unavailable")
 		}

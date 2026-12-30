@@ -6,6 +6,7 @@ import (
 	"log/slog"
 	"net"
 	"net/netip"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -19,6 +20,7 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/metadata"
+	"google.golang.org/grpc/peer"
 	"google.golang.org/grpc/status"
 )
 
@@ -157,4 +159,230 @@ func TestPushServiceResultTrailers(t *testing.T) {
 		require.Empty(t, tr.Get(TrailerFailed), tc.name)
 	}
 	require.Zero(t, invalidCalls.Load())
+}
+
+type captureTrailerStream struct {
+	mu      sync.Mutex
+	trailer metadata.MD
+}
+
+func (s *captureTrailerStream) Method() string               { return "/gate.service.push.v1.PushService/Push" }
+func (s *captureTrailerStream) SetHeader(metadata.MD) error  { return nil }
+func (s *captureTrailerStream) SendHeader(metadata.MD) error { return nil }
+func (s *captureTrailerStream) SetTrailer(md metadata.MD) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.trailer = metadata.Join(s.trailer, md)
+	return nil
+}
+
+func (s *captureTrailerStream) snapshot() metadata.MD {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.trailer.Copy()
+}
+
+func newReadyTestGate(t *testing.T) *admission.Gate {
+	t.Helper()
+	g := admission.New()
+	until := time.Now().Add(time.Minute)
+	for _, check := range []admission.Check{
+		admission.Registration, admission.Player, admission.Room, admission.Publication,
+	} {
+		g.ReportUntil(check, until, nil)
+	}
+	return g
+}
+
+func holdPushGateLock(t *testing.T, g *admission.Gate, until time.Time) func() {
+	t.Helper()
+	locked := make(chan struct{})
+	releaseCh := make(chan struct{})
+	done := make(chan struct{})
+	var once sync.Once
+	release := func() {
+		once.Do(func() {
+			close(releaseCh)
+			<-done
+		})
+	}
+	t.Cleanup(release)
+	go func() {
+		defer close(done)
+		g.ReportUntil(admission.Publication, until, func() {
+			close(locked)
+			<-releaseCh
+		})
+	}()
+	select {
+	case <-locked:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting to hold push gate lock")
+	}
+	return release
+}
+
+func newIncomingPushCtx(parent context.Context, stream *captureTrailerStream) context.Context {
+	ctx := peer.NewContext(parent, &peer.Peer{Addr: &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 41001}})
+	ctx = metadata.NewIncomingContext(ctx, metadata.Pairs(
+		MetadataColor, "blue",
+		MetadataSID, "1",
+	))
+	return grpc.NewContextWithServerTransportStream(ctx, stream)
+}
+
+func TestPushServiceUpstreamContextAndGateReadyBoundary(t *testing.T) {
+	t.Parallel()
+
+	req := &pushv1.PushRequest{
+		Body: &pushv1.PushBody{
+			Mod:  service.PublicNoticeMod,
+			Seq:  service.PublicNoticeSeq,
+			Data: []byte("边界校验"),
+		},
+	}
+
+	t.Run("pre-call Ready block cancel overlaps Drain returns Canceled without trailer", func(t *testing.T) {
+		t.Parallel()
+		g := newReadyTestGate(t)
+		_, drainErr := g.Drain(g.ID())
+		require.NoError(t, drainErr)
+		releaseGate := holdPushGateLock(t, g, time.Now().Add(time.Minute))
+
+		var broadcastCalls atomic.Int32
+		ps, err := newPushServiceWithBroadcaster(
+			slog.New(slog.DiscardHandler),
+			stubBroadcaster{fn: func(_ context.Context, _ string, _ int64, _ xnet.Pack) (int, int, error) {
+				broadcastCalls.Add(1)
+				return 1, 0, nil
+			}},
+			g,
+			[]netip.Addr{netip.MustParseAddr("127.0.0.1")},
+		)
+		require.NoError(t, err)
+
+		stream := &captureTrailerStream{}
+		ctx, cancel := context.WithCancel(newIncomingPushCtx(t.Context(), stream))
+		started := make(chan struct{})
+		errCh := make(chan error, 1)
+		go func() {
+			close(started)
+			_, callErr := ps.Push(ctx, req)
+			errCh <- callErr
+		}()
+		<-started
+		cancel()
+		releaseGate()
+
+		select {
+		case callErr := <-errCh:
+			require.Equal(t, codes.Canceled, status.Code(callErr))
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for Push after cancel")
+		}
+		require.Zero(t, broadcastCalls.Load())
+		require.Empty(t, stream.snapshot())
+	})
+
+	t.Run("pre-call Ready block expires while ready returns DeadlineExceeded without calling broadcast", func(t *testing.T) {
+		t.Parallel()
+		g := newReadyTestGate(t)
+		releaseGate := holdPushGateLock(t, g, time.Now().Add(time.Minute))
+
+		var broadcastCalls atomic.Int32
+		ps, err := newPushServiceWithBroadcaster(
+			slog.New(slog.DiscardHandler),
+			stubBroadcaster{fn: func(_ context.Context, _ string, _ int64, _ xnet.Pack) (int, int, error) {
+				broadcastCalls.Add(1)
+				return 1, 0, nil
+			}},
+			g,
+			[]netip.Addr{netip.MustParseAddr("127.0.0.1")},
+		)
+		require.NoError(t, err)
+
+		stream := &captureTrailerStream{}
+		ctx, cancel := context.WithTimeout(newIncomingPushCtx(t.Context(), stream), 40*time.Millisecond)
+		defer cancel()
+		started := make(chan struct{})
+		errCh := make(chan error, 1)
+		go func() {
+			close(started)
+			_, callErr := ps.Push(ctx, req)
+			errCh <- callErr
+		}()
+		<-started
+		select {
+		case <-ctx.Done():
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for upstream deadline")
+		}
+		releaseGate()
+
+		select {
+		case callErr := <-errCh:
+			require.Equal(t, codes.DeadlineExceeded, status.Code(callErr))
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for Push after deadline")
+		}
+		require.Zero(t, broadcastCalls.Load())
+		require.Empty(t, stream.snapshot())
+	})
+
+	t.Run("pre-call Ready false within deadline returns Unavailable contrast", func(t *testing.T) {
+		t.Parallel()
+		g := newReadyTestGate(t)
+		_, drainErr := g.Drain(g.ID())
+		require.NoError(t, drainErr)
+
+		var broadcastCalls atomic.Int32
+		ps, err := newPushServiceWithBroadcaster(
+			slog.New(slog.DiscardHandler),
+			stubBroadcaster{fn: func(_ context.Context, _ string, _ int64, _ xnet.Pack) (int, int, error) {
+				broadcastCalls.Add(1)
+				return 1, 0, nil
+			}},
+			g,
+			[]netip.Addr{netip.MustParseAddr("127.0.0.1")},
+		)
+		require.NoError(t, err)
+
+		stream := &captureTrailerStream{}
+		resp, callErr := ps.Push(newIncomingPushCtx(t.Context(), stream), req)
+		require.Equal(t, codes.Unavailable, status.Code(callErr))
+		require.Nil(t, resp)
+		require.Zero(t, broadcastCalls.Load())
+		require.Empty(t, stream.snapshot())
+	})
+
+	t.Run("upstream cancel beats business error mapping and prevents trailers", func(t *testing.T) {
+		t.Parallel()
+		for _, tc := range []struct {
+			name string
+			q, f int
+			err  error
+		}{
+			{name: "ErrClosed", err: admission.ErrClosed},
+			{name: "OK receipt", q: 1, f: 0, err: nil},
+		} {
+			g := newReadyTestGate(t)
+			stream := &captureTrailerStream{}
+			ctx, cancel := context.WithCancel(newIncomingPushCtx(t.Context(), stream))
+			ps, err := newPushServiceWithBroadcaster(
+				slog.New(slog.DiscardHandler),
+				stubBroadcaster{fn: func(_ context.Context, _ string, _ int64, _ xnet.Pack) (int, int, error) {
+					cancel()
+					return tc.q, tc.f, tc.err
+				}},
+				g,
+				[]netip.Addr{netip.MustParseAddr("127.0.0.1")},
+			)
+			require.NoError(t, err)
+
+			resp, callErr := ps.Push(ctx, req)
+			require.Equal(t, codes.Canceled, status.Code(callErr), tc.name)
+			require.Nil(t, resp, tc.name)
+			require.Empty(t, stream.snapshot(), tc.name)
+		}
+	})
 }

@@ -1125,6 +1125,62 @@ func waitPrincipalSlotWaiting(t *testing.T, svc *Service, color string, uid int6
 	}, 2*time.Second, time.Millisecond)
 }
 
+func waitF3RoundOneFailedAndNinthWaiting(t *testing.T, svc *Service, color string, round1Failed, round1Drained *atomic.Int32) {
+	t.Helper()
+	require.Eventually(t, func() bool {
+		if round1Failed.Load() != 8 || round1Drained.Load() != 0 {
+			return false
+		}
+		svc.principals.mu.Lock()
+		defer svc.principals.mu.Unlock()
+		for uid := int64(1); uid <= 8; uid++ {
+			slot := svc.principals.slots[principalKey{color: color, uid: uid}]
+			if slot == nil || slot.refs != 1 {
+				return false
+			}
+		}
+		slot9 := svc.principals.slots[principalKey{color: color, uid: 9}]
+		return slot9 != nil && slot9.refs >= 2
+	}, 2*time.Second, time.Millisecond)
+}
+
+func waitPrincipalSlotCleared(t *testing.T, svc *Service, color string, uid int64) {
+	t.Helper()
+	require.Eventually(t, func() bool {
+		svc.principals.mu.Lock()
+		defer svc.principals.mu.Unlock()
+		return svc.principals.slots[principalKey{color: color, uid: uid}] == nil
+	}, 2*time.Second, time.Millisecond)
+}
+
+func holdGateLock(t *testing.T, g *admission.Gate, until time.Time) func() {
+	t.Helper()
+	locked := make(chan struct{})
+	releaseCh := make(chan struct{})
+	done := make(chan struct{})
+	var once sync.Once
+	release := func() {
+		once.Do(func() {
+			close(releaseCh)
+			<-done
+		})
+	}
+	t.Cleanup(release)
+	go func() {
+		defer close(done)
+		g.ReportUntil(admission.Publication, until, func() {
+			close(locked)
+			<-releaseCh
+		})
+	}()
+	select {
+	case <-locked:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting to hold admission gate lock")
+	}
+	return release
+}
+
 func lockPrincipalCleanup(t *testing.T, svc *Service, color string, uid int64) func() {
 	t.Helper()
 	unlock, err := svc.acquirePrincipal(t.Context(), color, uid)
@@ -1146,12 +1202,14 @@ func runF3NineTargetBroadcast(
 	t.Helper()
 	g := newReadyGate(t)
 	svc := NewGatewayService(slog.New(slog.DiscardHandler), &conf.Label{}, nil, nil, nil, g)
-	svc.broadcastTimeout = 45 * time.Millisecond
+	svc.broadcastTimeout = 80 * time.Millisecond
 	svc.broadcastOrder = sortTargetsByUID
 
 	var (
-		calls atomic.Int32
-		w9    *fakeBroadcastWorker
+		calls         atomic.Int32
+		round1Failed  atomic.Int32
+		round1Drained atomic.Int32
+		w9            *fakeBroadcastWorker
 	)
 	for uid := int64(1); uid <= 9; uid++ {
 		targetUID := uid
@@ -1185,11 +1243,34 @@ func runF3NineTargetBroadcast(
 	}
 	ch := make(chan res, 1)
 	go func() {
-		bq, bf, bErr := svc.BroadcastPublicNotice(t.Context(), "blue", 1, pack)
+		bq, bf, bErr := svc.broadcastPublicNoticeWithOptions(
+			t.Context(),
+			"blue",
+			1,
+			pack,
+			maxBroadcastTotalTimeout,
+			func(uid int64, outcome enqueueOutcome) {
+				if uid >= 1 && uid <= 8 {
+					switch outcome {
+					case enqueueFailed:
+						round1Failed.Add(1)
+					case enqueueDrained:
+						round1Drained.Add(1)
+					}
+				}
+			},
+		)
 		ch <- res{q: bq, f: bf, err: bErr}
 	}()
 
-	waitPrincipalSlotWaiting(t, svc, "blue", 9)
+	if holdTarget1Lock {
+		waitF3RoundOneFailedAndNinthWaiting(t, svc, "blue", &round1Failed, &round1Drained)
+		require.Equal(t, int32(8), round1Failed.Load())
+		require.Zero(t, round1Drained.Load())
+	} else {
+		require.Eventually(t, func() bool { return calls.Load() == 1 }, 2*time.Second, time.Millisecond)
+		waitPrincipalSlotWaiting(t, svc, "blue", 9)
+	}
 	if triggerDrain {
 		_, drainErr := g.Drain(g.ID())
 		require.NoError(t, drainErr)
@@ -1254,5 +1335,301 @@ func TestBroadcastZeroAttemptDrainWithLastTargetUnregistered(t *testing.T) {
 		require.Equal(t, 0, q)
 		require.Equal(t, 8, f, "targets 1..8 failed; unregistered target 9 skipped")
 		require.Equal(t, int32(1), calls)
+	})
+}
+
+type broadcastCallResult struct {
+	q, f int
+	err  error
+}
+
+func waitBroadcastResult(t *testing.T, ch <-chan broadcastCallResult) broadcastCallResult {
+	t.Helper()
+	select {
+	case got := <-ch:
+		return got
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for broadcast result")
+		return broadcastCallResult{}
+	}
+}
+
+func waitDeadlineElapsed(t *testing.T, d time.Duration) {
+	t.Helper()
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-timer.C:
+	case <-t.Context().Done():
+		t.Fatal("test context canceled while waiting for deadline")
+	}
+}
+
+func runPostSnapshotGateReadyBlock(
+	t *testing.T,
+	pack xnet.Pack,
+	maxTotal time.Duration,
+	drain, cancelParent, expireInternal bool,
+) (broadcastCallResult, context.Context) {
+	t.Helper()
+	g := newReadyGate(t)
+	svc := NewGatewayService(slog.New(slog.DiscardHandler), &conf.Label{}, nil, nil, nil, g)
+
+	svc.broadcastMu.Lock()
+	var unlockMuOnce sync.Once
+	unlockMu := func() { unlockMuOnce.Do(svc.broadcastMu.Unlock) }
+	t.Cleanup(unlockMu)
+
+	rpcCtx, cancelRPC := context.WithTimeout(t.Context(), 7*time.Second)
+	t.Cleanup(cancelRPC)
+
+	ch := make(chan broadcastCallResult, 1)
+	go func() {
+		q, f, bErr := svc.broadcastPublicNoticeWithMaxTotal(rpcCtx, "blue", 1, pack, maxTotal)
+		ch <- broadcastCallResult{q: q, f: f, err: bErr}
+	}()
+
+	require.Eventually(t, func() bool {
+		return svc.broadcastBatches.Load() == 1
+	}, time.Second, time.Millisecond)
+
+	if drain {
+		_, drainErr := g.Drain(g.ID())
+		require.NoError(t, drainErr)
+	}
+	releaseGate := holdGateLock(t, g, time.Now().Add(time.Minute))
+	unlockMu()
+
+	if cancelParent {
+		cancelRPC()
+	}
+	if expireInternal {
+		waitDeadlineElapsed(t, maxTotal+30*time.Millisecond)
+	}
+	releaseGate()
+	return waitBroadcastResult(t, ch), rpcCtx
+}
+
+func runZeroAttemptSummaryGateReadyBlock(
+	t *testing.T,
+	pack xnet.Pack,
+	maxTotal time.Duration,
+	drain, cancelParent, expireInternal bool,
+) (broadcastCallResult, context.Context) {
+	t.Helper()
+	g := newReadyGate(t)
+	svc := NewGatewayService(slog.New(slog.DiscardHandler), &conf.Label{}, nil, nil, nil, g)
+	svc.broadcastTimeout = 40 * time.Millisecond
+	svc.broadcastOrder = sortTargetsByUID
+
+	var (
+		round1Failed  atomic.Int32
+		round1Drained atomic.Int32
+		w9            *fakeBroadcastWorker
+	)
+	for uid := int64(1); uid <= 9; uid++ {
+		w := connectBroadcastWorker(t, svc, uint64(uid), uid, "blue", 1, func(_ context.Context, _ xnet.Pack, _ xnet.WriteGuard) error {
+			return nil
+		})
+		if uid == 9 {
+			w9 = w
+		}
+	}
+	var unlock9 func()
+	for uid := int64(1); uid <= 9; uid++ {
+		rel := lockPrincipalCleanup(t, svc, "blue", uid)
+		if uid == 9 {
+			unlock9 = rel
+		}
+	}
+
+	rpcCtx, cancelRPC := context.WithTimeout(t.Context(), 7*time.Second)
+	t.Cleanup(cancelRPC)
+
+	ch := make(chan broadcastCallResult, 1)
+	go func() {
+		q, f, bErr := svc.broadcastPublicNoticeWithOptions(
+			rpcCtx,
+			"blue",
+			1,
+			pack,
+			maxTotal,
+			func(uid int64, outcome enqueueOutcome) {
+				if uid >= 1 && uid <= 8 {
+					switch outcome {
+					case enqueueFailed:
+						round1Failed.Add(1)
+					case enqueueDrained:
+						round1Drained.Add(1)
+					}
+				}
+			},
+		)
+		ch <- broadcastCallResult{q: q, f: f, err: bErr}
+	}()
+
+	waitF3RoundOneFailedAndNinthWaiting(t, svc, "blue", &round1Failed, &round1Drained)
+	svc.UnregisterBroadcastWorker(w9)
+	if drain {
+		_, drainErr := g.Drain(g.ID())
+		require.NoError(t, drainErr)
+	}
+	releaseGate := holdGateLock(t, g, time.Now().Add(time.Minute))
+	unlock9()
+	waitPrincipalSlotCleared(t, svc, "blue", 9)
+
+	if cancelParent {
+		cancelRPC()
+	}
+	if expireInternal {
+		waitDeadlineElapsed(t, maxTotal+30*time.Millisecond)
+	}
+	releaseGate()
+	return waitBroadcastResult(t, ch), rpcCtx
+}
+
+func TestBroadcastGateReadyBlockUnifiedDeadlineAndCancel(t *testing.T) {
+	t.Parallel()
+
+	pack, err := EncodePublicNoticePacket(PublicNoticeMod, PublicNoticeSeq, 0, 0, []byte("F4统一总期限裁决"))
+	require.NoError(t, err)
+
+	t.Run("entry Ready block", func(t *testing.T) {
+		t.Parallel()
+
+		t.Run("internal cap expires while outer 7s ctx stays live", func(t *testing.T) {
+			t.Parallel()
+			g := newReadyGate(t)
+			svc := NewGatewayService(slog.New(slog.DiscardHandler), &conf.Label{}, nil, nil, nil, g)
+			releaseGate := holdGateLock(t, g, time.Now().Add(time.Minute))
+
+			rpcCtx, cancelRPC := context.WithTimeout(t.Context(), 7*time.Second)
+			defer cancelRPC()
+
+			started := make(chan struct{})
+			ch := make(chan broadcastCallResult, 1)
+			go func() {
+				close(started)
+				q, f, bErr := svc.broadcastPublicNoticeWithMaxTotal(rpcCtx, "blue", 1, pack, 60*time.Millisecond)
+				ch <- broadcastCallResult{q: q, f: f, err: bErr}
+			}()
+			<-started
+			waitDeadlineElapsed(t, 90*time.Millisecond)
+			releaseGate()
+
+			got := waitBroadcastResult(t, ch)
+			require.NoError(t, rpcCtx.Err(), "outer 7s RPC ctx must still be live")
+			require.ErrorIs(t, got.err, context.DeadlineExceeded)
+			require.Equal(t, 0, got.q)
+			require.Equal(t, 0, got.f)
+		})
+
+		t.Run("cancel overlaps Drain returns Canceled over ErrClosed", func(t *testing.T) {
+			t.Parallel()
+			g := newReadyGate(t)
+			svc := NewGatewayService(slog.New(slog.DiscardHandler), &conf.Label{}, nil, nil, nil, g)
+			_, drainErr := g.Drain(g.ID())
+			require.NoError(t, drainErr)
+			releaseGate := holdGateLock(t, g, time.Now().Add(time.Minute))
+
+			ctx, cancel := context.WithCancel(t.Context())
+			started := make(chan struct{})
+			ch := make(chan broadcastCallResult, 1)
+			go func() {
+				close(started)
+				q, f, bErr := svc.BroadcastPublicNotice(ctx, "blue", 1, pack)
+				ch <- broadcastCallResult{q: q, f: f, err: bErr}
+			}()
+			<-started
+			cancel()
+			releaseGate()
+
+			got := waitBroadcastResult(t, ch)
+			require.ErrorIs(t, got.err, context.Canceled)
+			require.Equal(t, 0, got.q)
+			require.Equal(t, 0, got.f)
+		})
+
+		t.Run("within deadline normal contrast returns ready empty and drained ErrClosed", func(t *testing.T) {
+			t.Parallel()
+			g := newReadyGate(t)
+			svc := NewGatewayService(slog.New(slog.DiscardHandler), &conf.Label{}, nil, nil, nil, g)
+			releaseGate := holdGateLock(t, g, time.Now().Add(time.Minute))
+			ch := make(chan broadcastCallResult, 1)
+			go func() {
+				q, f, bErr := svc.BroadcastPublicNotice(t.Context(), "blue", 1, pack)
+				ch <- broadcastCallResult{q: q, f: f, err: bErr}
+			}()
+			releaseGate()
+			got := waitBroadcastResult(t, ch)
+			require.NoError(t, got.err)
+			require.Equal(t, 0, got.q)
+			require.Equal(t, 0, got.f)
+
+			_, drainErr := g.Drain(g.ID())
+			require.NoError(t, drainErr)
+			q, f, bErr := svc.BroadcastPublicNotice(t.Context(), "blue", 1, pack)
+			require.ErrorIs(t, bErr, admission.ErrClosed)
+			require.Equal(t, 0, q)
+			require.Equal(t, 0, f)
+		})
+	})
+
+	t.Run("post-snapshot empty Ready block", func(t *testing.T) {
+		t.Parallel()
+
+		t.Run("internal cap expires returns DeadlineExceeded instead of OK 0/0", func(t *testing.T) {
+			t.Parallel()
+			got, rpcCtx := runPostSnapshotGateReadyBlock(t, pack, 60*time.Millisecond, false, false, true)
+			require.NoError(t, rpcCtx.Err())
+			require.ErrorIs(t, got.err, context.DeadlineExceeded)
+			require.Equal(t, 0, got.q)
+			require.Equal(t, 0, got.f)
+		})
+
+		t.Run("cancel overlaps Drain returns Canceled over ErrClosed", func(t *testing.T) {
+			t.Parallel()
+			got, _ := runPostSnapshotGateReadyBlock(t, pack, maxBroadcastTotalTimeout, true, true, false)
+			require.ErrorIs(t, got.err, context.Canceled)
+			require.Equal(t, 0, got.q)
+			require.Equal(t, 0, got.f)
+		})
+
+		t.Run("within deadline normal contrast returns OK 0/0", func(t *testing.T) {
+			t.Parallel()
+			got, _ := runPostSnapshotGateReadyBlock(t, pack, maxBroadcastTotalTimeout, false, false, false)
+			require.NoError(t, got.err)
+			require.Equal(t, 0, got.q)
+			require.Equal(t, 0, got.f)
+		})
+	})
+
+	t.Run("zero-attempt summary Ready block", func(t *testing.T) {
+		t.Parallel()
+
+		t.Run("internal cap expires returns DeadlineExceeded instead of OK 0/8", func(t *testing.T) {
+			t.Parallel()
+			got, rpcCtx := runZeroAttemptSummaryGateReadyBlock(t, pack, 250*time.Millisecond, false, false, true)
+			require.NoError(t, rpcCtx.Err())
+			require.ErrorIs(t, got.err, context.DeadlineExceeded)
+			require.Equal(t, 0, got.q)
+			require.Equal(t, 0, got.f)
+		})
+
+		t.Run("cancel overlaps Drain returns Canceled over ErrClosed", func(t *testing.T) {
+			t.Parallel()
+			got, _ := runZeroAttemptSummaryGateReadyBlock(t, pack, maxBroadcastTotalTimeout, true, true, false)
+			require.ErrorIs(t, got.err, context.Canceled)
+			require.Equal(t, 0, got.q)
+			require.Equal(t, 0, got.f)
+		})
+
+		t.Run("within deadline normal contrast returns OK 0/8", func(t *testing.T) {
+			t.Parallel()
+			got, _ := runZeroAttemptSummaryGateReadyBlock(t, pack, maxBroadcastTotalTimeout, false, false, false)
+			require.NoError(t, got.err)
+			require.Equal(t, 0, got.q)
+			require.Equal(t, 8, got.f)
+		})
 	})
 }
