@@ -66,6 +66,8 @@ Player 客户端按服务发现结果拨号，网关不再构造 Player 的 Redi
 
 查询不存在或已关闭的房间时，网关按该操作原有错误码回复并清理失败的绑定。同一条连接可以继续访问其他房间。业务拒绝不会触发换主。
 
+启用 `PANTHEON_GUILD=1` 后，公会新建绑定在 recv 阶段仅精确匹配 Roma 返回的 `NotFound("guild missing")`（非创建操作本地回复 `code=4`）或 `FailedPrecondition("guild dependency unavailable")` / `FailedPrecondition("guild disabled")`（含创建操作在内本地回复 `code=5`），均不重试、驱逐失败的公会隧道且不拆毁当前连接，同连接上既有 Room 操作与 Player 心跳继续可用；近似文案、其他状态码、非公会隧道及非绑定 recv 阶段错误均不归类为本地 `code=5`。`janus-room --player-journey` 接入双下游时会在首次 owner 连接关闭前验证该 `code=5` 与同连接 Room/Player 存活，并通过单独一行 `GUILD_DISABLED_ISOLATION_OK` 确认。
+
 ## 公开发布目录暂时不可用
 
 网关启动、新连接和新绑定仍需 Redis 健康检查。仅运行中发布探测失败时，[原有绑定可以继续处理请求](architecture.md#发布故障期间的网关准入)。会话获准后，TCP、WS、KCP 在握手结束时为公开发布登记一次网关地址，以后按 TTL 的一半检查并续期。发布目录不提供玩家写权。

@@ -7,14 +7,10 @@ import (
 	"fmt"
 	"net"
 	"net/netip"
-	"time"
 
 	"github.com/go-pantheon/fabrica-net/tcp/frame"
 	"github.com/go-pantheon/fabrica-net/xnet"
 	"github.com/go-pantheon/fabrica-util/compress"
-	"github.com/go-pantheon/fabrica-util/security/certificate"
-	"github.com/go-pantheon/fabrica-util/security/ecdh"
-	msg "github.com/go-pantheon/janus/gen/api/client/message"
 	mod "github.com/go-pantheon/janus/gen/api/client/module"
 	pkt "github.com/go-pantheon/janus/gen/api/client/packet"
 	seq "github.com/go-pantheon/janus/gen/api/client/sequence"
@@ -30,6 +26,10 @@ type roomClient struct {
 }
 
 func dialRoomClient(ctx context.Context, addr string, uid, roomID int64, ticket string, clientKey ed25519.PrivateKey, serverKey ed25519.PublicKey) (*roomClient, func(), error) {
+	return dialRoomClientWithSID(ctx, addr, uid, 0, roomID, ticket, clientKey, serverKey)
+}
+
+func dialRoomClientWithSID(ctx context.Context, addr string, uid, sid, roomID int64, ticket string, clientKey ed25519.PrivateKey, serverKey ed25519.PublicKey) (*roomClient, func(), error) {
 	endpoint, err := netip.ParseAddrPort(addr)
 	if err != nil || endpoint.Addr() != netip.AddrFrom4([4]byte{127, 0, 0, 1}) || endpoint.Port() == 0 {
 		return nil, nil, errors.New("网关必须使用 127.0.0.1 回环地址和非零端口")
@@ -46,46 +46,11 @@ func dialRoomClient(ctx context.Context, addr string, uid, roomID int64, ticket 
 		}
 	}
 	c := &roomClient{uid: uid, roomID: roomID, codec: frame.New(conn), cipher: xnet.NewUnCryptor()}
-	if err := c.handshake(ctx, ticket, clientKey, serverKey); err != nil {
+	if err := handshakeWithSID(ctx, c, sid, ticket, clientKey, serverKey); err != nil {
 		cleanup()
 		return nil, nil, err
 	}
 	return c, cleanup, nil
-}
-
-func (c *roomClient) handshake(ctx context.Context, ticket string, clientKey ed25519.PrivateKey, serverKey ed25519.PublicKey) error {
-	private, public, err := ecdh.GenKeyPair()
-	if err != nil {
-		return err
-	}
-	sig, err := certificate.Sign(clientKey, public[:])
-	if err != nil {
-		return err
-	}
-	q := &pkt.Packet{Mod: int32(mod.ModuleID_System), Seq: int32(seq.SystemSeq_Handshake)}
-	hello := &msg.CSHandshake{Token: ticket, Pub: public[:], Sign: sig.Sign, Timestamp: time.Now().Unix()}
-	var reply msg.SCHandshake
-	if err := c.exchange(ctx, q, 0, hello, &reply); err != nil {
-		return err
-	}
-	if !certificate.Verify(serverKey, reply.Pub, reply.Sign) {
-		return errors.New("网关握手签名校验失败")
-	}
-	now := time.Now().Unix()
-	if reply.StartIndex <= 0 || reply.Timestamp < now-5 || reply.Timestamp > now+5 {
-		return errors.New("网关握手序号或时间无效")
-	}
-	peer, err := ecdh.ParseKey(reply.Pub)
-	if err != nil {
-		return err
-	}
-	info, err := xnet.NewECDHInfo(private, peer)
-	if err != nil {
-		return err
-	}
-	c.index = reply.StartIndex
-	c.cipher, err = xnet.NewCryptor(info.SharedKey())
-	return err
 }
 
 func (c *roomClient) call(ctx context.Context, op seq.RoomSeq, in, out proto.Message) error {

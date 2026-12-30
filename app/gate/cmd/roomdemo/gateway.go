@@ -48,6 +48,10 @@ func (s demoGateway) Handle(ctx context.Context, ss xnet.Session, tm xnet.Tunnel
 			if !s.room {
 				return fmt.Errorf("玩家演示不支持模块 %d", p.Mod)
 			}
+		case mod.ModuleID_Guild:
+			if !s.guild || !s.room {
+				return fmt.Errorf("玩家演示不支持模块 %d", p.Mod)
+			}
 		case mod.ModuleID_Storage:
 			if p.Seq != int32(seq.StorageSeq_UsePack) {
 				return fmt.Errorf("玩家演示不支持库存操作 %d", p.Seq)
@@ -82,7 +86,7 @@ func (*offlineDirectory) RenewSelf(context.Context, string, int64, string) error
 }
 
 func startGateway(ctx context.Context, rooms roomv1.TunnelServiceClient, players playerv1.TunnelServiceClient, directory *offlineDirectory, g *admission.Gate) (*tcp.Server, string, error) {
-	return startGatewayWithOptions(ctx, rooms, players, directory, g, false, slog.Default())
+	return startGatewayWithOptions(ctx, rooms, players, directory, g, players != nil && rooms != nil, slog.Default())
 }
 
 func startGuildGateway(ctx context.Context, rooms roomv1.TunnelServiceClient, directory *offlineDirectory, g *admission.Gate) (*tcp.Server, string, error) {

@@ -566,3 +566,135 @@ func TestGuildLinkBoundStreamDegradedCode5AndMidStreamErrorSafety(t *testing.T) 
 	require.Error(t, err)
 	require.NotErrorIs(t, err, ErrGuildBindUnavailable)
 }
+
+type guildSendErrStream struct {
+	grpc.ClientStream
+	ctx     context.Context
+	sendErr error
+}
+
+func (s *guildSendErrStream) Context() context.Context { return s.ctx }
+func (s *guildSendErrStream) SendMsg(any) error        { return s.sendErr }
+
+func TestGuildLinkBindDisabledExactAndNoRetry(t *testing.T) {
+	t.Parallel()
+
+	// Exact FailedPrecondition "guild disabled" wraps ErrGuildBindUnavailable
+	// without retry across all four guild operations (101..104).
+	for _, op := range []int32{GuildSeqCreate, GuildSeqApply, GuildSeqApprove, GuildSeqDetail} {
+		target := int64(0)
+		if op == GuildSeqApprove {
+			target = 18
+		}
+		reqData, err := EncodeGuildRequest(op, target)
+		require.NoError(t, err)
+
+		opens := 0
+		l := newTestGuildLink(t, 1, func(ctx context.Context) (grpc.ClientStream, error) {
+			opens++
+			return &guildStubStream{
+				ctx: ctx,
+				in:  make(chan *intra.TunnelResponse, 2),
+				bindReply: func(*intra.TunnelRequest) (*intra.TunnelResponse, error) {
+					return nil, status.Error(codes.FailedPrecondition, GuildBindDisabledMessage)
+				},
+			}, nil
+		}, nil)
+		out := l.PacketToTunnelMsg(&pkt.Packet{Mod: GuildMod, Seq: op, Obj: 72, RouteId: 72, Index: 1, Data: reqData})
+		rej, ok := out.(*Rejected)
+		require.True(t, ok, "op=%d", op)
+		require.ErrorIs(t, rej.Err, ErrGuildBindUnavailable, "op=%d", op)
+		require.NotErrorIs(t, rej.Err, ErrGuildBindRejected, "op=%d", op)
+		require.Equal(t, 1, opens, "op=%d must not retry", op)
+	}
+
+	// Near-match messages and wrong gRPC codes MUST NOT map to ErrGuildBindUnavailable.
+	nonMatching := []error{
+		status.Error(codes.FailedPrecondition, GuildBindDisabledMessage+" "),
+		status.Error(codes.FailedPrecondition, " "+GuildBindDisabledMessage),
+		status.Error(codes.FailedPrecondition, "Guild disabled"),
+		status.Error(codes.FailedPrecondition, "guild disable"),
+		status.Error(codes.FailedPrecondition, "guild disabled: off"),
+		status.Error(codes.FailedPrecondition, "disabled"),
+		status.Error(codes.Unavailable, GuildBindDisabledMessage),
+		status.Error(codes.Internal, GuildBindDisabledMessage),
+		status.Error(codes.DeadlineExceeded, GuildBindDisabledMessage),
+		status.Error(codes.NotFound, GuildBindDisabledMessage),
+		status.Error(codes.PermissionDenied, GuildBindDisabledMessage),
+		status.Error(codes.Unimplemented, GuildBindDisabledMessage),
+		status.Error(codes.InvalidArgument, GuildBindDisabledMessage),
+	}
+	for _, err := range nonMatching {
+		l := newTestGuildLink(t, 1, func(ctx context.Context) (grpc.ClientStream, error) {
+			return &guildStubStream{
+				ctx: ctx,
+				in:  make(chan *intra.TunnelResponse, 2),
+				bindReply: func(*intra.TunnelRequest) (*intra.TunnelResponse, error) {
+					return nil, err
+				},
+			}, nil
+		}, nil)
+		out := l.PacketToTunnelMsg(&pkt.Packet{Mod: GuildMod, Seq: GuildSeqCreate, Obj: 72, RouteId: 72, Index: 1, Data: []byte{1}})
+		rej, ok := out.(*Rejected)
+		require.True(t, ok, "err=%v", err)
+		require.NotErrorIs(t, rej.Err, ErrGuildBindUnavailable, "err=%v must not match", err)
+	}
+
+	// Non-guild tunnels must never classify FailedPrecondition "guild disabled".
+	for _, kind := range []tunnels.TunnelType{tunnels.RoomTunnelType, tunnels.PlayerTunnelType} {
+		l := NewLink(t.Context(), New(kind, 72, xnet.NewSession(17, "blue", 1, xnet.WithSID(1)), slog.New(slog.DiscardHandler)), &Routes{}, Protocol{})
+		got := l.classifyBindRecvErr(status.Error(codes.FailedPrecondition, GuildBindDisabledMessage), false)
+		require.NotErrorIs(t, got, ErrGuildBindUnavailable, "kind=%d", kind)
+		require.NotErrorIs(t, got, ErrRoomBindRejected, "kind=%d", kind)
+	}
+
+	// SendMsg/Open errors outside bind recv must not be classified as ErrGuildBindUnavailable.
+	lSendErr := newTestGuildLink(t, 1, func(ctx context.Context) (grpc.ClientStream, error) {
+		return &guildSendErrStream{
+			ctx:     ctx,
+			sendErr: status.Error(codes.FailedPrecondition, GuildBindDisabledMessage),
+		}, nil
+	}, nil)
+	sendRej, ok := lSendErr.PacketToTunnelMsg(&pkt.Packet{Mod: GuildMod, Seq: GuildSeqCreate, Obj: 72, RouteId: 72, Index: 1, Data: []byte{1}}).(*Rejected)
+	require.True(t, ok)
+	require.NotErrorIs(t, sendRej.Err, ErrGuildBindUnavailable)
+
+	// Mid-stream gRPC FailedPrecondition "guild disabled" after bind must fail SCHandle, never wrap ErrGuildBindUnavailable.
+	var stream *guildStubStream
+	lMid := newTestGuildLink(t, 1, func(ctx context.Context) (grpc.ClientStream, error) {
+		stream = &guildStubStream{
+			ctx: ctx,
+			in:  make(chan *intra.TunnelResponse, 2),
+			resp: func(*intra.TunnelRequest) (*intra.TunnelResponse, error) {
+				return nil, status.Error(codes.FailedPrecondition, GuildBindDisabledMessage)
+			},
+		}
+		return stream, nil
+	}, nil)
+	msg := lMid.PacketToTunnelMsg(&pkt.Packet{Mod: GuildMod, Seq: GuildSeqDetail, Obj: 72, RouteId: 72, Index: 1, Data: []byte{1}})
+	require.NoError(t, lMid.CSHandle(msg))
+	_, err := lMid.SCHandle()
+	require.Error(t, err)
+	require.NotErrorIs(t, err, ErrGuildBindUnavailable)
+
+	// Gateway admission closure still takes priority over guild disabled.
+	g := admission.New()
+	until := time.Now().Add(time.Minute)
+	for _, c := range []admission.Check{admission.Registration, admission.Player, admission.Room, admission.Publication} {
+		g.ReportUntil(c, until, nil)
+	}
+	lGate := newTestGuildLink(t, 1, func(ctx context.Context) (grpc.ClientStream, error) {
+		return &guildStubStream{
+			ctx: ctx,
+			in:  make(chan *intra.TunnelResponse, 2),
+			bindReply: func(*intra.TunnelRequest) (*intra.TunnelResponse, error) {
+				g.Report(admission.Room, false)
+				return nil, status.Error(codes.FailedPrecondition, GuildBindDisabledMessage)
+			},
+		}, nil
+	}, g)
+	gateRej, ok := lGate.PacketToTunnelMsg(&pkt.Packet{Mod: GuildMod, Seq: GuildSeqCreate, Obj: 72, RouteId: 72, Index: 1, Data: []byte{1}}).(*Rejected)
+	require.True(t, ok)
+	require.ErrorIs(t, gateRej.Err, admission.ErrClosed)
+	require.NotErrorIs(t, gateRej.Err, ErrGuildBindUnavailable)
+}

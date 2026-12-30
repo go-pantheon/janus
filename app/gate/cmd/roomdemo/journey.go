@@ -3,9 +3,12 @@ package main
 import (
 	"context"
 	"fmt"
+	"io"
+	"os"
 	"time"
 
 	"github.com/go-pantheon/fabrica-util/xid"
+	"github.com/go-pantheon/janus/app/gate/internal/intra/net/tunnels/base"
 	msg "github.com/go-pantheon/janus/gen/api/client/message"
 	mod "github.com/go-pantheon/janus/gen/api/client/module"
 	pkt "github.com/go-pantheon/janus/gen/api/client/packet"
@@ -13,11 +16,23 @@ import (
 	"google.golang.org/protobuf/proto"
 )
 
-const journeyName = "Nova17"
+const (
+	journeyName                  = "Nova17"
+	guildDisabledIsolationMarker = "GUILD_DISABLED_ISOLATION_OK"
+)
 
 func playJourney(ctx context.Context, addr string, creds *credentials, roomID int64) error {
 	want := make(packBalances)
-	owner, closeOwner, err := dialRoomClient(ctx, addr, 17, roomID, creds.tickets[0], creds.clientKey, creds.serverKey)
+	var (
+		owner      *roomClient
+		closeOwner func()
+		err        error
+	)
+	if roomID != 0 {
+		owner, closeOwner, err = dialRoomClientWithSID(ctx, addr, 17, 1, roomID, creds.tickets[0], creds.clientKey, creds.serverKey)
+	} else {
+		owner, closeOwner, err = dialRoomClient(ctx, addr, 17, roomID, creds.tickets[0], creds.clientKey, creds.serverKey)
+	}
 	if err != nil {
 		return fmt.Errorf("玩家 17 连接或握手失败：%w", err)
 	}
@@ -40,6 +55,9 @@ func playJourney(ctx context.Context, addr string, creds *credentials, roomID in
 			return err
 		}
 		if err := journeyViews(ctx, "审批后", owner, guest); err != nil {
+			return err
+		}
+		if err := verifyGuildDisabledIsolation(ctx, owner, []int64{owner.uid, guest.uid}, os.Stdout); err != nil {
 			return err
 		}
 	}
@@ -241,4 +259,90 @@ func checkSeconds(op string, got, before, after int64) error {
 		return fmt.Errorf("%s 时间 %d 不在预期区间 [%d, %d]", op, got, before, after)
 	}
 	return nil
+}
+
+func verifyGuildDisabledIsolation(ctx context.Context, owner *roomClient, members []int64, out io.Writer) error {
+	reply, err := owner.callGuild(ctx, owner.roomID, base.GuildSeqDetail, 0)
+	if err != nil {
+		return fmt.Errorf("公会禁用隔离校验失败：%w", err)
+	}
+	if reply.Code != base.GuildCodeUnavailable {
+		return fmt.Errorf("公会禁用时预期 code=%d，实际 code=%d", base.GuildCodeUnavailable, reply.Code)
+	}
+	var roomDetail msg.SCRoomDetail
+	if err := owner.call(ctx, seq.RoomSeq_RoomDetail, &msg.CSRoomDetail{}, &roomDetail); err != nil {
+		return fmt.Errorf("公会 code=5 后同连接查房失败：%w", err)
+	}
+	if roomDetail.Code != msg.SCRoomDetail_Succeeded {
+		return fmt.Errorf("公会 code=5 后同连接查房返回 %s", roomDetail.Code)
+	}
+	if err := checkView(roomDetail.Room, owner.roomID, members, nil); err != nil {
+		return fmt.Errorf("公会 code=5 后同连接房间视图不符：%w", err)
+	}
+	if err := owner.heartbeat(ctx, 0, msg.SCHeartbeat_Succeeded); err != nil {
+		return fmt.Errorf("公会 code=5 后同连接玩家心跳失败：%w", err)
+	}
+	_, err = fmt.Fprintln(out, guildDisabledIsolationMarker)
+	return err
+}
+
+func (c *roomClient) callGuild(ctx context.Context, guildID int64, op int32, targetUID int64) (base.GuildReply, error) {
+	reqData, err := base.EncodeGuildRequest(op, targetUID)
+	if err != nil {
+		return base.GuildReply{}, err
+	}
+	q := &pkt.Packet{
+		Mod:     base.GuildMod,
+		Seq:     op,
+		Index:   c.index,
+		Obj:     guildClientBadObj,
+		RouteId: guildID,
+		Data:    reqData,
+	}
+	raw, err := proto.Marshal(q)
+	if err != nil {
+		return base.GuildReply{}, err
+	}
+	wire, err := c.cipher.Encrypt(raw)
+	if err != nil {
+		return base.GuildReply{}, err
+	}
+	if err := ctx.Err(); err != nil {
+		return base.GuildReply{}, err
+	}
+	if err := c.codec.Encode(wire); err != nil {
+		return base.GuildReply{}, err
+	}
+	remaining := c.playerPushLimit
+	for {
+		if err := ctx.Err(); err != nil {
+			return base.GuildReply{}, err
+		}
+		var reply pkt.Packet
+		if err := c.readPacket(&reply); err != nil {
+			return base.GuildReply{}, fmt.Errorf("玩家 %d 公会 %d seq=%d 序号 %d 读取回包失败，停止且不重试：%w", c.uid, guildID, op, q.Index, err)
+		}
+		if remaining > 0 && reply.Index == 0 {
+			if err := checkPlayerPush(&reply, c.uid); err != nil {
+				return base.GuildReply{}, err
+			}
+			remaining--
+			continue
+		}
+		if reply.Compress {
+			return base.GuildReply{}, fmt.Errorf("玩家 %d 公会 %d seq=%d 收到禁止的压缩回包", c.uid, guildID, op)
+		}
+		if reply.DataVersion != 0 {
+			return base.GuildReply{}, fmt.Errorf("玩家 %d 公会 %d seq=%d 回包 data_version=%d 非零", c.uid, guildID, op, reply.DataVersion)
+		}
+		if err := matchReply(q, &reply, guildID); err != nil {
+			return base.GuildReply{}, fmt.Errorf("玩家 %d 公会 %d seq=%d %w", c.uid, guildID, op, err)
+		}
+		c.index++
+		decoded, err := base.DecodeGuildReply(reply.Data)
+		if err != nil {
+			return base.GuildReply{}, fmt.Errorf("玩家 %d 公会 %d seq=%d 解码失败：%w", c.uid, guildID, op, err)
+		}
+		return decoded, nil
+	}
 }

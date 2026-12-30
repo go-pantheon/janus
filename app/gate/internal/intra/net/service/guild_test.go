@@ -15,6 +15,7 @@ import (
 	pkt "github.com/go-pantheon/janus/gen/api/client/packet"
 	seq "github.com/go-pantheon/janus/gen/api/client/sequence"
 	bindingv1 "github.com/go-pantheon/janus/gen/api/server/binding/v1"
+	playerv1 "github.com/go-pantheon/janus/gen/api/server/player/intra/v1"
 	roomv1 "github.com/go-pantheon/janus/gen/api/server/room/intra/v1"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc"
@@ -387,4 +388,154 @@ func TestGuildDependencyUnavailableLocalCode5AndIsolation(t *testing.T) {
 		require.Error(t, w2.svc.Handle(t.Context(), w2.ss, w2, encode(t, p)), "err=%v", err)
 		require.Empty(t, w2.out, "err=%v must not produce local code=5", err)
 	}
+}
+
+type playerBindStream struct {
+	playerv1.TunnelService_TunnelClient
+	hello *playerv1.TunnelRequest
+	sent  []*playerv1.TunnelRequest
+}
+
+func (s *playerBindStream) SendMsg(in any) error {
+	req := in.(*playerv1.TunnelRequest)
+	s.sent = append(s.sent, req)
+	if req.GetEnvelope().GetBind() {
+		s.hello = req
+	}
+	return nil
+}
+
+func (s *playerBindStream) RecvMsg(out any) error {
+	in := s.hello
+	reply := out.(*playerv1.TunnelResponse)
+	reply.Mod = in.Mod
+	reply.Seq = in.Seq
+	reply.Obj = in.Obj
+	reply.Envelope = &bindingv1.Envelope{
+		Bind: true, Uid: in.Envelope.Uid, Session: in.Envelope.Session,
+		Epoch: 1, BootId: "P", ActivationId: "p",
+	}
+	return nil
+}
+
+type playerBindClient struct {
+	stream *playerBindStream
+	opens  int
+}
+
+func (c *playerBindClient) Tunnel(context.Context, ...grpc.CallOption) (playerv1.TunnelService_TunnelClient, error) {
+	c.opens++
+	return c.stream, nil
+}
+
+func TestGuildDisabledLocalCode5EvictionAndSameConnectionSurvival(t *testing.T) {
+	t.Parallel()
+
+	// Exact FailedPrecondition "guild disabled" maps to local code=5
+	// for all four guild ops (101..104) with zero retries and tunnel eviction.
+	for _, op := range []int32{base.GuildSeqCreate, base.GuildSeqApply, base.GuildSeqApprove, base.GuildSeqDetail} {
+		w, client := guildHarness(t, 1)
+		client.stream = &guildBindStream{recvErr: status.Error(codes.FailedPrecondition, base.GuildBindDisabledMessage)}
+		target := int64(0)
+		if op == base.GuildSeqApprove {
+			target = 18
+		}
+		data, err := base.EncodeGuildRequest(op, target)
+		require.NoError(t, err)
+		p := &pkt.Packet{Mod: base.GuildMod, Seq: op, Obj: 999, RouteId: 73, Index: 11, ConnId: 5, Data: data}
+		require.NoError(t, w.svc.Handle(t.Context(), w.ss, w, encode(t, p)), "op=%d", op)
+		require.Equal(t, 1, client.opens, "op=%d must not retry", op)
+		require.Empty(t, w.tunnels, "op=%d failed disabled tunnel must be evicted", op)
+		require.Len(t, w.out, 1)
+		require.True(t, w.guard.BeforeWrite())
+
+		var got pkt.Packet
+		require.NoError(t, proto.Unmarshal(w.out[0], &got))
+		require.False(t, got.Compress)
+		require.Equal(t, base.GuildMod, got.Mod)
+		require.Equal(t, op, got.Seq)
+		require.Equal(t, int64(73), got.Obj)
+		require.Equal(t, int64(73), got.RouteId)
+		require.Equal(t, int32(11), got.Index)
+		require.Equal(t, int32(5), got.ConnId)
+		require.Equal(t, []byte{base.GuildWireVersion, base.GuildCodeUnavailable}, got.Data)
+
+		// Reconnecting retires queued code=5 refusal guard.
+		fresh := w.svc.routes.Authenticated(t.Context(), xnet.NewSession(17, "blue", 1, xnet.WithSID(1)))
+		require.NoError(t, w.svc.OnConnected(t.Context(), fresh))
+		require.False(t, w.guard.BeforeWrite())
+	}
+
+	// Single code=5 on a live connection evicts only the disabled guild tunnel;
+	// Room operations and Player heartbeats continue working on the same connection.
+	playerCli := &playerBindClient{stream: new(playerBindStream)}
+	roomCli := &guildBindClient{stream: new(guildBindStream)}
+	s := &Service{
+		playerClient: playerCli,
+		roomClient:   roomCli,
+		logger:       slog.New(slog.DiscardHandler),
+		guildEnabled: true,
+	}
+	ss := s.routes.Authenticated(t.Context(), xnet.NewSession(17, "blue", 1, xnet.WithSID(1)))
+	require.NoError(t, s.OnConnected(t.Context(), ss))
+	w := &guildWorker{svc: s, ss: ss}
+
+	hbPkt := &pkt.Packet{
+		Mod: int32(mod.ModuleID_System), Seq: int32(seq.SystemSeq_Heartbeat),
+		Obj: 17, Index: 1, Data: encode(t, &msg.CSHeartbeat{ClientTime: 100}),
+	}
+	roomPkt := &pkt.Packet{
+		Mod: int32(mod.ModuleID_Room), Seq: int32(seq.RoomSeq_RoomDetail),
+		Obj: 555, RouteId: 72, Index: 2, Data: encode(t, &msg.CSRoomDetail{RoomId: 72}),
+	}
+	require.NoError(t, s.Handle(t.Context(), ss, w, encode(t, hbPkt)))
+	require.NoError(t, s.Handle(t.Context(), ss, w, encode(t, roomPkt)))
+	require.Len(t, w.tunnels, 2)
+	require.Equal(t, 1, playerCli.opens)
+	require.Equal(t, 1, roomCli.opens)
+
+	roomCli.stream = &guildBindStream{recvErr: status.Error(codes.FailedPrecondition, base.GuildBindDisabledMessage)}
+	guildPkt := &pkt.Packet{Mod: base.GuildMod, Seq: base.GuildSeqDetail, RouteId: 73, Index: 3, Data: []byte{1}}
+	require.NoError(t, s.Handle(t.Context(), ss, w, encode(t, guildPkt)))
+	require.Equal(t, 2, roomCli.opens, "disabled guild bind must not retry")
+	require.Len(t, w.out, 1)
+	require.Len(t, w.tunnels, 2)
+	require.Contains(t, w.tunnels, [2]int64{int64(tunnels.PlayerTunnelType), 17})
+	require.Contains(t, w.tunnels, [2]int64{int64(tunnels.RoomTunnelType), 72})
+	require.NotContains(t, w.tunnels, [2]int64{int64(tunnels.GuildTunnelType), 73})
+
+	// Same connection Room request and Player heartbeat both succeed without reopening tunnels.
+	roomPkt.Index = 4
+	hbPkt.Index = 5
+	require.NoError(t, s.Handle(t.Context(), ss, w, encode(t, roomPkt)))
+	require.NoError(t, s.Handle(t.Context(), ss, w, encode(t, hbPkt)))
+	require.Equal(t, 2, roomCli.opens)
+	require.Equal(t, 1, playerCli.opens)
+
+	// Negative cases: near-match messages, wrong gRPC codes, and send-phase errors MUST NOT produce code=5.
+	for _, err := range []error{
+		status.Error(codes.FailedPrecondition, base.GuildBindDisabledMessage+" "),
+		status.Error(codes.FailedPrecondition, " "+base.GuildBindDisabledMessage),
+		status.Error(codes.FailedPrecondition, "Guild disabled"),
+		status.Error(codes.FailedPrecondition, "guild disable"),
+		status.Error(codes.FailedPrecondition, "guild disabled: off"),
+		status.Error(codes.Unavailable, base.GuildBindDisabledMessage),
+		status.Error(codes.Internal, base.GuildBindDisabledMessage),
+		status.Error(codes.DeadlineExceeded, base.GuildBindDisabledMessage),
+		status.Error(codes.NotFound, base.GuildBindDisabledMessage),
+		status.Error(codes.PermissionDenied, base.GuildBindDisabledMessage),
+		status.Error(codes.Unimplemented, base.GuildBindDisabledMessage),
+	} {
+		w2, client2 := guildHarness(t, 1)
+		client2.stream = &guildBindStream{recvErr: err}
+		p := &pkt.Packet{Mod: base.GuildMod, Seq: base.GuildSeqCreate, RouteId: 73, Index: 1, Data: []byte{1}}
+		require.Error(t, w2.svc.Handle(t.Context(), w2.ss, w2, encode(t, p)), "err=%v", err)
+		require.Empty(t, w2.out, "err=%v must not produce local code=5", err)
+	}
+
+	wSend, clientSend := guildHarness(t, 1)
+	clientSend.stream = &guildBindStream{sendErr: status.Error(codes.FailedPrecondition, base.GuildBindDisabledMessage)}
+	p := &pkt.Packet{Mod: base.GuildMod, Seq: base.GuildSeqCreate, RouteId: 73, Index: 1, Data: []byte{1}}
+	require.Error(t, wSend.svc.Handle(t.Context(), wSend.ss, wSend, encode(t, p)))
+	require.Empty(t, wSend.out, "send-phase error must not produce local code=5")
 }

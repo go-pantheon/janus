@@ -1,16 +1,28 @@
 package main
 
 import (
+	"bytes"
+	"context"
+	"log/slog"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/go-pantheon/fabrica-net/xnet"
 	"github.com/go-pantheon/fabrica-util/xid"
+	"github.com/go-pantheon/janus/app/gate/internal/client/probe"
+	"github.com/go-pantheon/janus/app/gate/internal/intra/net/tunnels/base"
 	msg "github.com/go-pantheon/janus/gen/api/client/message"
 	mod "github.com/go-pantheon/janus/gen/api/client/module"
 	pkt "github.com/go-pantheon/janus/gen/api/client/packet"
 	seq "github.com/go-pantheon/janus/gen/api/client/sequence"
+	bindingv1 "github.com/go-pantheon/janus/gen/api/server/binding/v1"
+	playerv1 "github.com/go-pantheon/janus/gen/api/server/player/intra/v1"
+	roomv1 "github.com/go-pantheon/janus/gen/api/server/room/intra/v1"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -124,4 +136,254 @@ func TestJourneyRoomAfterPlayerPush(t *testing.T) {
 			require.Len(t, codec.replies, 1)
 		}
 	}
+}
+
+func TestVerifyGuildDisabledIsolation(t *testing.T) {
+	t.Parallel()
+
+	now := time.Now().Unix()
+	push := packFrame(t, mod.ModuleID_Storage, int32(seq.StorageSeq_PushItemUpdated), 0, &msg.SCPushItemUpdated{Items: map[int64]uint64{1: 1}})
+	push.RouteId, push.Obj = 17, 17
+	guildCode5 := &pkt.Packet{
+		Mod: base.GuildMod, Seq: base.GuildSeqDetail, Index: 7, RouteId: 72, Obj: 72,
+		Data: base.EncodeGuildErrorReply(base.GuildCodeUnavailable),
+	}
+	roomOK := packFrame(t, mod.ModuleID_Room, int32(seq.RoomSeq_RoomDetail), 8, &msg.SCRoomDetail{
+		Code: msg.SCRoomDetail_Succeeded,
+		Room: demoSnapshot(72, 17, 82),
+	})
+	roomOK.RouteId, roomOK.Obj = 72, 72
+	hbOK := packFrame(t, mod.ModuleID_System, int32(seq.SystemSeq_Heartbeat), 9, &msg.SCHeartbeat{
+		Code: msg.SCHeartbeat_Succeeded, ServerTime: now,
+	})
+	hbOK.RouteId, hbOK.Obj = 17, 17
+
+	codec := &packCodec{replies: []*pkt.Packet{push, guildCode5, roomOK, hbOK}}
+	c := &roomClient{uid: 17, roomID: 72, index: 7, codec: codec, cipher: xnet.NewUnCryptor(), playerPushLimit: maxPlayerPushes}
+	var out bytes.Buffer
+	require.NoError(t, verifyGuildDisabledIsolation(t.Context(), c, []int64{17, 82}, &out))
+	require.Equal(t, guildDisabledIsolationMarker+"\n", out.String())
+	require.EqualValues(t, 10, c.index)
+	require.Len(t, codec.sent, 3)
+	require.Equal(t, base.GuildMod, codec.sent[0].Mod)
+	require.Equal(t, base.GuildSeqDetail, codec.sent[0].Seq)
+	require.EqualValues(t, 72, codec.sent[0].RouteId)
+	require.Equal(t, []byte{base.GuildWireVersion}, codec.sent[0].Data)
+
+	// Negative cases must fail and NEVER emit GUILD_DISABLED_ISOLATION_OK.
+	for _, tc := range []struct {
+		name    string
+		replies []*pkt.Packet
+	}{
+		{
+			name: "guild_not_code5",
+			replies: []*pkt.Packet{
+				{Mod: base.GuildMod, Seq: base.GuildSeqDetail, Index: 7, RouteId: 72, Obj: 72, Data: base.EncodeGuildErrorReply(base.GuildCodeNotFound)},
+			},
+		},
+		{
+			name: "guild_compressed_forbidden",
+			replies: []*pkt.Packet{
+				{Mod: base.GuildMod, Seq: base.GuildSeqDetail, Index: 7, RouteId: 72, Obj: 72, Compress: true, Data: base.EncodeGuildErrorReply(base.GuildCodeUnavailable)},
+			},
+		},
+		{
+			name: "room_fails_after_code5",
+			replies: []*pkt.Packet{
+				proto.CloneOf(guildCode5),
+				func() *pkt.Packet {
+					p := packFrame(t, mod.ModuleID_Room, int32(seq.RoomSeq_RoomDetail), 8, &msg.SCRoomDetail{Code: msg.SCRoomDetail_ErrUnspecified})
+					p.RouteId, p.Obj = 72, 72
+					return p
+				}(),
+			},
+		},
+		{
+			name: "heartbeat_fails_after_code5",
+			replies: []*pkt.Packet{
+				proto.CloneOf(guildCode5),
+				proto.CloneOf(roomOK),
+				func() *pkt.Packet {
+					p := packFrame(t, mod.ModuleID_System, int32(seq.SystemSeq_Heartbeat), 9, &msg.SCHeartbeat{Code: msg.SCHeartbeat_ErrTime, ServerTime: now})
+					p.RouteId, p.Obj = 17, 17
+					return p
+				}(),
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			badCodec := &packCodec{replies: tc.replies}
+			badClient := &roomClient{uid: 17, roomID: 72, index: 7, codec: badCodec, cipher: xnet.NewUnCryptor()}
+			var badOut bytes.Buffer
+			require.Error(t, verifyGuildDisabledIsolation(t.Context(), badClient, []int64{17, 82}, &badOut))
+			require.Empty(t, badOut.String())
+		})
+	}
+}
+
+type disabledGuildRoomClient struct {
+	roomv1.TunnelServiceClient
+	guildOpens atomic.Int32
+	roomOpens  atomic.Int32
+}
+
+func (c *disabledGuildRoomClient) Tunnel(ctx context.Context, _ ...grpc.CallOption) (roomv1.TunnelService_TunnelClient, error) {
+	return &disabledGuildRoomStream{ctx: ctx, parent: c, in: make(chan *roomv1.TunnelResponse, 4)}, nil
+}
+
+type disabledGuildRoomStream struct {
+	roomv1.TunnelService_TunnelClient
+	ctx     context.Context
+	parent  *disabledGuildRoomClient
+	in      chan *roomv1.TunnelResponse
+	recvErr error
+}
+
+func (s *disabledGuildRoomStream) Context() context.Context { return s.ctx }
+
+func (s *disabledGuildRoomStream) SendMsg(m any) error {
+	req := m.(*roomv1.TunnelRequest)
+	if req.GetEnvelope().GetBind() {
+		if req.Mod == base.GuildMod {
+			s.parent.guildOpens.Add(1)
+			s.recvErr = status.Error(codes.FailedPrecondition, base.GuildBindDisabledMessage)
+			return nil
+		}
+		s.parent.roomOpens.Add(1)
+		s.in <- &roomv1.TunnelResponse{
+			Mod: req.Mod, Seq: req.Seq, Obj: req.Obj,
+			Envelope: &bindingv1.Envelope{
+				Bind: true, Uid: req.Envelope.Uid, Session: req.Envelope.Session,
+				Epoch: 1, BootId: "room-boot", ActivationId: "room-act",
+			},
+		}
+		return nil
+	}
+	raw, err := proto.Marshal(&msg.SCRoomDetail{
+		Code: msg.SCRoomDetail_Succeeded,
+		Room: demoSnapshot(req.Obj, 17, 82),
+	})
+	if err != nil {
+		return err
+	}
+	s.in <- &roomv1.TunnelResponse{
+		Mod: req.Mod, Seq: req.Seq, Obj: req.Obj, Index: req.Index, ConnId: req.ConnId,
+		Data: raw,
+		Envelope: &bindingv1.Envelope{
+			Uid: req.Envelope.Uid, Session: req.Envelope.Session,
+			Epoch: req.Envelope.Epoch, BootId: req.Envelope.BootId, ActivationId: req.Envelope.ActivationId,
+			CommandId: req.Envelope.CommandId,
+		},
+	}
+	return nil
+}
+
+func (s *disabledGuildRoomStream) RecvMsg(m any) error {
+	if s.recvErr != nil {
+		return s.recvErr
+	}
+	select {
+	case <-s.ctx.Done():
+		return s.ctx.Err()
+	case r := <-s.in:
+		proto.Merge(m.(*roomv1.TunnelResponse), r)
+		return nil
+	}
+}
+
+type heartbeatPlayerClient struct {
+	playerv1.TunnelServiceClient
+	opens atomic.Int32
+}
+
+func (c *heartbeatPlayerClient) Tunnel(ctx context.Context, _ ...grpc.CallOption) (playerv1.TunnelService_TunnelClient, error) {
+	c.opens.Add(1)
+	return &heartbeatPlayerStream{ctx: ctx, in: make(chan *playerv1.TunnelResponse, 4)}, nil
+}
+
+type heartbeatPlayerStream struct {
+	playerv1.TunnelService_TunnelClient
+	ctx context.Context
+	in  chan *playerv1.TunnelResponse
+}
+
+func (s *heartbeatPlayerStream) Context() context.Context { return s.ctx }
+
+func (s *heartbeatPlayerStream) SendMsg(m any) error {
+	req := m.(*playerv1.TunnelRequest)
+	if req.GetEnvelope().GetBind() {
+		s.in <- &playerv1.TunnelResponse{
+			Mod: req.Mod, Seq: req.Seq, Obj: req.Obj,
+			Envelope: &bindingv1.Envelope{
+				Bind: true, Uid: req.Envelope.Uid, Session: req.Envelope.Session,
+				Epoch: 1, BootId: "player-boot", ActivationId: "player-act",
+			},
+		}
+		return nil
+	}
+	raw, err := proto.Marshal(&msg.SCHeartbeat{Code: msg.SCHeartbeat_Succeeded, ServerTime: time.Now().Unix()})
+	if err != nil {
+		return err
+	}
+	s.in <- &playerv1.TunnelResponse{
+		Mod: req.Mod, Seq: req.Seq, Obj: req.Obj, Index: req.Index,
+		Data: raw,
+		Envelope: &bindingv1.Envelope{
+			Uid: req.Envelope.Uid, Session: req.Envelope.Session,
+			Epoch: req.Envelope.Epoch, BootId: req.Envelope.BootId, ActivationId: req.Envelope.ActivationId,
+			CommandId: req.Envelope.CommandId,
+		},
+	}
+	return nil
+}
+
+func (s *heartbeatPlayerStream) RecvMsg(m any) error {
+	select {
+	case <-s.ctx.Done():
+		return s.ctx.Err()
+	case r := <-s.in:
+		proto.Merge(m.(*playerv1.TunnelResponse), r)
+		return nil
+	}
+}
+
+func TestCombinedGatewayGuildDisabledIsolationLoopback(t *testing.T) {
+	t.Parallel()
+
+	creds, err := testCredentials()
+	require.NoError(t, err)
+	zeroSIDTicket, err := creds.issueTicket(17, 0, demoColor)
+	require.NoError(t, err)
+
+	runCtx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+
+	g, withdraw := probe.NewLoopbackGate("player-boot", "room-boot", time.Now().Add(5*time.Second))
+	defer withdraw()
+
+	roomCli := new(disabledGuildRoomClient)
+	playerCli := new(heartbeatPlayerClient)
+	srv, addr, err := startGatewayWithOptions(runCtx, roomCli, playerCli, new(offlineDirectory), g, true, slog.New(slog.DiscardHandler))
+	require.NoError(t, err)
+	defer func() { require.NoError(t, stopGateway(srv)) }()
+
+	owner, closeOwner, err := dialRoomClientWithSID(runCtx, addr, 17, 1, 72, zeroSIDTicket, creds.clientKey, creds.serverKey)
+	require.NoError(t, err)
+	defer closeOwner()
+
+	// Warm both Room and Player bindings on the same owner connection before triggering guild disabled code=5.
+	require.NoError(t, owner.heartbeat(runCtx, 0, msg.SCHeartbeat_Succeeded))
+	var preDetail msg.SCRoomDetail
+	require.NoError(t, owner.call(runCtx, seq.RoomSeq_RoomDetail, &msg.CSRoomDetail{}, &preDetail))
+	require.Equal(t, msg.SCRoomDetail_Succeeded, preDetail.Code)
+	require.Equal(t, int32(1), playerCli.opens.Load())
+	require.Equal(t, int32(1), roomCli.roomOpens.Load())
+
+	var out bytes.Buffer
+	require.NoError(t, verifyGuildDisabledIsolation(runCtx, owner, []int64{17, 82}, &out))
+	require.Equal(t, guildDisabledIsolationMarker+"\n", out.String())
+	require.Equal(t, int32(1), roomCli.guildOpens.Load(), "disabled guild bind must not retry")
+	require.Equal(t, int32(1), roomCli.roomOpens.Load(), "Room tunnel must survive on same connection")
+	require.Equal(t, int32(1), playerCli.opens.Load(), "Player tunnel must survive on same connection")
 }

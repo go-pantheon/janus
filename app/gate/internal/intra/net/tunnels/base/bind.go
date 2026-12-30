@@ -250,7 +250,8 @@ func (l *Link) classifyBindRecvErr(err error, list bool) error {
 		if s.Code() == codes.NotFound && s.Message() == GuildBindMissingMessage {
 			return fmt.Errorf("%w: %w", ErrGuildBindRejected, err)
 		}
-		if s.Code() == codes.FailedPrecondition && s.Message() == GuildBindUnavailableMessage {
+		if s.Code() == codes.FailedPrecondition &&
+			(s.Message() == GuildBindUnavailableMessage || s.Message() == GuildBindDisabledMessage) {
 			return fmt.Errorf("%w: %w", ErrGuildBindUnavailable, err)
 		}
 	}

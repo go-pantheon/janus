@@ -38,6 +38,7 @@ const (
 
 	GuildBindMissingMessage     = "guild missing"
 	GuildBindUnavailableMessage = "guild dependency unavailable"
+	GuildBindDisabledMessage    = "guild disabled"
 )
 
 var (
