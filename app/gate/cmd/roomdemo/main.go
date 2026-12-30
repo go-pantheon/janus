@@ -37,6 +37,7 @@ func run(args []string) error {
 	journey := flags.Bool("player-journey", false, "通过 TCP 验证玩家存档与业务时间")
 	downlink := flags.Bool("downlink", false, "通过双网关验证公开公告直推下行")
 	guildPhase := flags.String("guild", "", "公会演示阶段：setup|approve|restore")
+	guildHealth := flags.Bool("guild-health", false, "验证公会独立健康探针降级与恢复")
 	d := staticService{name: roomService}
 	flags.StringVar(&d.addr, "addr", "", "下游服务回环地址")
 	flags.StringVar(&d.boot, "boot", "", "下游服务 boot ID")
@@ -53,6 +54,9 @@ func run(args []string) error {
 	}
 	if *downlink {
 		return runDownlinkCommand(flags)
+	}
+	if *guildHealth {
+		return runGuildHealthCommand(flags, d)
 	}
 	if hasFlag(flags, "guild") {
 		return runGuildCommand(flags, *guildPhase, d)
@@ -178,6 +182,36 @@ func runGuildCommand(flags *flag.FlagSet, phase string, d staticService) error {
 		return err
 	}
 	_, err := fmt.Println("GUILD_OK")
+	return err
+}
+
+func runGuildHealthCommand(flags *flag.FlagSet, d staticService) error {
+	var mixErr error
+	flags.Visit(func(f *flag.Flag) {
+		if f.Name != "guild-health" && f.Name != "addr" && f.Name != "boot" {
+			mixErr = fmt.Errorf("--guild-health 不能与 --%s 同用", f.Name)
+		}
+	})
+	if mixErr != nil {
+		return mixErr
+	}
+	if flags.NArg() != 0 {
+		return errors.New("用法: janus-room --guild-health --addr 127.0.0.1:端口 --boot ID")
+	}
+	if err := d.validate(); err != nil {
+		return fmt.Errorf("%s: %w", d.name, err)
+	}
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	ctx, cancel := context.WithTimeout(ctx, 18*time.Second)
+	defer cancel()
+	if err := runGuildHealthScenario(ctx, d, os.Stdin, os.Stdout); err != nil {
+		return err
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	_, err := fmt.Println("GUILD_GATE_OK")
 	return err
 }
 

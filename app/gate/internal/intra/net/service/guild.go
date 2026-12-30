@@ -57,7 +57,7 @@ func validateGuildPacket(ss xnet.Session, p *clipkt.Packet) error {
 	return base.ValidateGuildRequestData(p.Seq, p.Data)
 }
 
-func (s *Service) rejectGuild(ctx context.Context, ss xnet.Session, th xnet.TunnelManager, t xnet.Tunnel, p *clipkt.Packet) error {
+func (s *Service) rejectGuild(ctx context.Context, ss xnet.Session, th xnet.TunnelManager, t xnet.Tunnel, p *clipkt.Packet, code byte) error {
 	w, ok := th.(roomResponder)
 	if !ok {
 		return errors.New("worker cannot deliver guild refusal")
@@ -68,14 +68,18 @@ func (s *Service) rejectGuild(ctx context.Context, ss xnet.Session, th xnet.Tunn
 	if err := s.checkSession(ss); err != nil {
 		return err
 	}
-	if p.Mod != base.GuildMod || p.Seq == base.GuildSeqCreate || !base.ValidGuildSeq(p.Seq) ||
+	if code != base.GuildCodeNotFound && code != base.GuildCodeUnavailable {
+		return errors.Errorf("invalid guild refusal code=%d", code)
+	}
+	if p.Mod != base.GuildMod || !base.ValidGuildSeq(p.Seq) ||
+		(code == base.GuildCodeNotFound && p.Seq == base.GuildSeqCreate) ||
 		p.Compress || p.FragId != 0 || p.FragCount != 0 || p.FragIndex != 0 ||
 		p.DataVersion != 0 || p.RouteId <= 0 || p.Obj != p.RouteId {
 		return errors.New("invalid guild refusal packet")
 	}
 	out, err := proto.Marshal(&clipkt.Packet{
 		Mod: p.Mod, Seq: p.Seq, Obj: p.Obj, RouteId: p.RouteId,
-		Index: p.Index, ConnId: p.ConnId, Data: base.EncodeGuildErrorReply(base.GuildCodeNotFound),
+		Index: p.Index, ConnId: p.ConnId, Data: base.EncodeGuildErrorReply(code),
 	})
 	if err != nil {
 		return err

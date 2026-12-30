@@ -391,3 +391,167 @@ func TestGuildLinkIdleAndParkParity(t *testing.T) {
 		require.NoError(t, l.OnStop(t.Context(), errors.New("done")))
 	})
 }
+
+func TestGuildLinkBindDependencyUnavailableExactAndNoRetry(t *testing.T) {
+	t.Parallel()
+
+	// Exact FailedPrecondition "guild dependency unavailable" wraps ErrGuildBindUnavailable
+	// without retry across all valid guild ops, including Create (101).
+	for _, op := range []int32{GuildSeqCreate, GuildSeqApply, GuildSeqApprove, GuildSeqDetail} {
+		target := int64(0)
+		if op == GuildSeqApprove {
+			target = 18
+		}
+		reqData, err := EncodeGuildRequest(op, target)
+		require.NoError(t, err)
+
+		opens := 0
+		l := newTestGuildLink(t, 1, func(ctx context.Context) (grpc.ClientStream, error) {
+			opens++
+			return &guildStubStream{
+				ctx: ctx,
+				in:  make(chan *intra.TunnelResponse, 2),
+				bindReply: func(*intra.TunnelRequest) (*intra.TunnelResponse, error) {
+					return nil, status.Error(codes.FailedPrecondition, GuildBindUnavailableMessage)
+				},
+			}, nil
+		}, nil)
+		out := l.PacketToTunnelMsg(&pkt.Packet{Mod: GuildMod, Seq: op, Obj: 72, RouteId: 72, Index: 1, Data: reqData})
+		rej, ok := out.(*Rejected)
+		require.True(t, ok, "op=%d", op)
+		require.ErrorIs(t, rej.Err, ErrGuildBindUnavailable, "op=%d", op)
+		require.NotErrorIs(t, rej.Err, ErrGuildBindRejected, "op=%d", op)
+		require.Equal(t, 1, opens, "op=%d must not retry", op)
+	}
+
+	// Non-exact errors MUST NOT be widened into ErrGuildBindUnavailable.
+	nonMatching := []error{
+		status.Error(codes.FailedPrecondition, GuildBindUnavailableMessage+" "),
+		status.Error(codes.FailedPrecondition, " "+GuildBindUnavailableMessage),
+		status.Error(codes.FailedPrecondition, "room closed"),
+		status.Error(codes.FailedPrecondition, "invalid bind reply"),
+		status.Error(codes.FailedPrecondition, ""),
+		status.Error(codes.Unavailable, GuildBindUnavailableMessage),
+		status.Error(codes.Internal, GuildBindUnavailableMessage),
+		status.Error(codes.DeadlineExceeded, GuildBindUnavailableMessage),
+		status.Error(codes.NotFound, GuildBindUnavailableMessage),
+		status.Error(codes.NotFound, GuildBindMissingMessage),
+	}
+	for _, err := range nonMatching {
+		l := newTestGuildLink(t, 1, func(ctx context.Context) (grpc.ClientStream, error) {
+			return &guildStubStream{
+				ctx: ctx,
+				in:  make(chan *intra.TunnelResponse, 2),
+				bindReply: func(*intra.TunnelRequest) (*intra.TunnelResponse, error) {
+					return nil, err
+				},
+			}, nil
+		}, nil)
+		out := l.PacketToTunnelMsg(&pkt.Packet{Mod: GuildMod, Seq: GuildSeqCreate, Obj: 72, RouteId: 72, Index: 1, Data: []byte{1}})
+		rej, ok := out.(*Rejected)
+		require.True(t, ok, "err=%v", err)
+		require.NotErrorIs(t, rej.Err, ErrGuildBindUnavailable, "err=%v must not match", err)
+	}
+
+	// Non-guild tunnels must never classify FailedPrecondition "guild dependency unavailable".
+	for _, kind := range []tunnels.TunnelType{tunnels.RoomTunnelType, tunnels.PlayerTunnelType} {
+		l := NewLink(t.Context(), New(kind, 72, xnet.NewSession(17, "blue", 1, xnet.WithSID(1)), slog.New(slog.DiscardHandler)), &Routes{}, Protocol{})
+		got := l.classifyBindRecvErr(status.Error(codes.FailedPrecondition, GuildBindUnavailableMessage), false)
+		require.NotErrorIs(t, got, ErrGuildBindUnavailable, "kind=%d", kind)
+		require.NotErrorIs(t, got, ErrRoomBindRejected, "kind=%d", kind)
+	}
+
+	// Gateway admission closure takes priority over ErrGuildBindUnavailable.
+	g := admission.New()
+	until := time.Now().Add(time.Minute)
+	for _, c := range []admission.Check{admission.Registration, admission.Player, admission.Room, admission.Publication} {
+		g.ReportUntil(c, until, nil)
+	}
+	l := newTestGuildLink(t, 1, func(ctx context.Context) (grpc.ClientStream, error) {
+		return &guildStubStream{
+			ctx: ctx,
+			in:  make(chan *intra.TunnelResponse, 2),
+			bindReply: func(*intra.TunnelRequest) (*intra.TunnelResponse, error) {
+				g.Report(admission.Room, false)
+				return nil, status.Error(codes.FailedPrecondition, GuildBindUnavailableMessage)
+			},
+		}, nil
+	}, g)
+	out := l.PacketToTunnelMsg(&pkt.Packet{Mod: GuildMod, Seq: GuildSeqCreate, Obj: 72, RouteId: 72, Index: 1, Data: []byte{1}})
+	rej, ok := out.(*Rejected)
+	require.True(t, ok)
+	require.ErrorIs(t, rej.Err, admission.ErrClosed)
+	require.NotErrorIs(t, rej.Err, ErrGuildBindUnavailable)
+}
+
+func TestGuildLinkBoundStreamDegradedCode5AndMidStreamErrorSafety(t *testing.T) {
+	t.Parallel()
+
+	okReply := encodeTestGuildOKReply(1, GuildRoleLeader, []GuildActor{{UID: 17, SID: 1}}, nil)
+	degraded := true
+	opens := 0
+	var stream *guildStubStream
+	l := newTestGuildLink(t, 1, func(ctx context.Context) (grpc.ClientStream, error) {
+		opens++
+		stream = &guildStubStream{
+			ctx: ctx,
+			in:  make(chan *intra.TunnelResponse, 4),
+			resp: func(req *intra.TunnelRequest) (*intra.TunnelResponse, error) {
+				data := okReply
+				if degraded {
+					data = EncodeGuildErrorReply(GuildCodeUnavailable)
+				}
+				return &intra.TunnelResponse{
+					Mod: req.Mod, Seq: req.Seq, Obj: req.Obj, Index: req.Index, ConnId: req.ConnId,
+					Data: data,
+					Envelope: &bindingv1.Envelope{
+						Uid: req.Envelope.Uid, Session: req.Envelope.Session,
+						Epoch: req.Envelope.Epoch, BootId: req.Envelope.BootId, ActivationId: req.Envelope.ActivationId,
+						CommandId: req.Envelope.CommandId,
+					},
+				}, nil
+			},
+		}
+		return stream, nil
+	}, nil)
+
+	// Bound stream delivers Roma's code=5 uncompressed and remains open for post-recovery reuse.
+	msg1 := l.PacketToTunnelMsg(&pkt.Packet{Mod: GuildMod, Seq: GuildSeqDetail, Obj: 72, RouteId: 72, Index: 1, Data: []byte{1}})
+	require.NoError(t, l.CSHandle(msg1))
+	reply1, err := l.SCHandle()
+	require.NoError(t, err)
+	pack1, guard1, err := l.TunnelMsgToGuardedPack(t.Context(), reply1)
+	require.NoError(t, err)
+	require.True(t, guard1.BeforeWrite())
+	guard1.AfterWrite(nil)
+
+	var p1 pkt.Packet
+	require.NoError(t, proto.Unmarshal(pack1, &p1))
+	require.False(t, p1.Compress)
+	require.Equal(t, []byte{GuildWireVersion, GuildCodeUnavailable}, p1.Data)
+
+	degraded = false
+	msg2 := l.PacketToTunnelMsg(&pkt.Packet{Mod: GuildMod, Seq: GuildSeqDetail, Obj: 72, RouteId: 72, Index: 2, Data: []byte{1}})
+	require.NoError(t, l.CSHandle(msg2))
+	reply2, err := l.SCHandle()
+	require.NoError(t, err)
+	pack2, guard2, err := l.TunnelMsgToGuardedPack(t.Context(), reply2)
+	require.NoError(t, err)
+	require.True(t, guard2.BeforeWrite())
+	guard2.AfterWrite(nil)
+
+	var p2 pkt.Packet
+	require.NoError(t, proto.Unmarshal(pack2, &p2))
+	require.Equal(t, okReply, p2.Data)
+	require.Equal(t, 1, opens, "bound stream must be reused after recovery")
+
+	// Mid-stream gRPC FailedPrecondition after a command is sent must fail SCHandle, never wrap ErrGuildBindUnavailable.
+	stream.resp = func(*intra.TunnelRequest) (*intra.TunnelResponse, error) {
+		return nil, status.Error(codes.FailedPrecondition, GuildBindUnavailableMessage)
+	}
+	msg3 := l.PacketToTunnelMsg(&pkt.Packet{Mod: GuildMod, Seq: GuildSeqDetail, Obj: 72, RouteId: 72, Index: 3, Data: []byte{1}})
+	require.NoError(t, l.CSHandle(msg3))
+	_, err = l.SCHandle()
+	require.Error(t, err)
+	require.NotErrorIs(t, err, ErrGuildBindUnavailable)
+}

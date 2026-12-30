@@ -1,10 +1,12 @@
 package main
 
 import (
+	"bufio"
 	"context"
 	"crypto/ed25519"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/netip"
 	"net/url"
@@ -26,11 +28,17 @@ import (
 )
 
 const (
-	demoGuildID int64 = 72
+	demoGuildID    int64 = 72
+	demoAltGuildID int64 = 73
 
 	guildPhaseSetup   = "setup"
 	guildPhaseApprove = "approve"
 	guildPhaseRestore = "restore"
+
+	guildHealthSignalProbeDown = "PROBE_DOWN"
+	guildHealthSignalDegraded  = "DEGRADED"
+	guildHealthSignalProbeUp   = "PROBE_UP"
+	guildHealthSignalRecovered = "RECOVERED"
 
 	guildLeaderUID    int64 = 17
 	guildLeaderSID    int64 = 1
@@ -60,7 +68,27 @@ func runGuildScenario(ctx context.Context, phase string, d staticService) error 
 	return runGuildScenarioWith(ctx, phase, d, creds)
 }
 
-func runGuildScenarioWith(ctx context.Context, phase string, d staticService, creds *credentials) (err error) {
+func runGuildScenarioWith(ctx context.Context, phase string, d staticService, creds *credentials) error {
+	return withGuildGateway(ctx, d, func(addr string) error {
+		return playGuild(ctx, addr, phase, creds)
+	})
+}
+
+func runGuildHealthScenario(ctx context.Context, d staticService, in io.Reader, out io.Writer) error {
+	creds, err := issueCredentials()
+	if err != nil {
+		return err
+	}
+	return runGuildHealthScenarioWith(ctx, d, creds, in, out)
+}
+
+func runGuildHealthScenarioWith(ctx context.Context, d staticService, creds *credentials, in io.Reader, out io.Writer) error {
+	return withGuildGateway(ctx, d, func(addr string) error {
+		return playGuildHealth(ctx, addr, creds, in, out)
+	})
+}
+
+func withGuildGateway(ctx context.Context, d staticService, fn func(addr string) error) (err error) {
 	profile.Init("janus.gate.service", profile.ProfileDev, demoColor, 1, "demo", "janus-room")
 	profile.SetGRPCEndpoint(&url.URL{Scheme: "grpc", Host: "127.0.0.1:0"})
 
@@ -97,7 +125,7 @@ func runGuildScenarioWith(ctx context.Context, phase string, d staticService, cr
 	}
 	defer func() { err = errors.Join(err, stopGateway(srv)) }()
 
-	return playGuild(ctx, addr, phase, creds)
+	return fn(addr)
 }
 
 type guildClient struct {
@@ -151,6 +179,10 @@ func dialGuildClientWithTicket(
 }
 
 func (c *guildClient) guildCall(ctx context.Context, op int32, targetUID int64) (base.GuildReply, error) {
+	return c.guildCallID(ctx, c.roomID, op, targetUID)
+}
+
+func (c *guildClient) guildCallID(ctx context.Context, guildID int64, op int32, targetUID int64) (base.GuildReply, error) {
 	reqData, err := base.EncodeGuildRequest(op, targetUID)
 	if err != nil {
 		return base.GuildReply{}, err
@@ -160,7 +192,7 @@ func (c *guildClient) guildCall(ctx context.Context, op int32, targetUID int64) 
 		Seq:     op,
 		Index:   c.index,
 		Obj:     guildClientBadObj,
-		RouteId: c.roomID,
+		RouteId: guildID,
 		Data:    reqData,
 	}
 	raw, err := proto.Marshal(q)
@@ -179,21 +211,21 @@ func (c *guildClient) guildCall(ctx context.Context, op int32, targetUID int64) 
 	}
 	var reply pkt.Packet
 	if err := c.readPacket(&reply); err != nil {
-		return base.GuildReply{}, fmt.Errorf("uid=%d guild=%d seq=%d 读取回包失败: %w", c.uid, c.roomID, op, err)
+		return base.GuildReply{}, fmt.Errorf("uid=%d guild=%d seq=%d 读取回包失败: %w", c.uid, guildID, op, err)
 	}
 	if reply.Compress {
-		return base.GuildReply{}, fmt.Errorf("uid=%d guild=%d seq=%d 收到禁止的压缩回包", c.uid, c.roomID, op)
+		return base.GuildReply{}, fmt.Errorf("uid=%d guild=%d seq=%d 收到禁止的压缩回包", c.uid, guildID, op)
 	}
 	if reply.DataVersion != 0 {
-		return base.GuildReply{}, fmt.Errorf("uid=%d guild=%d seq=%d 回包 data_version=%d 非零", c.uid, c.roomID, op, reply.DataVersion)
+		return base.GuildReply{}, fmt.Errorf("uid=%d guild=%d seq=%d 回包 data_version=%d 非零", c.uid, guildID, op, reply.DataVersion)
 	}
-	if err := matchReply(q, &reply, c.roomID); err != nil {
-		return base.GuildReply{}, fmt.Errorf("uid=%d guild=%d seq=%d %w", c.uid, c.roomID, op, err)
+	if err := matchReply(q, &reply, guildID); err != nil {
+		return base.GuildReply{}, fmt.Errorf("uid=%d guild=%d seq=%d %w", c.uid, guildID, op, err)
 	}
 	c.index++
 	decoded, err := base.DecodeGuildReply(reply.Data)
 	if err != nil {
-		return base.GuildReply{}, fmt.Errorf("uid=%d guild=%d seq=%d 解码失败: %w", c.uid, c.roomID, op, err)
+		return base.GuildReply{}, fmt.Errorf("uid=%d guild=%d seq=%d 解码失败: %w", c.uid, guildID, op, err)
 	}
 	return decoded, nil
 }
@@ -527,6 +559,143 @@ func playGuildRestore(ctx context.Context, addr string, creds *credentials) erro
 	}
 	if err := checkGuildOK(r, 4, base.GuildRoleLeader, members, pending); err != nil {
 		return fmt.Errorf("冷恢复终核版本变更: %w", err)
+	}
+	return nil
+}
+
+type lineResult struct {
+	line string
+	err  error
+}
+
+type signalReader struct {
+	ch   chan lineResult
+	done chan struct{}
+}
+
+func startSignalReader(in io.Reader) (*signalReader, func()) {
+	r := &signalReader{
+		ch:   make(chan lineResult, 2),
+		done: make(chan struct{}),
+	}
+	go func() {
+		defer close(r.ch)
+		scanner := bufio.NewScanner(in)
+		scanner.Buffer(make([]byte, 0, 256), 1024)
+		for scanner.Scan() {
+			select {
+			case r.ch <- lineResult{line: scanner.Text()}:
+			case <-r.done:
+				return
+			}
+		}
+		if err := scanner.Err(); err != nil {
+			select {
+			case r.ch <- lineResult{err: err}:
+			case <-r.done:
+			}
+		}
+	}()
+	return r, func() { close(r.done) }
+}
+
+func (r *signalReader) expect(ctx context.Context, want string) error {
+	select {
+	case <-ctx.Done():
+		return fmt.Errorf("等待 %s 超时或取消: %w", want, ctx.Err())
+	case res, ok := <-r.ch:
+		if !ok {
+			return fmt.Errorf("等待 %s 时收到输入结束", want)
+		}
+		if res.err != nil {
+			return fmt.Errorf("等待 %s 时读取失败: %w", want, res.err)
+		}
+		if res.line != want {
+			return fmt.Errorf("预期信号 %q，实际收到 %q", want, res.line)
+		}
+		return nil
+	}
+}
+
+func emitSignal(out io.Writer, token string) error {
+	if _, err := fmt.Fprintln(out, token); err != nil {
+		return fmt.Errorf("输出信号 %s 失败: %w", token, err)
+	}
+	return nil
+}
+
+func playGuildHealth(ctx context.Context, addr string, creds *credentials, in io.Reader, out io.Writer) error {
+	leaderActor := base.GuildActor{UID: guildLeaderUID, SID: guildLeaderSID}
+	leader, closeLeader, err := dialGuildClient(ctx, addr, guildLeaderUID, guildLeaderSID, demoColor, creds)
+	if err != nil {
+		return fmt.Errorf("公会健康演示连接失败: %w", err)
+	}
+	defer closeLeader()
+
+	signals, stopSignals := startSignalReader(in)
+	defer stopSignals()
+
+	// Create Room 72 and Guild 72 on the same TCP connection and keep both bindings open.
+	var createdRoom msg.SCCreateRoom
+	if err := leader.call(ctx, seq.RoomSeq_CreateRoom, &msg.CSCreateRoom{RoomType: demoRoomType}, &createdRoom); err != nil {
+		return fmt.Errorf("创建房间 72 失败: %w", err)
+	}
+	if createdRoom.Code != msg.SCCreateRoom_Succeeded {
+		return fmt.Errorf("创建房间 72 返回 %s", createdRoom.Code)
+	}
+	if err := checkView(createdRoom.Room, demoGuildID, []int64{guildLeaderUID}, nil); err != nil {
+		return fmt.Errorf("房间 72 初始视图异常: %w", err)
+	}
+	createdGuild, err := leader.guildCall(ctx, base.GuildSeqCreate, 0)
+	if err != nil {
+		return fmt.Errorf("创建公会 72 失败: %w", err)
+	}
+	if err := checkGuildOK(createdGuild, 1, base.GuildRoleLeader, []base.GuildActor{leaderActor}, nil); err != nil {
+		return fmt.Errorf("公会 72 初始快照异常: %w", err)
+	}
+
+	if err := emitSignal(out, guildHealthSignalProbeDown); err != nil {
+		return err
+	}
+	if err := signals.expect(ctx, guildHealthSignalDegraded); err != nil {
+		return err
+	}
+
+	// Degraded: existing Guild 72 detail -> code=5, new Guild 73 create -> code=5, Room 72 detail -> OK.
+	degradedDetail, err := leader.guildCall(ctx, base.GuildSeqDetail, 0)
+	if err != nil {
+		return fmt.Errorf("降级期间查询既有公会 72 失败: %w", err)
+	}
+	if err := checkGuildCode(degradedDetail, base.GuildCodeUnavailable); err != nil {
+		return fmt.Errorf("降级期间既有公会 72 详情应返回不可用(5): %w", err)
+	}
+
+	degradedNew, err := leader.guildCallID(ctx, demoAltGuildID, base.GuildSeqCreate, 0)
+	if err != nil {
+		return fmt.Errorf("降级期间新绑创建公会 73 失败: %w", err)
+	}
+	if err := checkGuildCode(degradedNew, base.GuildCodeUnavailable); err != nil {
+		return fmt.Errorf("降级期间新绑创建公会 73 应返回不可用(5): %w", err)
+	}
+
+	if err := checkSameIDRoomIntact(ctx, leader); err != nil {
+		return fmt.Errorf("降级期间同连接普通房间 72 详情失败: %w", err)
+	}
+
+	if err := emitSignal(out, guildHealthSignalProbeUp); err != nil {
+		return err
+	}
+	if err := signals.expect(ctx, guildHealthSignalRecovered); err != nil {
+		return err
+	}
+
+	// Recovered: existing Guild 72 detail succeeds with original v1 snapshot.
+	recoveredDetail, err := leader.guildCall(ctx, base.GuildSeqDetail, 0)
+	if err != nil {
+		return fmt.Errorf("恢复后查询既有公会 72 失败: %w", err)
+	}
+	if err := checkGuildOK(recoveredDetail, 1, base.GuildRoleLeader, []base.GuildActor{leaderActor}, nil); err != nil {
+		return fmt.Errorf("恢复后公会 72 快照异常: %w", err)
 	}
 	return nil
 }

@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bufio"
 	"context"
 	"encoding/binary"
 	"errors"
@@ -8,7 +9,9 @@ import (
 	"net"
 	"slices"
 	"strconv"
+	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -31,16 +34,18 @@ import (
 
 type memRoomGuildServer struct {
 	roomv1.UnimplementedTunnelServiceServer
-	mu          sync.Mutex
-	boot        string
-	color       string
-	roomCreated bool
-	guild       *memGuild
-	guildActive int
-	guildEpoch  int64
-	guildAct    string
-	idleHistory []int64
-	actSeq      int
+	mu              sync.Mutex
+	boot            string
+	color           string
+	roomCreated     bool
+	guild           *memGuild
+	guildActive     int
+	guildEpoch      int64
+	guildAct        string
+	idleHistory     []int64
+	actSeq          int
+	guildDegraded   atomic.Bool
+	guildBindCounts map[int64]int
 }
 
 type memGuild struct {
@@ -144,10 +149,22 @@ func (s *memRoomGuildServer) roomProto(oid int64) *msg.RoomProto {
 }
 
 func (s *memRoomGuildServer) serveGuild(stream roomv1.TunnelService_TunnelServer, hello *roomv1.TunnelRequest, uid, sid, oid int64) error {
-	if sid <= 0 || oid != demoGuildID || !base.ValidGuildSeq(hello.Seq) {
+	if sid <= 0 || oid <= 0 || !base.ValidGuildSeq(hello.Seq) {
 		return status.Error(codes.InvalidArgument, "invalid guild bind")
 	}
 	s.mu.Lock()
+	if s.guildBindCounts == nil {
+		s.guildBindCounts = make(map[int64]int)
+	}
+	s.guildBindCounts[oid]++
+	if s.guildDegraded.Load() {
+		s.mu.Unlock()
+		return status.Error(codes.FailedPrecondition, base.GuildBindUnavailableMessage)
+	}
+	if oid != demoGuildID {
+		s.mu.Unlock()
+		return status.Error(codes.InvalidArgument, "unexpected guild oid")
+	}
 	if hello.Seq != base.GuildSeqCreate && (s.guild == nil || s.guild.version == 0) {
 		s.mu.Unlock()
 		return status.Error(codes.NotFound, "guild missing")
@@ -206,6 +223,9 @@ func (s *memRoomGuildServer) serveGuild(stream roomv1.TunnelService_TunnelServer
 func (s *memRoomGuildServer) execGuild(uid, sid int64, op int32, data []byte) []byte {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.guildDegraded.Load() {
+		return base.EncodeGuildErrorReply(base.GuildCodeUnavailable)
+	}
 	if err := base.ValidateGuildRequestData(op, data); err != nil {
 		return base.EncodeGuildErrorReply(base.GuildCodeInvalid)
 	}
@@ -367,4 +387,90 @@ func TestGuildEndToEndSetupApproveRestore(t *testing.T) {
 	require.Equal(t, int64(4), srvImpl.guild.version)
 	require.Equal(t, []int64{3, 4, 4}, srvImpl.idleHistory)
 	srvImpl.mu.Unlock()
+}
+
+//nolint:paralleltest // runGuildHealthScenarioWith initializes process-wide profile and security state
+func TestGuildHealthEndToEndDegradeAndRecover(t *testing.T) {
+	lis, err := (&net.ListenConfig{}).Listen(t.Context(), "tcp4", "127.0.0.1:0")
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = lis.Close() })
+
+	srvImpl := &memRoomGuildServer{boot: "room-boot-health", color: demoColor}
+	gs := grpc.NewServer()
+	roomv1.RegisterTunnelServiceServer(gs, srvImpl)
+	go func() { _ = gs.Serve(lis) }()
+	t.Cleanup(gs.Stop)
+
+	creds, err := testCredentials()
+	require.NoError(t, err)
+	d := staticService{name: roomService, addr: lis.Addr().String(), boot: "room-boot-health"}
+
+	inR, inW := io.Pipe()
+	outR, outW := io.Pipe()
+	t.Cleanup(func() {
+		_ = inW.Close()
+		_ = inR.Close()
+		_ = outW.Close()
+		_ = outR.Close()
+	})
+
+	orchErr := make(chan error, 1)
+	go func() {
+		defer func() { _ = inW.Close() }()
+		scanner := bufio.NewScanner(outR)
+		if !scanner.Scan() || scanner.Text() != guildHealthSignalProbeDown {
+			orchErr <- errors.New("expected PROBE_DOWN")
+			return
+		}
+		srvImpl.guildDegraded.Store(true)
+		if _, err := io.WriteString(inW, guildHealthSignalDegraded+"\n"); err != nil {
+			orchErr <- err
+			return
+		}
+		if !scanner.Scan() || scanner.Text() != guildHealthSignalProbeUp {
+			orchErr <- errors.New("expected PROBE_UP")
+			return
+		}
+		srvImpl.guildDegraded.Store(false)
+		if _, err := io.WriteString(inW, guildHealthSignalRecovered+"\n"); err != nil {
+			orchErr <- err
+			return
+		}
+		orchErr <- scanner.Err()
+	}()
+
+	ctx, cancel := context.WithTimeout(t.Context(), 12*time.Second)
+	defer cancel()
+	err = runGuildHealthScenarioWith(ctx, d, creds, inR, outW)
+	_ = outW.Close()
+	require.NoError(t, err)
+	require.NoError(t, <-orchErr)
+
+	srvImpl.mu.Lock()
+	require.Equal(t, 1, srvImpl.guildBindCounts[demoGuildID], "existing guild 72 binding must stay open across degrade and recover")
+	require.Equal(t, 1, srvImpl.guildBindCounts[demoAltGuildID], "degraded new guild 73 bind must not retry")
+	require.NotNil(t, srvImpl.guild)
+	require.Equal(t, int64(1), srvImpl.guild.version)
+	require.True(t, srvImpl.roomCreated)
+	srvImpl.mu.Unlock()
+
+	// Unexpected stdin signal and premature EOF must fail cleanly.
+	for _, input := range []string{"UNEXPECTED\n", ""} {
+		srvImpl2 := &memRoomGuildServer{boot: "room-boot-health", color: demoColor}
+		lis2, err := (&net.ListenConfig{}).Listen(t.Context(), "tcp4", "127.0.0.1:0")
+		require.NoError(t, err)
+		gs2 := grpc.NewServer()
+		roomv1.RegisterTunnelServiceServer(gs2, srvImpl2)
+		go func() { _ = gs2.Serve(lis2) }()
+
+		ctx2, cancel2 := context.WithTimeout(t.Context(), 8*time.Second)
+		d2 := staticService{name: roomService, addr: lis2.Addr().String(), boot: "room-boot-health"}
+		var outBuf strings.Builder
+		err = runGuildHealthScenarioWith(ctx2, d2, creds, strings.NewReader(input), &outBuf)
+		cancel2()
+		gs2.Stop()
+		_ = lis2.Close()
+		require.Error(t, err, "input=%q must fail", input)
+		require.Equal(t, guildHealthSignalProbeDown+"\n", outBuf.String())
+	}
 }

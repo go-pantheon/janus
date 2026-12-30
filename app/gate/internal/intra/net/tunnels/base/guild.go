@@ -32,9 +32,15 @@ const (
 
 	GuildMaxMembers    = 2
 	GuildMaxApplicants = 32
+
+	GuildBindMissingMessage     = "guild missing"
+	GuildBindUnavailableMessage = "guild dependency unavailable"
 )
 
-var ErrGuildBindRejected = errors.New("guild bind rejected")
+var (
+	ErrGuildBindRejected    = errors.New("guild bind rejected")
+	ErrGuildBindUnavailable = errors.New("guild bind dependency unavailable")
+)
 
 // GuildActor represents a (UID, SID) identity pair in a guild snapshot reply.
 type GuildActor struct {

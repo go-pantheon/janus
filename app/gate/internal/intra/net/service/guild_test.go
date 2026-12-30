@@ -295,3 +295,96 @@ func TestGuildAndRoomSameIDIsolation(t *testing.T) {
 	require.Equal(t, []string{"2"}, md.Get(xcontext.CtxSID))
 	require.Equal(t, []string{"blue"}, md.Get(xcontext.CtxColor))
 }
+
+func TestGuildDependencyUnavailableLocalCode5AndIsolation(t *testing.T) {
+	t.Parallel()
+
+	// Exact FailedPrecondition "guild dependency unavailable" maps to local code=5
+	// for all four guild ops (including Create 101), with zero retries and tunnel eviction.
+	for _, op := range []int32{base.GuildSeqCreate, base.GuildSeqApply, base.GuildSeqApprove, base.GuildSeqDetail} {
+		w, client := guildHarness(t, 1)
+		client.stream = &guildBindStream{recvErr: status.Error(codes.FailedPrecondition, base.GuildBindUnavailableMessage)}
+		target := int64(0)
+		if op == base.GuildSeqApprove {
+			target = 18
+		}
+		data, err := base.EncodeGuildRequest(op, target)
+		require.NoError(t, err)
+		p := &pkt.Packet{Mod: base.GuildMod, Seq: op, Obj: 999, RouteId: 73, Index: 11, ConnId: 5, Data: data}
+		require.NoError(t, w.svc.Handle(t.Context(), w.ss, w, encode(t, p)), "op=%d", op)
+		require.Equal(t, 1, client.opens, "op=%d must not retry", op)
+		require.Empty(t, w.tunnels, "op=%d failed unavailable tunnel must be evicted", op)
+		require.Len(t, w.out, 1)
+		require.True(t, w.guard.BeforeWrite())
+
+		var got pkt.Packet
+		require.NoError(t, proto.Unmarshal(w.out[0], &got))
+		require.False(t, got.Compress)
+		require.Equal(t, base.GuildMod, got.Mod)
+		require.Equal(t, op, got.Seq)
+		require.Equal(t, int64(73), got.Obj)
+		require.Equal(t, int64(73), got.RouteId)
+		require.Equal(t, int32(11), got.Index)
+		require.Equal(t, int32(5), got.ConnId)
+		require.Equal(t, []byte{base.GuildWireVersion, base.GuildCodeUnavailable}, got.Data)
+
+		// Recovery retry opens a fresh stream and succeeds.
+		w.out = nil
+		p.Index++
+		client.stream = new(guildBindStream)
+		require.NoError(t, w.svc.Handle(t.Context(), w.ss, w, encode(t, p)))
+		require.Equal(t, 2, client.opens)
+		require.Empty(t, w.out)
+
+		// Reconnecting retires queued code=5 refusal guard.
+		w2, client2 := guildHarness(t, 1)
+		client2.stream = &guildBindStream{recvErr: status.Error(codes.FailedPrecondition, base.GuildBindUnavailableMessage)}
+		require.NoError(t, w2.svc.Handle(t.Context(), w2.ss, w2, encode(t, p)))
+		fresh := w2.svc.routes.Authenticated(t.Context(), xnet.NewSession(17, "blue", 1, xnet.WithSID(1)))
+		require.NoError(t, w2.svc.OnConnected(t.Context(), fresh))
+		require.False(t, w2.guard.BeforeWrite())
+	}
+
+	// Same worker with active Room 72 + Guild 72 keeps both tunnels alive when new Guild 73 bind is rejected.
+	w, client := guildHarness(t, 1)
+	roomPkt := &pkt.Packet{
+		Mod: int32(mod.ModuleID_Room), Seq: int32(seq.RoomSeq_RoomDetail),
+		Obj: 555, RouteId: 72, Index: 1, Data: encode(t, &msg.CSRoomDetail{RoomId: 72}),
+	}
+	guild72Pkt := &pkt.Packet{Mod: base.GuildMod, Seq: base.GuildSeqCreate, RouteId: 72, Index: 2, Data: []byte{1}}
+	require.NoError(t, w.svc.Handle(t.Context(), w.ss, w, encode(t, roomPkt)))
+	require.NoError(t, w.svc.Handle(t.Context(), w.ss, w, encode(t, guild72Pkt)))
+	require.Len(t, w.tunnels, 2)
+
+	client.stream = &guildBindStream{recvErr: status.Error(codes.FailedPrecondition, base.GuildBindUnavailableMessage)}
+	guild73Pkt := &pkt.Packet{Mod: base.GuildMod, Seq: base.GuildSeqCreate, RouteId: 73, Index: 3, Data: []byte{1}}
+	require.NoError(t, w.svc.Handle(t.Context(), w.ss, w, encode(t, guild73Pkt)))
+	require.Equal(t, 3, client.opens)
+	require.Len(t, w.out, 1)
+	require.Len(t, w.tunnels, 2)
+	require.Contains(t, w.tunnels, [2]int64{int64(tunnels.RoomTunnelType), 72})
+	require.Contains(t, w.tunnels, [2]int64{int64(tunnels.GuildTunnelType), 72})
+	require.NotContains(t, w.tunnels, [2]int64{int64(tunnels.GuildTunnelType), 73})
+
+	// Existing Room 72 request continues without reopening a stream.
+	roomPkt.Index = 4
+	require.NoError(t, w.svc.Handle(t.Context(), w.ss, w, encode(t, roomPkt)))
+	require.Equal(t, 3, client.opens)
+
+	// Non-exact errors MUST NOT be widened to local code=5.
+	for _, err := range []error{
+		status.Error(codes.FailedPrecondition, base.GuildBindUnavailableMessage+" "),
+		status.Error(codes.FailedPrecondition, "room closed"),
+		status.Error(codes.FailedPrecondition, "invalid bind reply"),
+		status.Error(codes.Unavailable, base.GuildBindUnavailableMessage),
+		status.Error(codes.Internal, base.GuildBindUnavailableMessage),
+		status.Error(codes.DeadlineExceeded, base.GuildBindUnavailableMessage),
+		status.Error(codes.NotFound, base.GuildBindUnavailableMessage),
+	} {
+		w2, client2 := guildHarness(t, 1)
+		client2.stream = &guildBindStream{recvErr: err}
+		p := &pkt.Packet{Mod: base.GuildMod, Seq: base.GuildSeqCreate, RouteId: 73, Index: 1, Data: []byte{1}}
+		require.Error(t, w2.svc.Handle(t.Context(), w2.ss, w2, encode(t, p)), "err=%v", err)
+		require.Empty(t, w2.out, "err=%v must not produce local code=5", err)
+	}
+}

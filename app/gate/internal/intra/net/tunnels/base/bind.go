@@ -155,7 +155,7 @@ func (l *Link) connect(mod, seq int32, list bool, preferred string) (*binding, e
 }
 
 func (l *Link) retryableBindError(err error, sendAttempted bool) bool {
-	if errors.Is(err, ErrRoomBindRejected) || errors.Is(err, ErrGuildBindRejected) {
+	if errors.Is(err, ErrRoomBindRejected) || errors.Is(err, ErrGuildBindRejected) || errors.Is(err, ErrGuildBindUnavailable) {
 		return false
 	}
 	// Roma may already have replaced the Player session even if SendMsg failed.
@@ -246,8 +246,13 @@ func (l *Link) classifyBindRecvErr(err error, list bool) error {
 			return fmt.Errorf("%w: %w", ErrRoomBindRejected, err)
 		}
 	}
-	if l.tunnelType == tunnels.GuildTunnelType && s.Code() == codes.NotFound && s.Message() == "guild missing" {
-		return fmt.Errorf("%w: %w", ErrGuildBindRejected, err)
+	if l.tunnelType == tunnels.GuildTunnelType {
+		if s.Code() == codes.NotFound && s.Message() == GuildBindMissingMessage {
+			return fmt.Errorf("%w: %w", ErrGuildBindRejected, err)
+		}
+		if s.Code() == codes.FailedPrecondition && s.Message() == GuildBindUnavailableMessage {
+			return fmt.Errorf("%w: %w", ErrGuildBindUnavailable, err)
+		}
 	}
 	return err
 }

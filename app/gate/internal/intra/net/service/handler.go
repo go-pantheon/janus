@@ -209,10 +209,17 @@ func (s *Service) handleRejected(
 		recordRefusal(rec, cont, op, slimetric.ReasonRoomBindRejected, err, start)
 		return err
 	}
-	if tunnels.TunnelType(tp) == tunnels.GuildTunnelType && errors.Is(rejErr, base.ErrGuildBindRejected) {
-		err := s.rejectGuild(ctx, ss, th, t, p)
-		recordRefusal(rec, cont, op, slimetric.ReasonRoomBindRejected, err, start)
-		return err
+	if tunnels.TunnelType(tp) == tunnels.GuildTunnelType {
+		if errors.Is(rejErr, base.ErrGuildBindRejected) {
+			err := s.rejectGuild(ctx, ss, th, t, p, base.GuildCodeNotFound)
+			recordRefusal(rec, cont, op, slimetric.ReasonRoomBindRejected, err, start)
+			return err
+		}
+		if errors.Is(rejErr, base.ErrGuildBindUnavailable) {
+			err := s.rejectGuild(ctx, ss, th, t, p, base.GuildCodeUnavailable)
+			recordRefusal(rec, cont, op, slimetric.ReasonRoomBindRejected, err, start)
+			return err
+		}
 	}
 	recordErr(rec, cont, op, slimetric.ClassifyError(rejErr), start)
 	return rejErr

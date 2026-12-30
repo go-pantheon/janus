@@ -28,6 +28,13 @@ func TestInvalidRoomArgs(t *testing.T) {
 	require.ErrorContains(t, run([]string{"--guild", "setup", "--addr", "127.0.0.1:1", "--boot", "demo", "extra"}), "用法")
 	require.Error(t, run([]string{"--guild", "setup", "--addr", "192.0.2.1:9000", "--boot", "demo"}))
 	require.Error(t, run([]string{"--guild", "setup", "--addr", "127.0.0.1:1"}))
+
+	require.ErrorContains(t, run([]string{"--guild-health", "--room", "72", "--addr", "127.0.0.1:1", "--boot", "demo"}), "--guild-health")
+	require.ErrorContains(t, run([]string{"--guild-health", "--resume", "--addr", "127.0.0.1:1", "--boot", "demo"}), "--guild-health")
+	require.ErrorContains(t, run([]string{"--guild-health", "--guild", "setup", "--addr", "127.0.0.1:1", "--boot", "demo"}), "--guild-health")
+	require.ErrorContains(t, run([]string{"--guild-health", "--addr", "127.0.0.1:1", "--boot", "demo", "extra"}), "用法")
+	require.Error(t, run([]string{"--guild-health", "--addr", "192.0.2.1:9000", "--boot", "demo"}))
+	require.Error(t, run([]string{"--guild-health", "--addr", "127.0.0.1:1"}))
 }
 
 func TestDownlinkMissingSiblingFailsFast(t *testing.T) {
