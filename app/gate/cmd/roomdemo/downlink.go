@@ -224,6 +224,33 @@ func (c *downlinkClient) finalizeTransport() error {
 	return c.closeTransport()
 }
 
+func newConnCloser(ctx context.Context, closeFn func() error) (closeNow func(), finalize func() error) {
+	var (
+		once     sync.Once
+		closeErr error
+	)
+	doClose := func() error {
+		once.Do(func() {
+			if closeFn != nil {
+				closeErr = closeFn()
+			}
+		})
+		return closeErr
+	}
+	stopCtxWatch := context.AfterFunc(ctx, func() {
+		_ = doClose()
+	})
+	closeNow = func() {
+		stopCtxWatch()
+		_ = doClose()
+	}
+	finalize = func() error {
+		stopCtxWatch()
+		return doClose()
+	}
+	return closeNow, finalize
+}
+
 func dialDownlinkClient(
 	ctx context.Context,
 	addr string,
@@ -240,19 +267,12 @@ func dialDownlinkClient(
 	if err != nil {
 		return nil, nil, err
 	}
-	closeConn := func() { _ = conn.Close() }
-	stop := context.AfterFunc(ctx, closeConn)
-	cleanup := func() {
-		if stop() {
-			closeConn()
-		}
-	}
+	cleanup, finalize := newConnCloser(ctx, conn.Close)
 	rc := &roomClient{uid: uid, codec: frame.New(conn), cipher: xnet.NewUnCryptor()}
 	if err := handshakeWithSID(ctx, rc, sid, ticket, clientKey, serverKey); err != nil {
-		cleanup()
-		return nil, nil, err
+		return nil, nil, errors.Join(err, finalize())
 	}
-	return &downlinkClient{roomClient: rc, conn: conn}, cleanup, nil
+	return &downlinkClient{roomClient: rc, conn: conn, closeTransport: finalize}, cleanup, nil
 }
 
 func handshakeWithSID(
@@ -606,7 +626,7 @@ func registerSlowBroadcastWorkers(
 	return workers, cleanup, nil
 }
 
-func verifyWrongScopePush(ctx context.Context, grpcAddr, color string, sid int64, text string) error {
+func verifyWrongScopePush(ctx context.Context, grpcAddr, color string, sid int64, text string) (retErr error) {
 	conn, err := grpcgo.NewClient(
 		"passthrough:///"+grpcAddr,
 		grpcgo.WithTransportCredentials(insecure.NewCredentials()),
@@ -616,7 +636,11 @@ func verifyWrongScopePush(ctx context.Context, grpcAddr, color string, sid int64
 	if err != nil {
 		return err
 	}
-	defer func() { _ = conn.Close() }()
+	defer func() {
+		if closeErr := conn.Close(); closeErr != nil {
+			retErr = errors.Join(retErr, fmt.Errorf("关闭错域网关 %s gRPC 连接失败: %w", grpcAddr, closeErr))
+		}
+	}()
 
 	callCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
 	defer cancel()
@@ -665,25 +689,37 @@ func runDownlink(ctx context.Context) error {
 }
 
 type downlinkTopology struct {
-	gw1           *downlinkGateway
-	gw1Transports *downlinkTransports
-	gw2           *downlinkGateway
-	gwWrongColor  *downlinkGateway
-	gwWrongSID    *downlinkGateway
-	c1            *downlinkClient
-	cWS           *downlinkClient
-	cKCP          *downlinkClient
-	c2            *downlinkClient
-	cWrongColor   *downlinkClient
-	cWrongSID     *downlinkClient
-	cancelClients context.CancelFunc
-	drainTimeout  time.Duration
-	closeWSOnce   func()
-	closers       []func()
-	closed        bool
+	gw1            *downlinkGateway
+	gw1Transports  *downlinkTransports
+	gw2            *downlinkGateway
+	gwWrongColor   *downlinkGateway
+	gwWrongSID     *downlinkGateway
+	c1             *downlinkClient
+	cWS            *downlinkClient
+	cKCP           *downlinkClient
+	c2             *downlinkClient
+	cWrongColor    *downlinkClient
+	cWrongSID      *downlinkClient
+	retiredClients []*downlinkClient
+	cancelClients  context.CancelFunc
+	drainTimeout   time.Duration
+	closeWSOnce    func()
+	closers        []func()
+	closed         bool
+}
+
+func formatClientCloseError(client *downlinkClient, err error) error {
+	var uid int64
+	if client != nil && client.roomClient != nil {
+		uid = client.uid
+	}
+	return fmt.Errorf("释放客户端底层传输(uid=%d)失败: %w", uid, err)
 }
 
 func (t *downlinkTopology) setWSClient(client *downlinkClient, cleanup func()) {
+	if t.cWS != nil {
+		t.retiredClients = append(t.retiredClients, t.cWS)
+	}
 	var once sync.Once
 	closeOnce := func() {
 		if cleanup != nil {
@@ -695,12 +731,17 @@ func (t *downlinkTopology) setWSClient(client *downlinkClient, cleanup func()) {
 	t.closers = append(t.closers, closeOnce)
 }
 
-func (t *downlinkTopology) disconnectWS() {
+func (t *downlinkTopology) disconnectWS() error {
+	ws := t.cWS
 	if t.closeWSOnce != nil {
 		t.closeWSOnce()
 		t.closeWSOnce = nil
 	}
 	t.cWS = nil
+	if err := ws.finalizeTransport(); err != nil {
+		return formatClientCloseError(ws, err)
+	}
+	return nil
 }
 
 func (t *downlinkTopology) reconnectWS(ctx context.Context, creds *credentials) error {
@@ -747,7 +788,12 @@ func (t *downlinkTopology) close() error {
 		return nil
 	}
 	t.closed = true
-	clients := []*downlinkClient{t.cWS, t.cKCP, t.cWrongSID, t.cWrongColor, t.c2, t.c1}
+	clients := make([]*downlinkClient, 0, 6+len(t.retiredClients))
+	clients = append(clients, t.cWS, t.cKCP, t.cWrongSID, t.cWrongColor, t.c2, t.c1)
+	for i := len(t.retiredClients) - 1; i >= 0; i-- {
+		clients = append(clients, t.retiredClients[i])
+	}
+	t.retiredClients = nil
 	for i := len(t.closers) - 1; i >= 0; i-- {
 		if t.closers[i] != nil {
 			t.closers[i]()
@@ -787,11 +833,7 @@ func (t *downlinkTopology) close() error {
 	}
 	for _, client := range clients {
 		if closeErr := client.finalizeTransport(); closeErr != nil {
-			var uid int64
-			if client != nil && client.roomClient != nil {
-				uid = client.uid
-			}
-			err = errors.Join(err, fmt.Errorf("释放客户端底层传输(uid=%d)失败: %w", uid, closeErr))
+			err = errors.Join(err, formatClientCloseError(client, closeErr))
 		}
 	}
 	if t.cancelClients != nil {
@@ -801,7 +843,7 @@ func (t *downlinkTopology) close() error {
 	return err
 }
 
-func startDownlinkTopology(ctx context.Context, until time.Time, creds *credentials) (*downlinkTopology, error) {
+func startDownlinkTopology(ctx context.Context, until time.Time, creds *credentials) (result *downlinkTopology, retErr error) {
 	targetDomain := gatewayDomain{sid: downlinkTargetSID, color: downlinkTargetColor, zone: demoZone}
 	wrongColorDomain := gatewayDomain{sid: downlinkTargetSID, color: downlinkWrongColor, zone: demoZone}
 	wrongSIDDomain := gatewayDomain{sid: downlinkWrongSID, color: downlinkTargetColor, zone: demoZone}
@@ -813,7 +855,8 @@ func startDownlinkTopology(ctx context.Context, until time.Time, creds *credenti
 	ok := false
 	defer func() {
 		if !ok {
-			_ = topo.close()
+			retErr = errors.Join(retErr, topo.close())
+			result = nil
 		}
 	}()
 
@@ -918,6 +961,10 @@ func runDownlinkToWithCloser(
 	if err := executeDownlinkSteps(ctx, topo, creds, invoke); err != nil {
 		return err
 	}
+	return finishDownlink(ctx, topo, out, afterClose)
+}
+
+func finishDownlink(ctx context.Context, topo *downlinkTopology, out io.Writer, afterClose func() error) error {
 	closeErr := topo.close()
 	if afterClose != nil {
 		closeErr = errors.Join(closeErr, afterClose())
@@ -989,7 +1036,9 @@ func executeDownlinkSteps(ctx context.Context, topo *downlinkTopology, creds *cr
 	if err := topo.cWS.expectNoPacket(ctx, downlinkQuietWindow); err != nil {
 		return fmt.Errorf("步骤 1 断连前旧 WS 静默校验失败: %w", err)
 	}
-	topo.disconnectWS()
+	if err := topo.disconnectWS(); err != nil {
+		return fmt.Errorf("步骤 1 关闭旧 WS 客户端失败: %w", err)
+	}
 	if err := waitDownlinkBroadcastCount(ctx, topo.gw1.svc, downlinkTargetColor, downlinkTargetSID, 2); err != nil {
 		return fmt.Errorf("步骤 1 断连旧 WS 后等待会话数 3->2 失败: %w", err)
 	}

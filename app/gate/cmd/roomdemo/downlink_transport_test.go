@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"net"
 	"net/http"
@@ -43,6 +44,20 @@ func waitDownlinkTransportSessions(ctx context.Context, svc *service.Service, wa
 		case <-ticker.C:
 		}
 	}
+}
+
+func isExpectedSupersededNoPacketErr(err error) bool {
+	if err == nil {
+		return true
+	}
+	if errors.Is(err, io.EOF) || errors.Is(err, net.ErrClosed) {
+		return true
+	}
+	var wsCloseErr *websocket.CloseError
+	if errors.As(err, &wsCloseErr) {
+		return wsCloseErr.Code == websocket.CloseNormalClosure || wsCloseErr.Code == websocket.CloseGoingAway
+	}
+	return false
 }
 
 func TestDownlinkTransportInputValidation(t *testing.T) {
@@ -701,11 +716,9 @@ func TestDownlinkCrossTransportSameUIDSupersedeLoopback(t *testing.T) {
 	require.Equal(t, 1, q1)
 	require.Zero(t, f1)
 	require.NoError(t, newWS.readNotice(ctx, downlinkNoticeFirst))
-	// Old TCP either times out silently or is closed; it must never receive a packet.
+	// Old TCP may only return a quiet-window timeout (nil) or a normal close error; never swallow parse/read errors.
 	oldTCPErr := oldTCP.expectNoPacket(ctx, 180*time.Millisecond)
-	if oldTCPErr != nil {
-		require.NotContains(t, oldTCPErr.Error(), "收到非预期下行包")
-	}
+	require.Truef(t, isExpectedSupersededNoPacketErr(oldTCPErr), "old TCP superseded check returned unexpected error: %v", oldTCPErr)
 
 	// 3. Disconnect old TCP: its cleanup must NOT remove the newer WS worker!
 	closeOldTCP()
@@ -732,9 +745,7 @@ func TestDownlinkCrossTransportSameUIDSupersedeLoopback(t *testing.T) {
 	require.Zero(t, f3)
 	require.NoError(t, newestKCP.readNotice(ctx, downlinkNoticeThird))
 	oldWSErr := newWS.expectNoPacket(ctx, 180*time.Millisecond)
-	if oldWSErr != nil {
-		require.NotContains(t, oldWSErr.Error(), "收到非预期下行包")
-	}
+	require.Truef(t, isExpectedSupersededNoPacketErr(oldWSErr), "old WS superseded check returned unexpected error: %v", oldWSErr)
 
 	// 5. Disconnect old WS: its cleanup must NOT remove the newest KCP worker!
 	closeNewWS()
@@ -938,5 +949,157 @@ func TestNewKCPTransportCloserLifecycle(t *testing.T) {
 		require.ErrorIs(t, err, wantErr)
 		require.Equal(t, int32(1), streamCalls.Load())
 		require.Equal(t, int32(1), sessionCalls.Load())
+	})
+}
+
+func TestNewConnCloserLifecycle(t *testing.T) {
+	t.Parallel()
+
+	t.Run("closes_once_caches_error_and_cancels_afterfunc", func(t *testing.T) {
+		t.Parallel()
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+
+		wantErr := errors.New("conn close failed")
+		var calls atomic.Int32
+		closeNow, finalize := newConnCloser(ctx, func() error {
+			calls.Add(1)
+			return wantErr
+		})
+
+		closeNow()
+		closeNow()
+		require.Equal(t, int32(1), calls.Load())
+
+		require.ErrorIs(t, finalize(), wantErr)
+		require.ErrorIs(t, finalize(), wantErr)
+		cancel()
+		require.Equal(t, int32(1), calls.Load())
+	})
+
+	t.Run("ctx_cancel_fallback_and_concurrent_finalize_preserve_first_error", func(t *testing.T) {
+		t.Parallel()
+		ctx, cancel := context.WithCancel(t.Context())
+		entered := make(chan struct{})
+		release := make(chan struct{})
+		wantErr := errors.New("fallback close error")
+		var calls atomic.Int32
+
+		closeNow, finalize := newConnCloser(ctx, func() error {
+			calls.Add(1)
+			close(entered)
+			<-release
+			return wantErr
+		})
+
+		cancel()
+		<-entered
+
+		closeDone := make(chan struct{})
+		go func() {
+			defer close(closeDone)
+			closeNow()
+		}()
+		finalizeErr := make(chan error, 1)
+		go func() {
+			finalizeErr <- finalize()
+		}()
+
+		close(release)
+		<-closeDone
+		require.ErrorIs(t, <-finalizeErr, wantErr)
+		require.Equal(t, int32(1), calls.Load())
+	})
+
+	t.Run("real_wsconn_close_error_captured_idempotently", func(t *testing.T) {
+		t.Parallel()
+		cliWS, _, cleanup := makeRealPipeWebSocketPair(t)
+		defer cleanup()
+
+		// Without a peer reading from net.Pipe, cliWS.Close() hits a real control-frame write timeout.
+		closeNow, finalize := newConnCloser(t.Context(), cliWS.Close)
+		client := &downlinkClient{
+			roomClient:     &roomClient{uid: downlinkWSUID},
+			conn:           cliWS,
+			closeTransport: finalize,
+		}
+
+		closeNow()
+		err1 := client.finalizeTransport()
+		err2 := client.finalizeTransport()
+		require.Error(t, err1)
+		require.ErrorContains(t, err1, "write close message failed")
+		require.Equal(t, err1, err2)
+	})
+}
+
+func TestIsExpectedSupersededNoPacketErr(t *testing.T) {
+	t.Parallel()
+
+	newFakeClient := func(decode func() (xnet.Pack, func(), error)) *downlinkClient {
+		return &downlinkClient{
+			roomClient: &roomClient{
+				uid:    301,
+				codec:  &fakeCodec{decode: decode},
+				cipher: xnet.NewUnCryptor(),
+			},
+			conn: &fakeDeadlineSetter{},
+		}
+	}
+
+	t.Run("accepts_quiet_timeout_and_normal_close_errors", func(t *testing.T) {
+		t.Parallel()
+		for _, tc := range []struct {
+			name string
+			err  error
+		}{
+			{name: "quiet_timeout", err: fakeTimeoutNetErr{}},
+			{name: "eof", err: fmt.Errorf("read pack len failed: %w", io.EOF)},
+			{name: "net_closed", err: fmt.Errorf("read pack len failed: %w", net.ErrClosed)},
+			{name: "ws_normal_closure", err: fmt.Errorf("connection closed: %w", &websocket.CloseError{Code: websocket.CloseNormalClosure})},
+			{name: "ws_going_away", err: fmt.Errorf("connection closed: %w", &websocket.CloseError{Code: websocket.CloseGoingAway})},
+		} {
+			c := newFakeClient(func() (xnet.Pack, func(), error) { return nil, nil, tc.err })
+			got := c.expectNoPacket(t.Context(), 30*time.Millisecond)
+			require.Truef(t, isExpectedSupersededNoPacketErr(got), "case=%s err=%v", tc.name, got)
+		}
+	})
+
+	t.Run("rejects_packet_parse_decrypt_abnormal_close_and_context_errors", func(t *testing.T) {
+		t.Parallel()
+		rawNotice, err := proto.Marshal(&pkt.Packet{
+			Mod:  service.PublicNoticeMod,
+			Seq:  service.PublicNoticeSeq,
+			Data: []byte(downlinkNoticeFirst),
+		})
+		require.NoError(t, err)
+		cPacket := newFakeClient(func() (xnet.Pack, func(), error) { return rawNotice, func() {}, nil })
+		require.False(t, isExpectedSupersededNoPacketErr(cPacket.expectNoPacket(t.Context(), 30*time.Millisecond)))
+
+		// Invalid protobuf payload must NOT masquerade as no-packet.
+		cBadProto := newFakeClient(func() (xnet.Pack, func(), error) { return xnet.Pack{0xff, 0xff, 0xff}, func() {}, nil })
+		require.False(t, isExpectedSupersededNoPacketErr(cBadProto.expectNoPacket(t.Context(), 30*time.Millisecond)))
+
+		for _, tc := range []struct {
+			name string
+			err  error
+		}{
+			{name: "unexpected_eof", err: io.ErrUnexpectedEOF},
+			{name: "invalid_pack_len", err: wsframe.ErrInvalidPackLen},
+			{name: "invalid_frame_type", err: wsconn.ErrInvalidFrameType},
+			{name: "ws_abnormal_closure", err: &websocket.CloseError{Code: websocket.CloseAbnormalClosure}},
+			{name: "ws_protocol_error", err: &websocket.CloseError{Code: websocket.CloseProtocolError}},
+			{name: "reset_by_peer", err: syscall.ECONNRESET},
+			{name: "broken_pipe", err: errors.New("broken pipe")},
+		} {
+			c := newFakeClient(func() (xnet.Pack, func(), error) { return nil, nil, tc.err })
+			got := c.expectNoPacket(t.Context(), 30*time.Millisecond)
+			require.Falsef(t, isExpectedSupersededNoPacketErr(got), "case=%s err=%v", tc.name, got)
+		}
+
+		canceled, cancel := context.WithCancel(t.Context())
+		cancel()
+		cCanceled := newFakeClient(func() (xnet.Pack, func(), error) { return nil, nil, io.EOF })
+		require.False(t, isExpectedSupersededNoPacketErr(cCanceled.expectNoPacket(canceled, 30*time.Millisecond)))
 	})
 }

@@ -564,7 +564,7 @@ func TestDownlinkTopologyReverseCleanupOrder(t *testing.T) {
 		topo.closers = append(topo.closers, func() { order = append(order, "cKCP") })
 
 		// Disconnecting WS1 invokes its closer exactly once before topology close.
-		topo.disconnectWS()
+		require.NoError(t, topo.disconnectWS())
 		require.Equal(t, []string{"cWS1"}, order)
 
 		// Reconnected WS2 closes first, then KCP/c1 closers, then server stop,
@@ -595,6 +595,309 @@ func TestDownlinkTopologyReverseCleanupOrder(t *testing.T) {
 		require.ErrorIs(t, err, wantErr)
 		require.ErrorContains(t, err, "释放客户端底层传输(uid=202)失败")
 		require.True(t, canceled)
+	})
+
+	t.Run("disconnect_ws_preserves_first_close_error_and_close_continues_all_cleanup", func(t *testing.T) {
+		t.Parallel()
+		var order []string
+		var ws1Calls, tcpCalls, kcpStreamCalls, kcpSessCalls int
+		wantWS1Err := errors.New("ws1 close control frame write failed")
+
+		closeTCP, finalizeTCP := newConnCloser(t.Context(), func() error {
+			tcpCalls++
+			order = append(order, "c1.close")
+			return nil
+		})
+		closeWS1, finalizeWS1 := newConnCloser(t.Context(), func() error {
+			ws1Calls++
+			order = append(order, "cWS1.close")
+			return wantWS1Err
+		})
+		closeKCP, finalizeKCP := newKCPTransportCloser(t.Context(), func() error {
+			kcpStreamCalls++
+			order = append(order, "cKCP.stream")
+			return nil
+		}, func() error {
+			kcpSessCalls++
+			order = append(order, "cKCP.session")
+			return nil
+		})
+
+		topo := &downlinkTopology{
+			gw1: &downlinkGateway{
+				withdraw: func() { order = append(order, "gw1.stop") },
+			},
+			c1: &downlinkClient{
+				roomClient:     &roomClient{uid: 17},
+				closeTransport: finalizeTCP,
+			},
+			cKCP: &downlinkClient{
+				roomClient:     &roomClient{uid: downlinkKCPUID},
+				closeTransport: finalizeKCP,
+			},
+			cancelClients: func() { order = append(order, "cancelClients") },
+		}
+		topo.closers = append(topo.closers, closeTCP)
+		topo.setWSClient(&downlinkClient{
+			roomClient:     &roomClient{uid: downlinkWSUID},
+			closeTransport: finalizeWS1,
+		}, closeWS1)
+		topo.closers = append(topo.closers, closeKCP)
+
+		err := topo.disconnectWS()
+		require.ErrorIs(t, err, wantWS1Err)
+		require.ErrorContains(t, err, "释放客户端底层传输(uid=201)失败")
+		require.Equal(t, 1, ws1Calls)
+		require.Nil(t, topo.cWS)
+
+		// Repeating disconnectWS after clearing cWS is a safe no-op.
+		require.NoError(t, topo.disconnectWS())
+		require.Equal(t, 1, ws1Calls)
+
+		// Remaining reverse cleanup still executes completely without double-closing WS1.
+		require.NoError(t, topo.close())
+		require.Equal(t, 1, ws1Calls)
+		require.Equal(t, 1, tcpCalls)
+		require.Equal(t, 1, kcpStreamCalls)
+		require.Equal(t, 1, kcpSessCalls)
+		require.Equal(t, []string{"cWS1.close", "cKCP.stream", "c1.close", "gw1.stop", "cKCP.session", "cancelClients"}, order)
+	})
+
+	t.Run("close_joins_ws_tcp_and_kcp_errors_without_aborting_cleanup", func(t *testing.T) {
+		t.Parallel()
+		var order []string
+		wantTCPErr := errors.New("tcp conn close failed")
+		wantWSErr := errors.New("ws2 conn close failed")
+		wantKCPStreamErr := errors.New("kcp stream close failed")
+		wantKCPSessErr := errors.New("kcp session close failed")
+
+		closeTCP, finalizeTCP := newConnCloser(t.Context(), func() error {
+			order = append(order, "c1.close")
+			return wantTCPErr
+		})
+		closeWS, finalizeWS := newConnCloser(t.Context(), func() error {
+			order = append(order, "cWS.close")
+			return wantWSErr
+		})
+		closeKCP, finalizeKCP := newKCPTransportCloser(t.Context(), func() error {
+			order = append(order, "cKCP.stream")
+			return wantKCPStreamErr
+		}, func() error {
+			order = append(order, "cKCP.session")
+			return wantKCPSessErr
+		})
+
+		topo := &downlinkTopology{
+			gw1: &downlinkGateway{
+				withdraw: func() { order = append(order, "gw1.stop") },
+			},
+			c1: &downlinkClient{
+				roomClient:     &roomClient{uid: 17},
+				closeTransport: finalizeTCP,
+			},
+			cKCP: &downlinkClient{
+				roomClient:     &roomClient{uid: downlinkKCPUID},
+				closeTransport: finalizeKCP,
+			},
+			cancelClients: func() { order = append(order, "cancelClients") },
+		}
+		topo.closers = append(topo.closers, closeTCP)
+		topo.closers = append(topo.closers, closeKCP)
+		topo.setWSClient(&downlinkClient{
+			roomClient:     &roomClient{uid: downlinkWSUID},
+			closeTransport: finalizeWS,
+		}, closeWS)
+
+		err := topo.close()
+		require.ErrorIs(t, err, wantWSErr)
+		require.ErrorIs(t, err, wantTCPErr)
+		require.ErrorIs(t, err, wantKCPStreamErr)
+		require.ErrorIs(t, err, wantKCPSessErr)
+		require.Equal(t, []string{"cWS.close", "cKCP.stream", "c1.close", "gw1.stop", "cKCP.session", "cancelClients"}, order)
+	})
+}
+
+func TestDownlinkClientCloseErrorAfterSessionDrainedEmitsNoSuccessMarkers(t *testing.T) {
+	t.Parallel()
+	creds, err := testCredentials()
+	require.NoError(t, err)
+
+	newTestGateway := func(t *testing.T, tag string, workerCount int, onStop func()) (*downlinkGateway, []*slowQueueWorker, func()) {
+		t.Helper()
+		g, withdraw := probe.NewLoopbackGate("", tag, time.Now().Add(5*time.Second))
+		domain := gatewayDomain{sid: downlinkTargetSID, color: downlinkTargetColor, zone: demoZone}
+		rt := &router.RouteTable{RouteTable: new(offlineDirectory)}
+		svc, svcErr := newDomainGatewayService(slog.New(slog.DiscardHandler), domain, rt, nil, nil, g, false)
+		require.NoError(t, svcErr)
+		gw := &downlinkGateway{
+			domain: domain,
+			svc:    svc,
+			withdraw: func() {
+				if onStop != nil {
+					onStop()
+				}
+				withdraw()
+			},
+		}
+		workers, cleanupWorkers, regErr := registerSlowBroadcastWorkers(t.Context(), gw, creds, workerCount)
+		require.NoError(t, regErr)
+		require.Equal(t, workerCount, svc.ActiveBroadcastSessions(downlinkTargetColor, downlinkTargetSID))
+		return gw, workers, func() {
+			cleanupWorkers()
+			withdraw()
+		}
+	}
+
+	t.Run("final_ws_and_tcp_close_errors_after_sessions_drop_to_zero", func(t *testing.T) {
+		t.Parallel()
+		var order []string
+		gw, workers, cleanupAll := newTestGateway(t, "close-err-drained-final", 2, func() {
+			order = append(order, "gw1.stop")
+		})
+		defer cleanupAll()
+
+		wantTCPErr := errors.New("tcp socket close failed after peer disconnect")
+		wantWSErr := errors.New("ws close control frame write timeout after peer disconnect")
+
+		closeTCP, finalizeTCP := newConnCloser(t.Context(), func() error {
+			order = append(order, "c1.close")
+			gw.svc.UnregisterBroadcastWorker(workers[0])
+			return wantTCPErr
+		})
+		closeWS, finalizeWS := newConnCloser(t.Context(), func() error {
+			order = append(order, "cWS.close")
+			gw.svc.UnregisterBroadcastWorker(workers[1])
+			return wantWSErr
+		})
+
+		topo := &downlinkTopology{
+			gw1:          gw,
+			drainTimeout: 200 * time.Millisecond,
+			c1: &downlinkClient{
+				roomClient:     &roomClient{uid: 17},
+				closeTransport: finalizeTCP,
+			},
+			closers:       []func(){closeTCP},
+			cancelClients: func() { order = append(order, "cancelClients") },
+		}
+		topo.setWSClient(&downlinkClient{
+			roomClient:     &roomClient{uid: downlinkWSUID},
+			closeTransport: finalizeWS,
+		}, closeWS)
+
+		var out bytes.Buffer
+		finishErr := finishDownlink(t.Context(), topo, &out, nil)
+		require.Zero(t, gw.svc.ActiveBroadcastSessions(downlinkTargetColor, downlinkTargetSID))
+		require.ErrorIs(t, finishErr, wantWSErr)
+		require.ErrorIs(t, finishErr, wantTCPErr)
+		require.NotErrorIs(t, finishErr, context.DeadlineExceeded)
+		require.Equal(t, []string{"cWS.close", "c1.close", "gw1.stop", "cancelClients"}, order)
+		require.Empty(t, out.String())
+		require.False(t, hasStandaloneLine(out.String(), downlinkSlowOKLine))
+		require.False(t, hasStandaloneLine(out.String(), downlinkTransportOKLine))
+		require.False(t, hasStandaloneLine(out.String(), downlinkOKLine))
+	})
+
+	t.Run("step1_disconnect_ws_error_after_session_count_drops_emits_no_success_markers", func(t *testing.T) {
+		t.Parallel()
+		var order []string
+		gw, workers, cleanupAll := newTestGateway(t, "close-err-drained-step1", 3, func() {
+			order = append(order, "gw1.stop")
+		})
+		defer cleanupAll()
+
+		wantWS1Err := errors.New("step1 ws close socket failure after unregister")
+		closeTCP, finalizeTCP := newConnCloser(t.Context(), func() error {
+			order = append(order, "c1.close")
+			gw.svc.UnregisterBroadcastWorker(workers[0])
+			return nil
+		})
+		closeWS1, finalizeWS1 := newConnCloser(t.Context(), func() error {
+			order = append(order, "cWS1.close")
+			gw.svc.UnregisterBroadcastWorker(workers[1])
+			return wantWS1Err
+		})
+		closeKCP, finalizeKCP := newKCPTransportCloser(t.Context(), func() error {
+			order = append(order, "cKCP.stream")
+			gw.svc.UnregisterBroadcastWorker(workers[2])
+			return nil
+		}, func() error {
+			order = append(order, "cKCP.session")
+			return nil
+		})
+
+		topo := &downlinkTopology{
+			gw1:          gw,
+			drainTimeout: 200 * time.Millisecond,
+			c1: &downlinkClient{
+				roomClient:     &roomClient{uid: 17},
+				closeTransport: finalizeTCP,
+			},
+			cKCP: &downlinkClient{
+				roomClient:     &roomClient{uid: downlinkKCPUID},
+				closeTransport: finalizeKCP,
+			},
+			closers:       []func(){closeTCP},
+			cancelClients: func() { order = append(order, "cancelClients") },
+		}
+		topo.setWSClient(&downlinkClient{
+			roomClient:     &roomClient{uid: downlinkWSUID},
+			closeTransport: finalizeWS1,
+		}, closeWS1)
+		topo.closers = append(topo.closers, closeKCP)
+
+		var out bytes.Buffer
+		runErr := func() (err error) {
+			defer func() { err = errors.Join(err, topo.close()) }()
+			if dErr := topo.disconnectWS(); dErr != nil {
+				return fmt.Errorf("步骤 1 关闭旧 WS 客户端失败: %w", dErr)
+			}
+			return finishDownlink(t.Context(), topo, &out, nil)
+		}()
+
+		require.Zero(t, gw.svc.ActiveBroadcastSessions(downlinkTargetColor, downlinkTargetSID))
+		require.ErrorIs(t, runErr, wantWS1Err)
+		require.NotErrorIs(t, runErr, context.DeadlineExceeded)
+		require.Equal(t, []string{"cWS1.close", "cKCP.stream", "c1.close", "gw1.stop", "cKCP.session", "cancelClients"}, order)
+		require.Empty(t, out.String())
+	})
+
+	t.Run("real_wsconn_close_error_after_session_drained_emits_no_success_markers", func(t *testing.T) {
+		t.Parallel()
+		var order []string
+		gw, workers, cleanupAll := newTestGateway(t, "real-wsconn-close-err-drained", 1, func() {
+			order = append(order, "gw1.stop")
+		})
+		defer cleanupAll()
+
+		cliWS, _, cleanupPair := makeRealPipeWebSocketPair(t)
+		defer cleanupPair()
+
+		// Without a peer reading from net.Pipe, the real WebSocketConn.Close() hits its control-frame
+		// write timeout while the server session count has already dropped 1 -> 0.
+		gw.svc.UnregisterBroadcastWorker(workers[0])
+		require.Zero(t, gw.svc.ActiveBroadcastSessions(downlinkTargetColor, downlinkTargetSID))
+
+		closeWS, finalizeWS := newConnCloser(t.Context(), cliWS.Close)
+		topo := &downlinkTopology{
+			gw1:           gw,
+			drainTimeout:  200 * time.Millisecond,
+			cancelClients: func() { order = append(order, "cancelClients") },
+		}
+		topo.setWSClient(&downlinkClient{
+			roomClient:     &roomClient{uid: downlinkWSUID},
+			conn:           cliWS,
+			closeTransport: finalizeWS,
+		}, closeWS)
+
+		var out bytes.Buffer
+		finishErr := finishDownlink(t.Context(), topo, &out, nil)
+		require.Error(t, finishErr)
+		require.ErrorContains(t, finishErr, "释放客户端底层传输(uid=201)失败")
+		require.ErrorContains(t, finishErr, "write close message failed")
+		require.NotErrorIs(t, finishErr, context.DeadlineExceeded)
+		require.Equal(t, []string{"gw1.stop", "cancelClients"}, order)
+		require.Empty(t, out.String())
 	})
 }
 

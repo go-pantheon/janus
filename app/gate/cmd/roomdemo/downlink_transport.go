@@ -329,43 +329,34 @@ func dialDownlinkWSWithHeaders(
 		HandshakeTimeout: downlinkHandshakeTimeout,
 	}
 	rawConn, resp, err := dialer.DialContext(ctx, u.String(), header)
+	var bodyCloseErr error
 	if resp != nil && resp.Body != nil {
-		_ = resp.Body.Close()
+		bodyCloseErr = resp.Body.Close()
 	}
 	if err != nil {
 		if resp != nil {
-			return nil, nil, fmt.Errorf("WebSocket 升级失败 (status=%d): %w", resp.StatusCode, err)
+			return nil, nil, errors.Join(fmt.Errorf("WebSocket 升级失败 (status=%d): %w", resp.StatusCode, err), bodyCloseErr)
 		}
-		return nil, nil, fmt.Errorf("WebSocket 连接失败: %w", err)
+		return nil, nil, errors.Join(fmt.Errorf("WebSocket 连接失败: %w", err), bodyCloseErr)
 	}
 
 	wsConn := wsconn.NewWebSocketConn(rawConn)
-	var closeOnce sync.Once
-	closeConn := func() {
-		closeOnce.Do(func() {
-			_ = wsConn.Close()
-		})
-	}
-	stop := context.AfterFunc(ctx, closeConn)
-	cleanup := func() {
-		stop()
-		closeConn()
+	cleanup, finalize := newConnCloser(ctx, wsConn.Close)
+	if bodyCloseErr != nil {
+		return nil, nil, errors.Join(fmt.Errorf("关闭 WebSocket 握手响应体失败: %w", bodyCloseErr), finalize())
 	}
 
 	if err := wsConn.SetReadDeadline(handshakeDeadline(ctx)); err != nil {
-		cleanup()
-		return nil, nil, err
+		return nil, nil, errors.Join(err, finalize())
 	}
 	rc := &roomClient{uid: uid, codec: wsframe.New(wsConn), cipher: xnet.NewUnCryptor()}
 	if err := handshakeWithSID(ctx, rc, downlinkTargetSID, ticket, creds.clientKey, creds.serverKey); err != nil {
-		cleanup()
-		return nil, nil, err
+		return nil, nil, errors.Join(err, finalize())
 	}
 	if err := wsConn.SetReadDeadline(time.Time{}); err != nil {
-		cleanup()
-		return nil, nil, err
+		return nil, nil, errors.Join(err, finalize())
 	}
-	return &downlinkClient{roomClient: rc, conn: wsConn}, cleanup, nil
+	return &downlinkClient{roomClient: rc, conn: wsConn, closeTransport: finalize}, cleanup, nil
 }
 
 func dialDownlinkKCP(ctx context.Context, addr string, uid int64, creds *credentials) (*downlinkClient, func(), error) {
@@ -397,8 +388,7 @@ func dialDownlinkKCP(ctx context.Context, addr string, uid int64, creds *credent
 
 	smuxSess, err := smux.Client(udpSess, configurer.CreateSmuxConfig())
 	if err != nil {
-		_ = udpSess.Close()
-		return nil, nil, fmt.Errorf("KCP 创建 smux 会话失败: %w", err)
+		return nil, nil, errors.Join(fmt.Errorf("KCP 创建 smux 会话失败: %w", err), udpSess.Close())
 	}
 	stream, err := smuxSess.OpenStream()
 	if err != nil {
