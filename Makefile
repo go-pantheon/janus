@@ -41,7 +41,7 @@ proto:
 # Generate api/client and api/server pb.go files.
 api:
 	python3 -B ../roma/tools/packet.py --client janus
-	buf generate --template=buf.gen.server.yaml
+	python3 -B ../roma/tools/packet.py --server janus
 
 .PHONY: build
 # Build app execute file. Use app=app_name to build specific service.

@@ -19,7 +19,7 @@ import (
 	"github.com/google/wire"
 )
 
-var ProviderSet = wire.NewSet(NewGatewayServiceFromEnv)
+var ProviderSet = wire.NewSet(NewWiredGatewayService)
 
 var _ xnet.Service = (*Service)(nil)
 
@@ -29,8 +29,13 @@ type Service struct {
 	encrypted bool
 	domain    authDomain
 
-	gateRT       *router.RouteTable
-	playerClient playerv1.TunnelServiceClient
+	gateRT              *router.RouteTable
+	playerClient        playerv1.TunnelServiceClient
+	crossProfileClient  playerv1.CrossServerProfileServiceClient
+	multiSID            bool
+	profileTargets      map[int64]struct{}
+	crossProfileTimeout time.Duration
+	grpcEndpoint        func() string
 
 	roomClient   roomv1.TunnelServiceClient
 	guildEnabled bool
@@ -124,15 +129,40 @@ func NewGatewayServiceForDomain(
 	return newGatewayServiceWithDomain(logger, label, gateRT, playerClient, roomClient, g, domain, guildEnabled), nil
 }
 
-// NewGatewayServiceFromEnv constructs the formal gateway Service from conf.Label
-// and startup environment variables (PANTHEON_SID and PANTHEON_GUILD).
-// Unset PANTHEON_SID defaults to SID=1 (non-explicit, permitting legacy zero-SID
-// tickets only when CS=0/1); explicit PANTHEON_SID (including "1") enforces strict mode.
-func NewGatewayServiceFromEnv(
+// NewGatewayServiceForDomainWithCrossProfile constructs a strict-domain Service
+// with explicit multi-SID and cross-server profile configuration, without reading
+// PANTHEON_SID, PANTHEON_MULTI_SID, or PANTHEON_PROFILE_TARGETS from process env.
+func NewGatewayServiceForDomainWithCrossProfile(
 	logger *slog.Logger,
 	label *conf.Label,
 	gateRT *router.RouteTable,
 	playerClient playerv1.TunnelServiceClient,
+	roomClient roomv1.TunnelServiceClient,
+	g *admission.Gate,
+	sid int64,
+	color string,
+	zone uint32,
+	cfg CrossServerProfileConfig,
+) (*Service, error) {
+	svc, err := NewGatewayServiceForDomain(logger, label, gateRT, playerClient, roomClient, g, sid, color, zone)
+	if err != nil {
+		return nil, err
+	}
+	if err := svc.ConfigureCrossServerProfile(cfg); err != nil {
+		return nil, err
+	}
+	return svc, nil
+}
+
+// NewWiredGatewayService constructs the production gateway Service via Wire,
+// injecting both the Player tunnel client and the cross-server profile unary client,
+// and resolving PANTHEON_SID, PANTHEON_MULTI_SID, PANTHEON_PROFILE_TARGETS, and PANTHEON_GUILD.
+func NewWiredGatewayService(
+	logger *slog.Logger,
+	label *conf.Label,
+	gateRT *router.RouteTable,
+	playerClient playerv1.TunnelServiceClient,
+	crossProfileClient playerv1.CrossServerProfileServiceClient,
 	roomClient roomv1.TunnelServiceClient,
 	g *admission.Gate,
 ) (*Service, error) {
@@ -147,11 +177,43 @@ func NewGatewayServiceFromEnv(
 	if err != nil {
 		return nil, err
 	}
+	multiSID, err := MultiSIDEnabled()
+	if err != nil {
+		return nil, err
+	}
+	targets, err := ResolveProfileTargetsFromEnv(sidCfg.ID, multiSID)
+	if err != nil {
+		return nil, err
+	}
 	guildEnabled, err := GuildEnabled()
 	if err != nil {
 		return nil, err
 	}
-	return newGatewayServiceWithDomain(logger, label, gateRT, playerClient, roomClient, g, domain, guildEnabled), nil
+	svc := newGatewayServiceWithDomain(logger, label, gateRT, playerClient, roomClient, g, domain, guildEnabled)
+	if err := svc.ConfigureCrossServerProfile(CrossServerProfileConfig{
+		MultiSID: multiSID,
+		Targets:  targets,
+		Client:   crossProfileClient,
+	}); err != nil {
+		return nil, err
+	}
+	return svc, nil
+}
+
+// NewGatewayServiceFromEnv constructs the formal gateway Service from conf.Label
+// and startup environment variables (PANTHEON_SID, PANTHEON_MULTI_SID,
+// PANTHEON_PROFILE_TARGETS, and PANTHEON_GUILD).
+// Unset PANTHEON_SID defaults to SID=1 (non-explicit, permitting legacy zero-SID
+// tickets only when CS=0/1); explicit PANTHEON_SID (including "1") enforces strict mode.
+func NewGatewayServiceFromEnv(
+	logger *slog.Logger,
+	label *conf.Label,
+	gateRT *router.RouteTable,
+	playerClient playerv1.TunnelServiceClient,
+	roomClient roomv1.TunnelServiceClient,
+	g *admission.Gate,
+) (*Service, error) {
+	return NewWiredGatewayService(logger, label, gateRT, playerClient, nil, roomClient, g)
 }
 
 // The process graph supplies one admission boundary for all three transports.

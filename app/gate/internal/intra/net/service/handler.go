@@ -100,9 +100,30 @@ func (s *Service) Handle(ctx context.Context, ss xnet.Session, th xnet.TunnelMan
 		}
 	}
 
+	// Reject fragmented or misrouted (User, 5) cross-server profile frames BEFORE
+	// decompression so malformed packets never decompress or touch Player tunnels.
+	if isCrossServerProfilePacket(p) {
+		if p.FragId != 0 || p.FragCount != 0 || p.FragIndex != 0 {
+			recordReject(rec, cont, slimetric.OpOther, start)
+			return errors.New("cross-server profile forbids fragmentation")
+		}
+		if p.RouteId != 0 {
+			recordReject(rec, cont, slimetric.OpOther, start)
+			return errors.New("cross-server profile requires route_id 0")
+		}
+		if p.DataVersion != 0 {
+			recordReject(rec, cont, slimetric.OpOther, start)
+			return errors.New("cross-server profile requires data_version 0")
+		}
+	}
+
 	if err = decodePacket(ss, p); err != nil {
 		recordReject(rec, cont, slimetric.OpOther, start)
 		return err
+	}
+
+	if isCrossServerProfilePacket(p) {
+		return s.handleCrossServerProfile(ctx, ss, th, p, start)
 	}
 
 	tp, _, err := s.TunnelType(p.Mod)
@@ -228,7 +249,7 @@ func (s *Service) handleRejected(
 // A handler error tears down the entire worker, including any queued replies.
 // Refuse the packet locally without opening or evicting a tunnel.
 func (s *Service) unavailable(ctx context.Context, ss xnet.Session, th xnet.TunnelManager, p *clipkt.Packet) error {
-	w, ok := th.(roomResponder)
+	w, ok := th.(guardedPusher)
 	if !ok {
 		return admission.ErrClosed
 	}

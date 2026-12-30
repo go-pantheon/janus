@@ -238,7 +238,7 @@ func TestLateOldStreamDeliveryAfterIdleRebind(t *testing.T) {
 				require.NotNil(t, newBinding)
 				require.NotSame(t, oldBinding, newBinding)
 				routes.mu.Lock()
-				entry := routes.entries[routeKey{color: "blue", kind: int32(tunnels.RoomTunnelType), oid: oid}]
+				entry := routes.entries[routeKey{color: "blue", sid: 1, kind: int32(tunnels.RoomTunnelType), oid: oid}]
 				var active *binding
 				if entry != nil {
 					active = entry.sessions[17]

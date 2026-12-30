@@ -42,6 +42,7 @@ func initApp(confServer *conf.Server, label *conf.Label, registry *conf.Registry
 		return nil, nil, err
 	}
 	tunnelServiceClient := player.NewClient(conn)
+	crossServerProfileServiceClient := player.NewCrossServerProfileClient(conn)
 	roomConn, cleanup4, err := client.OpenRoom(discovery, gate)
 	if err != nil {
 		cleanup3()
@@ -50,7 +51,7 @@ func initApp(confServer *conf.Server, label *conf.Label, registry *conf.Registry
 		return nil, nil, err
 	}
 	intrav1TunnelServiceClient := room.NewClient(roomConn)
-	serviceService, err := service.NewGatewayServiceFromEnv(logger, label, routeTable, tunnelServiceClient, intrav1TunnelServiceClient, gate)
+	serviceService, err := service.NewWiredGatewayService(logger, label, routeTable, tunnelServiceClient, crossServerProfileServiceClient, intrav1TunnelServiceClient, gate)
 	if err != nil {
 		cleanup4()
 		cleanup3()

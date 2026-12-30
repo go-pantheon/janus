@@ -16,6 +16,10 @@ func NewClient(conn *Conn) intrav1.TunnelServiceClient {
 	return intrav1.NewTunnelServiceClient(conn.ClientConnInterface)
 }
 
+func NewCrossServerProfileClient(conn *Conn) intrav1.CrossServerProfileServiceClient {
+	return intrav1.NewCrossServerProfileServiceClient(conn.ClientConnInterface)
+}
+
 type Conn struct {
 	*conn.Conn
 }

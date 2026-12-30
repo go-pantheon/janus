@@ -161,7 +161,7 @@ func TestRouteRechecksBootAfterWaitingForLock(t *testing.T) {
 	t.Parallel()
 	l, g := admittedLink(t)
 	r := l.routes
-	v, err := r.acquire(l.ctx, routeKey{l.Color(), l.Type(), l.OID()})
+	v, err := r.acquire(l.ctx, routeKey{color: l.Color(), sid: l.routeSID(), kind: l.Type(), oid: l.OID()})
 	require.NoError(t, err)
 	defer func() { <-v.gate; r.release(v, nil) }()
 	old := l.current

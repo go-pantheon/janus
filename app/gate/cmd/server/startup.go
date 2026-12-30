@@ -428,7 +428,15 @@ func parseStartupEnv() (mode, pod, cluster, stage string, err error) {
 	if mode != "" && mode != "verify" {
 		return "", "", "", stageMode, errors.New("gateway does not initialize schemas")
 	}
-	if _, err := service.ResolveServerIDFromEnv(); err != nil {
+	sidCfg, err := service.ResolveServerIDFromEnv()
+	if err != nil {
+		return "", "", "", stageConfigRequired, err
+	}
+	multiSID, err := service.MultiSIDEnabled()
+	if err != nil {
+		return "", "", "", stageConfigRequired, err
+	}
+	if _, err := service.ResolveProfileTargetsFromEnv(sidCfg.ID, multiSID); err != nil {
 		return "", "", "", stageConfigRequired, err
 	}
 	if _, err := pushv1.BroadcastCallersFromEnv(); err != nil {

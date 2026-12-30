@@ -25,6 +25,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/go-kratos/kratos/v3/registry"
 	"github.com/go-pantheon/fabrica-kit/profile"
 	"github.com/go-pantheon/fabrica-kit/xcontext"
 	tcp "github.com/go-pantheon/fabrica-net/tcp/server"
@@ -962,8 +963,32 @@ func sidStopGateway(srv *tcp.Server) error {
 	return srv.WaitCleanup(ctx)
 }
 
+func sidDialDiscovery(svc staticService, targetSID int64) (registry.Discovery, error) {
+	if targetSID <= 0 || targetSID == sidDefaultID {
+		return svc, nil
+	}
+	return newMultiSIDPlayerDiscovery([]multiSIDNode{{
+		service: playerService,
+		addr:    svc.addr,
+		boot:    svc.boot,
+		sid:     targetSID,
+	}})
+}
+
 func sidDialPlayer(ctx context.Context, svc staticService, g *admission.Gate, label string) (*grpc.ClientConn, *sidObservedPlayer, error) {
-	conn, err := routing.Dial(svc, playerService, 0, g, grpc.WithNoProxy())
+	targetSID := sidDefaultID
+	if domain, err := sidParseServerID(); err == nil {
+		targetSID = domain.id
+	}
+	return sidDialPlayerForSID(ctx, svc, targetSID, g, label)
+}
+
+func sidDialPlayerForSID(ctx context.Context, svc staticService, targetSID int64, g *admission.Gate, label string) (*grpc.ClientConn, *sidObservedPlayer, error) {
+	disc, err := sidDialDiscovery(svc, targetSID)
+	if err != nil {
+		return nil, nil, fmt.Errorf("%s: %w", label, err)
+	}
+	conn, err := routing.Dial(disc, playerService, 0, g, grpc.WithNoProxy())
 	if err != nil {
 		return nil, nil, fmt.Errorf("%s: %w", label, err)
 	}
@@ -1012,13 +1037,13 @@ func sidRunWithCredentials(
 	wrongGate, withdrawWrong := probe.NewLoopbackGate(wrong.boot, "", until)
 	defer withdrawWrong()
 
-	goodCC, goodObs, err := sidDialPlayer(ctx, good, goodGate, "目标 Player")
+	goodCC, goodObs, err := sidDialPlayerForSID(ctx, good, domain.id, goodGate, "目标 Player")
 	if err != nil {
 		return err
 	}
 	defer func() { err = errors.Join(err, goodCC.Close()) }()
 
-	wrongCC, wrongObs, err := sidDialPlayer(ctx, wrong, wrongGate, "错服 Player")
+	wrongCC, wrongObs, err := sidDialPlayerForSID(ctx, wrong, domain.id, wrongGate, "错服 Player")
 	if err != nil {
 		return err
 	}

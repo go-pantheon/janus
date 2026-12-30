@@ -19,7 +19,7 @@ import (
 
 var ProviderSet = wire.NewSet(
 	NewDiscovery,
-	OpenPlayer, player.NewClient,
+	OpenPlayer, player.NewClient, player.NewCrossServerProfileClient,
 	OpenRoom, room.NewClient,
 	gate.NewRouteTable,
 )

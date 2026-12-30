@@ -147,6 +147,8 @@ func clearGateStartupEnv(t *testing.T) {
 	for _, key := range []string{
 		"PANTHEON_SCHEMA_MODE",
 		service.ServerIDEnv,
+		service.MultiSIDEnv,
+		service.ProfileTargetsEnv,
 		"PANTHEON_GATE_BROADCAST_CALLERS",
 		service.GuildEnabledEnv,
 		"PANTHEON_POD_IP",
@@ -316,6 +318,29 @@ func TestStartGateValidationBeforeControlListener(t *testing.T) {
 	require.Zero(t, listenCalls)
 	t.Setenv(service.ServerIDEnv, "1")
 	require.NoError(t, os.Unsetenv(service.ServerIDEnv))
+
+	// Invalid PANTHEON_MULTI_SID and PANTHEON_PROFILE_TARGETS must fail before control listen.
+	t.Setenv(service.MultiSIDEnv, "0")
+	_, stage, err = startGate(nil, deps)
+	require.Error(t, err)
+	require.Equal(t, stageConfigRequired, stage)
+	require.Zero(t, listenCalls)
+	require.NoError(t, os.Unsetenv(service.MultiSIDEnv))
+
+	t.Setenv(service.ProfileTargetsEnv, "7")
+	_, stage, err = startGate(nil, deps)
+	require.Error(t, err)
+	require.Equal(t, stageConfigRequired, stage)
+	require.Zero(t, listenCalls)
+
+	t.Setenv(service.MultiSIDEnv, "1")
+	t.Setenv(service.ProfileTargetsEnv, "1")
+	_, stage, err = startGate(nil, deps)
+	require.Error(t, err)
+	require.Equal(t, stageConfigRequired, stage)
+	require.Zero(t, listenCalls)
+	require.NoError(t, os.Unsetenv(service.MultiSIDEnv))
+	require.NoError(t, os.Unsetenv(service.ProfileTargetsEnv))
 
 	// Invalid label color or out-of-range zone must fail before control listen.
 	badColorSnap := validTestSnapshot()
@@ -682,6 +707,28 @@ func TestGateBinaryStartupSubprocessContracts(t *testing.T) {
 		require.Empty(t, stdout)
 		require.Equal(t, "gate startup failed stage=config_required\n", stderr)
 		require.NotContains(t, stderr, sidSentinel)
+	}
+
+	const multiSentinel = "MULTI_SID_SENTINEL_88888"
+	for _, badMulti := range []string{"", "0", "true", " 1", multiSentinel} {
+		code, stdout, stderr = runBin([]string{"-conf", emptyObjDir}, service.MultiSIDEnv+"="+badMulti)
+		require.NotZero(t, code, "badMulti=%q", badMulti)
+		require.Empty(t, stdout)
+		require.Equal(t, "gate startup failed stage=config_required\n", stderr)
+		require.NotContains(t, stderr, multiSentinel)
+	}
+
+	const targetSentinel = "PROFILE_TARGET_SENTINEL_99999"
+	code, stdout, stderr = runBin([]string{"-conf", emptyObjDir}, service.ProfileTargetsEnv+"=7")
+	require.NotZero(t, code)
+	require.Empty(t, stdout)
+	require.Equal(t, "gate startup failed stage=config_required\n", stderr)
+	for _, badTargets := range []string{"", "1", "7,7", "07", " 7", targetSentinel} {
+		code, stdout, stderr = runBin([]string{"-conf", emptyObjDir}, service.MultiSIDEnv+"=1", service.ProfileTargetsEnv+"="+badTargets)
+		require.NotZero(t, code, "badTargets=%q", badTargets)
+		require.Empty(t, stdout)
+		require.Equal(t, "gate startup failed stage=config_required\n", stderr)
+		require.NotContains(t, stderr, targetSentinel)
 	}
 
 	// 7. Complete valid config with bad Redis/etcd sentinel addresses -> stage=dependency_init, zero DSN/password/xlog leak.

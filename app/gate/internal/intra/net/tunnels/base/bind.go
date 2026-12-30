@@ -79,13 +79,23 @@ func (b *binding) matches(f Frame) bool {
 		e.Uid == b.envelope.Uid && tokenOf(e) == tokenOf(b.envelope)
 }
 
+func (l *Link) routeSID() int64 {
+	if l.tunnelType == tunnels.GuildTunnelType {
+		return 0
+	}
+	if ss := l.Session(); ss != nil && ss.SID() > 0 {
+		return ss.SID()
+	}
+	return 1
+}
+
 func (l *Link) bind(mod, seq int32, list bool) (*binding, error) {
 	if list {
 		return l.connect(mod, seq, true, "")
 	}
 	ctx, cancel := context.WithTimeout(l.ctx, 6*time.Second)
 	defer cancel()
-	v, err := l.routes.acquire(ctx, routeKey{l.Color(), l.Type(), l.OID()})
+	v, err := l.routes.acquire(ctx, routeKey{color: l.Color(), sid: l.routeSID(), kind: l.Type(), oid: l.OID()})
 	if err != nil {
 		return nil, err
 	}
@@ -110,7 +120,13 @@ func (l *Link) connect(mod, seq int32, list bool, preferred string) (*binding, e
 	var redirect string
 	var last error
 	for attempt := 0; attempt < 3; attempt++ {
-		a := &routing.Attempt{Gate: l.routes.Admission, Preferred: preferred, Redirect: redirect, Tried: tried}
+		a := &routing.Attempt{
+			Gate:           l.routes.Admission,
+			Preferred:      preferred,
+			Redirect:       redirect,
+			Tried:          tried,
+			CrossServerSID: l.tunnelType == tunnels.GuildTunnelType,
+		}
 		b, sendAttempted, err := l.handshake(a, mod, seq, list)
 		if err != nil {
 			if errors.Is(err, admission.ErrClosed) {

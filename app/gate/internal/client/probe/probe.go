@@ -30,15 +30,19 @@ import (
 )
 
 const (
-	player = "roma.player.service"
-	room   = "roma.room.service"
-	gate   = "janus.gate.interface"
+	player        = "roma.player.service"
+	room          = "roma.room.service"
+	gate          = "janus.gate.interface"
+	sidKey        = "pantheon.sid"
+	sidEnv        = "PANTHEON_SID"
+	defaultSIDVal = int64(1)
 )
 
 type observer struct {
 	client             *clientv3.Client
 	discovery          registry.Discovery
 	env, color, source string
+	sid                int64
 }
 
 type scopeKey struct {
@@ -58,12 +62,21 @@ func Eligible(g *admission.Gate, service, boot string) bool {
 }
 
 func (k scopeKey) publish(check admission.Check, boots map[string]time.Time) {
+	k.publishScoped(check, boots, nil)
+}
+
+func (k scopeKey) publishScoped(check admission.Check, boots map[string]time.Time, ownBoots map[string]bool) {
 	now := time.Now()
 	var latest time.Time
 	for boot, until := range boots {
 		if !now.Before(until) {
 			delete(boots, boot)
-		} else if latest.Before(until) {
+			continue
+		}
+		if ownBoots != nil && !ownBoots[boot] {
+			continue
+		}
+		if latest.Before(until) {
 			latest = until
 		}
 	}
@@ -76,14 +89,42 @@ func (k scopeKey) publish(check admission.Check, boots map[string]time.Time) {
 	})
 }
 
+func parseCanonicalSID(raw string) (int64, bool) {
+	if raw == "" || raw[0] < '1' || raw[0] > '9' {
+		return 0, false
+	}
+	sid, err := strconv.ParseInt(raw, 10, 64)
+	if err != nil || sid <= 0 || strconv.FormatInt(sid, 10) != raw {
+		return 0, false
+	}
+	return sid, true
+}
+
+func instanceSID(md map[string]string) (int64, bool) {
+	raw, ok := md[sidKey]
+	if !ok {
+		return defaultSIDVal, true
+	}
+	return parseCanonicalSID(raw)
+}
+
+func resolveObserverSID() (int64, bool) {
+	raw, ok := os.LookupEnv(sidEnv)
+	if !ok {
+		return defaultSIDVal, true
+	}
+	return parseCanonicalSID(raw)
+}
+
 // Start uses the deployment's stable NODE identity. Processes without NODE on
 // the same host share a single vote, including during rolling restarts.
 func Start(c *clientv3.Client, d registry.Discovery, g *admission.Gate) func() {
-	o := observer{client: c, discovery: d, env: profile.Profile(), color: profile.Color(), source: profile.NodeName()}
+	ownSID, sidOK := resolveObserverSID()
+	o := observer{client: c, discovery: d, env: profile.Profile(), color: profile.Color(), source: profile.NodeName(), sid: ownSID}
 	if o.source == "" {
 		o.source, _ = os.Hostname()
 	}
-	if profile.ServiceName() != gate || !segment(o.env) || !segment(o.color) || !segment(o.source) {
+	if !sidOK || profile.ServiceName() != gate || !segment(o.env) || !segment(o.color) || !segment(o.source) {
 		slog.Warn("gateway probes disabled: missing observer identity or scope")
 		return func() {}
 	}
@@ -100,7 +141,8 @@ func Start(c *clientv3.Client, d registry.Discovery, g *admission.Gate) func() {
 				case <-ctx.Done():
 					return
 				case <-ticker.C:
-					key.publish(check, o.sweep(ctx, service))
+					boots, ownBoots := o.sweepScoped(ctx, service)
+					key.publishScoped(check, boots, ownBoots)
 				}
 			}
 		})
@@ -112,11 +154,29 @@ func segment(s string) bool {
 	return s != "" && s != "." && s != ".." && !strings.ContainsAny(s, "/\x00")
 }
 
+type peerEntry struct {
+	addr string
+	sid  int64
+}
+
 func peers(list []*registry.ServiceInstance, env, color, service string) map[string]string {
-	byBoot := make(map[string]string)
+	entries := peersWithSID(list, env, color, service)
+	out := make(map[string]string, len(entries))
+	for boot, entry := range entries {
+		out[boot] = entry.addr
+	}
+	return out
+}
+
+func peersWithSID(list []*registry.ServiceInstance, env, color, service string) map[string]peerEntry {
+	byBoot := make(map[string]peerEntry)
 	byAddr := make(map[string]string)
 	for _, in := range list {
 		if in == nil || in.Name != service || in.Metadata[profile.ProfileKey] != env {
+			continue
+		}
+		sid, sidOK := instanceSID(in.Metadata)
+		if !sidOK {
 			continue
 		}
 		boot, addr := in.Metadata["pantheon.boot"], address(in.Endpoints)
@@ -127,15 +187,15 @@ func peers(list []*registry.ServiceInstance, env, color, service string) map[str
 		byAddr[addr] = boot
 		_, duplicate := byBoot[boot]
 		if shared {
-			byBoot[other] = ""
+			byBoot[other] = peerEntry{}
 		}
 		if shared || duplicate || in.Metadata[profile.ColorKey] != color {
 			addr = ""
 		}
-		byBoot[boot] = addr
+		byBoot[boot] = peerEntry{addr: addr, sid: sid}
 	}
-	for id, addr := range byBoot {
-		if addr == "" {
+	for id, entry := range byBoot {
+		if entry.addr == "" {
 			delete(byBoot, id)
 		}
 	}
@@ -172,47 +232,52 @@ type target struct {
 	until             time.Time
 }
 
-func (o observer) sweep(parent context.Context, service string) map[string]time.Time {
+func (o observer) sweepScoped(parent context.Context, service string) (map[string]time.Time, map[string]bool) {
 	ctx, cancel := context.WithTimeout(parent, time.Second)
 	defer cancel()
 	list, err := o.discovery.GetService(ctx, service)
 	if err != nil {
-		return nil
+		return nil, nil
 	}
-	nodes := peers(list, o.env, o.color, service)
+	nodes := peersWithSID(list, o.env, o.color, service)
 	if len(nodes) == 0 {
-		return nil
+		return nil, nil
 	}
 	scope := o.env + "/" + service + "/" + o.color + "/"
 	prefix := "/pantheon/challenges/" + scope
 	challenges, err := o.client.Get(ctx, prefix, clientv3.WithPrefix())
 	if err != nil {
-		return nil
+		return nil, nil
 	}
 	batch := make([]target, 0, len(nodes))
+	ownBoots := make(map[string]bool, len(nodes))
 	for _, row := range challenges.Kvs {
 		id := strings.TrimPrefix(string(row.Key), prefix)
-		if addr := nodes[id]; addr != "" && row.Lease != 0 && segment(string(row.Value)) {
-			batch = append(batch, target{boot: id, addr: addr, nonce: string(row.Value)})
+		if entry, ok := nodes[id]; ok && entry.addr != "" && row.Lease != 0 && segment(string(row.Value)) {
+			batch = append(batch, target{boot: id, addr: entry.addr, nonce: string(row.Value)})
+			if o.sid <= 0 || entry.sid == o.sid {
+				ownBoots[id] = true
+			}
 		}
 	}
 	if len(batch) == 0 || ctx.Err() != nil {
-		return nil
+		return nil, nil
 	}
 	lease, err := o.client.Grant(ctx, 5)
 	if err != nil || lease.ID == 0 || lease.ClusterId != challenges.Header.ClusterId {
-		return nil
+		return nil, nil
 	}
 	// Keep the observer identity separately authorizable in etcd. The lease
 	// is shared by its votes in this sweep and never renewed.
 	identity := scope + o.source + "/" + strconv.FormatInt(int64(lease.ID), 10)
 	if _, err := o.client.Put(ctx, "/pantheon/observers/"+identity, gate, clientv3.WithLease(lease.ID)); err != nil {
-		return nil
+		return nil, nil
 	}
 	challenge(ctx, batch, service, o.color, identity)
-	return reportBatch(ctx, batch, func(t target, evidence string) bool {
+	boots := reportBatch(ctx, batch, func(t target, evidence string) bool {
 		return o.report(ctx, scope, t, evidence, lease.ID)
 	})
+	return boots, ownBoots
 }
 
 // A closed boot is still a healthy witness. Commit the challenge vote

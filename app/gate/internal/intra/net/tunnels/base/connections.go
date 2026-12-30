@@ -33,7 +33,14 @@ type connection struct {
 	connected  atomic.Bool
 }
 
-var errRetired = errors.New("inactive gateway connection")
+var (
+	errRetired = errors.New("inactive gateway connection")
+	closedDone = func() chan struct{} {
+		ch := make(chan struct{})
+		close(ch)
+		return ch
+	}()
+)
 
 // Authenticated reserves an order, not the right to send. Handshake writes
 // can finish out of order. Keep the watermark while any candidate is alive.
@@ -104,6 +111,15 @@ func (r *Routes) CheckSession(ss xnet.Session) error {
 		return errRetired
 	}
 	return nil
+}
+
+// SessionDone returns a channel that closes when ss is retired or disconnected.
+func (r *Routes) SessionDone(ss xnet.Session) <-chan struct{} {
+	c, ok := ss.(*connection)
+	if !ok || c.owner != r || !c.connected.Load() {
+		return closedDone
+	}
+	return c.ctx.Done()
 }
 
 // TunnelContext makes connection retirement synchronous with route publication.

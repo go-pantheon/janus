@@ -283,6 +283,9 @@ func (l *Link) validateIssuePacket(p xnet.PacketMessage) error {
 	if l.tunnelType != tunnels.GuildTunnelType && p.GetMod() == GuildMod {
 		return errors.New("guild packet cannot use non-guild tunnel")
 	}
+	if p.GetMod() == int32(climod.ModuleID_User) && p.GetSeq() == int32(cliseq.UserSeq_CrossServerProfile) {
+		return errors.New("cross-server profile cannot use tunnel")
+	}
 	if l.tunnelType == tunnels.GuildTunnelType {
 		if p.GetMod() != GuildMod || !ValidGuildSeq(p.GetSeq()) ||
 			p.GetDataVersion() != 0 || p.GetFragId() != 0 || p.GetFragCount() != 0 || p.GetFragIndex() != 0 {

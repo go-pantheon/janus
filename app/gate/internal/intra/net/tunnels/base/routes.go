@@ -22,6 +22,7 @@ type Routes struct {
 
 type routeKey struct {
 	color string
+	sid   int64
 	kind  int32
 	oid   int64
 }
