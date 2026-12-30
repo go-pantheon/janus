@@ -46,17 +46,19 @@ func (r *Registration) OnRegistered(fn func() error) {
 	}
 }
 
+var errRegistrationAborted = errors.New("gateway registration aborted")
+
 func (r *Registration) notifyRegistered(ctx, startup context.Context) error {
 	if r.onRegistered == nil {
 		return nil
 	}
 	if startup.Err() != nil || r.ctx.Err() != nil || ctx.Err() != nil {
-		return context.Canceled
+		return errRegistrationAborted
 	}
 	state := r.gate.Status().State
 	if r.gate.Err() != nil || r.gate.MonitorError() != nil ||
 		state == "draining" || state == "drained" || state == "failed" {
-		return context.Canceled
+		return errRegistrationAborted
 	}
 	return r.onRegistered()
 }

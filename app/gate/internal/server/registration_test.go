@@ -762,7 +762,7 @@ func TestRegistrationOnRegisteredGateRaces(t *testing.T) {
 		reg = newRegistration(g, rr, func(context.Context) bool { return true }, func(context.Context, *registry.ServiceInstance) bool { return true })
 		reg.OnRegistered(func() error { opened.Add(1); return nil })
 		app := kratos.New(kratos.ID(g.ID()), kratos.Endpoint(endpoint), kratos.Server(reg))
-		require.Error(t, app.Run())
+		require.ErrorIs(t, app.Run(), errRegistrationAborted)
 		require.Zero(t, opened.Load())
 		require.Equal(t, int32(1), rr.deregister.Load())
 	}
@@ -779,7 +779,7 @@ func TestRegistrationOnRegisteredGateRaces(t *testing.T) {
 		reg := newRegistration(g, rr, func(context.Context) bool { return true }, func(context.Context, *registry.ServiceInstance) bool { return true })
 		reg.OnRegistered(func() error { opened.Add(1); return nil })
 		app := kratos.New(kratos.ID(g.ID()), kratos.Endpoint(endpoint), kratos.Server(reg))
-		require.Error(t, app.Run())
+		require.ErrorIs(t, app.Run(), errRegistrationAborted)
 		require.Zero(t, opened.Load())
 		require.Equal(t, int32(1), rr.deregister.Load())
 	}
@@ -795,7 +795,7 @@ func TestRegistrationOnRegisteredGateRaces(t *testing.T) {
 		reg := newRegistration(g, rr, func(context.Context) bool { return true }, func(context.Context, *registry.ServiceInstance) bool { return true })
 		reg.OnRegistered(func() error { opened.Add(1); return nil })
 		app := kratos.New(kratos.ID(g.ID()), kratos.Endpoint(endpoint), kratos.Server(reg))
-		require.Error(t, app.Run())
+		require.ErrorIs(t, app.Run(), errRegistrationAborted)
 		require.Zero(t, opened.Load())
 		require.Equal(t, int32(1), rr.deregister.Load())
 	}
