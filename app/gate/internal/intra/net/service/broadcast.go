@@ -11,15 +11,17 @@ import (
 
 	"github.com/go-pantheon/fabrica-net/xnet"
 	"github.com/go-pantheon/janus/app/gate/internal/admission"
+	climod "github.com/go-pantheon/janus/gen/api/client/module"
 	clipkt "github.com/go-pantheon/janus/gen/api/client/packet"
+	cliseq "github.com/go-pantheon/janus/gen/api/client/sequence"
 	"google.golang.org/protobuf/proto"
 )
 
 const (
-	// PublicNoticeMod is the frozen client downlink module ID for public announcements.
-	PublicNoticeMod int32 = 7
-	// PublicNoticeSeq is the frozen sequence ID for a single plain-text public announcement.
-	PublicNoticeSeq int32 = 1
+	// PublicNoticeMod is the registered client downlink module ID for public announcements.
+	PublicNoticeMod = int32(climod.ModuleID_Announcement)
+	// PublicNoticeSeq is the registered sequence ID for a single plain-text public announcement.
+	PublicNoticeSeq = int32(cliseq.AnnouncementSeq_PublicNotice)
 	// MaxPublicNoticeBytes bounds the UTF-8 plain-text announcement payload.
 	MaxPublicNoticeBytes = 1024
 

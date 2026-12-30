@@ -62,7 +62,7 @@ Player 客户端按服务发现结果拨号，网关不再构造 Player 的 Redi
 
 同一 Janus 的 TCP 和 WS 共用一张会话表，按颜色和 UID 隔离。认证时保留连接顺序，握手回复写完才生效。倒序完成的旧握手不能夺回连接。切换会取消旧隧道，包括正在绑定的请求。网关在出队、加密之前复核当时入队的绑定对象。已经交给传输层的字节无法撤回。不同网关之间不共享会话计数器，不能用这个机制实现全局单点登录或支付撤权。
 
-同一条隧道内，主动推送使用空命令 ID，内部 Index 从 1 连续递增。新绑定另行计数。Janus 核对会话、完整写权、推送类型和序号，拒绝跳号、重复和过期消息。对外推送的 Index 仍为 0，普通回复沿用请求 Index。原 Redis 订阅消息缺少写权与会话凭据，Janus 已移除这个入口。Player 走已绑定的隧道推送。Room 的现有业务通过命令响应和重读详情同步，尚未提供通用的跨网关房间广播。全服公开公告使用冻结的下行封包号（`mod=7`、`seq=1`、`obj=0`、`data_version=0`，`1..1024` 字节无控制符 UTF-8 纯文本），仅在启用 `PANTHEON_GATE_BROADCAST_CALLERS` 时经直连 gRPC `PushService.Push` 向匹配 `(color, sid)` 的存活 TCP 会话限时 `PushGuarded` 入队，不走私信通道，也不改变 WS/KCP 与 Player 隧道。
+同一条隧道内，主动推送使用空命令 ID，内部 Index 从 1 连续递增。新绑定另行计数。Janus 核对会话、完整写权、推送类型和序号，拒绝跳号、重复和过期消息。对外推送的 Index 仍为 0，普通回复沿用请求 Index。原 Redis 订阅消息缺少写权与会话凭据，Janus 已移除这个入口。Player 走已绑定的隧道推送。Room 的现有业务通过命令响应和重读详情同步，尚未提供通用的跨网关房间广播。全服公开公告使用顶层权威登记的下行封包号（`ModuleID_Announcement=7`、`AnnouncementSeq_PublicNotice=1`、`obj=0`、`data_version=0`，`1..1024` 字节无控制符 UTF-8 纯文本），仅在启用 `PANTHEON_GATE_BROADCAST_CALLERS` 时经直连 gRPC `PushService.Push` 向匹配 `(color, sid)` 的存活 TCP 会话限时 `PushGuarded` 入队，不走私信通道，也不改变 WS/KCP 与 Player 隧道。
 
 查询不存在或已关闭的房间时，网关按该操作原有错误码回复并清理失败的绑定。同一条连接可以继续访问其他房间。业务拒绝不会触发换主。
 
@@ -99,7 +99,7 @@ q=./app/gate/internal/intra/net/tunnels/base/testdata/queue
 go test -race -count=1 -overlay=<(printf '{"Replace":{"%s/tunnel.go":"deps/fabrica-net/internal/tunnel.go"}}' "$q") "$q"
 ```
 
-客户端封包源为 `api/api-client/packet/packet.proto`。在工作区根目录执行 `python3 -B roma/tools/packet.py --check` 比较两端。使用 `python3 -B roma/tools/packet.py --client janus` 生成客户端协议时，工具在临时目录叠加封包定义，保留应用固定的其他协议。需要同一工作区内的 api、janus 和 roma。避免直接使用旧子模块的封包生成。
+客户端封包源为 `api/api-client/packet/packet.proto`，公告与公会枚举源为 `api/api-client/{module/modules.proto,sequence/announcement.proto,sequence/guild.proto}`（定向生成到 `gen/api/client/` 对应 9 个文件，保留 `api/client` gitlink、`Packet` 与 `1..6` 旧生成物零漂移）。在工作区根目录执行 `python3 -B roma/tools/packet.py --check` 比较两端。使用 `python3 -B roma/tools/packet.py --client janus` 生成客户端协议时，工具在临时目录叠加封包与权威增量定义，保留应用固定的其他协议。需要同一工作区内的 api、janus 和 roma。避免直接使用旧子模块的封包生成。
 
 ## 在线跨房与回收
 

@@ -4,16 +4,19 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+
+	climod "github.com/go-pantheon/janus/gen/api/client/module"
+	cliseq "github.com/go-pantheon/janus/gen/api/client/sequence"
 )
 
 const (
-	// GuildMod is the frozen client/server packet module ID for the independent guild domain.
-	GuildMod int32 = 8
+	// GuildMod is the registered client/server packet module ID for the independent guild domain.
+	GuildMod = int32(climod.ModuleID_Guild)
 
-	GuildSeqCreate  int32 = 101
-	GuildSeqApply   int32 = 102
-	GuildSeqApprove int32 = 103
-	GuildSeqDetail  int32 = 104
+	GuildSeqCreate  = int32(cliseq.GuildSeq_GuildCreate)
+	GuildSeqApply   = int32(cliseq.GuildSeq_GuildApply)
+	GuildSeqApprove = int32(cliseq.GuildSeq_GuildApprove)
+	GuildSeqDetail  = int32(cliseq.GuildSeq_GuildDetail)
 
 	GuildWireVersion byte = 1
 

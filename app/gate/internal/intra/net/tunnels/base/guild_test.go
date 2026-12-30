@@ -44,6 +44,17 @@ func encodeTestGuildOKReply(ver int64, role byte, members, applicants []GuildAct
 func TestGuildWireCodecValidation(t *testing.T) {
 	t.Parallel()
 
+	require.Equal(t, int32(8), GuildMod)
+	require.Equal(t, int32(climod.ModuleID_Guild), GuildMod)
+	require.Equal(t, int32(101), GuildSeqCreate)
+	require.Equal(t, int32(cliseq.GuildSeq_GuildCreate), GuildSeqCreate)
+	require.Equal(t, int32(102), GuildSeqApply)
+	require.Equal(t, int32(cliseq.GuildSeq_GuildApply), GuildSeqApply)
+	require.Equal(t, int32(103), GuildSeqApprove)
+	require.Equal(t, int32(cliseq.GuildSeq_GuildApprove), GuildSeqApprove)
+	require.Equal(t, int32(104), GuildSeqDetail)
+	require.Equal(t, int32(cliseq.GuildSeq_GuildDetail), GuildSeqDetail)
+
 	for _, op := range []int32{GuildSeqCreate, GuildSeqApply, GuildSeqDetail} {
 		req, err := EncodeGuildRequest(op, 0)
 		require.NoError(t, err)

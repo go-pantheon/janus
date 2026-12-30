@@ -13,7 +13,9 @@ import (
 	"github.com/go-pantheon/fabrica-net/xnet"
 	"github.com/go-pantheon/janus/app/gate/internal/admission"
 	"github.com/go-pantheon/janus/app/gate/internal/conf"
+	climod "github.com/go-pantheon/janus/gen/api/client/module"
 	clipkt "github.com/go-pantheon/janus/gen/api/client/packet"
+	cliseq "github.com/go-pantheon/janus/gen/api/client/sequence"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/protobuf/proto"
 )
@@ -96,6 +98,11 @@ func TestBroadcastValidation(t *testing.T) {
 		_, ok := ParseBroadcastSID(badSID)
 		require.False(t, ok, badSID)
 	}
+
+	require.Equal(t, int32(7), PublicNoticeMod)
+	require.Equal(t, int32(climod.ModuleID_Announcement), PublicNoticeMod)
+	require.Equal(t, int32(1), PublicNoticeSeq)
+	require.Equal(t, int32(cliseq.AnnouncementSeq_PublicNotice), PublicNoticeSeq)
 
 	raw, err := EncodePublicNoticePacket(PublicNoticeMod, PublicNoticeSeq, 0, 0, []byte("公告一"))
 	require.NoError(t, err)

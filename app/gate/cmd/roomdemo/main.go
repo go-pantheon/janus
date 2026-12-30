@@ -38,6 +38,7 @@ func run(args []string) error {
 	downlink := flags.Bool("downlink", false, "通过双网关验证公开公告直推下行")
 	guildPhase := flags.String("guild", "", "公会演示阶段：setup|approve|restore")
 	guildHealth := flags.Bool("guild-health", false, "验证公会独立健康探针降级与恢复")
+	clientFrames := flags.Bool("client-frames", false, "对照权威样例校验公告与公会客户端帧")
 	d := staticService{name: roomService}
 	flags.StringVar(&d.addr, "addr", "", "下游服务回环地址")
 	flags.StringVar(&d.boot, "boot", "", "下游服务 boot ID")
@@ -51,6 +52,9 @@ func run(args []string) error {
 			return nil
 		}
 		return err
+	}
+	if *clientFrames {
+		return runClientFramesCommand(flags, os.Stdin, os.Stdout)
 	}
 	if *downlink {
 		return runDownlinkCommand(flags)
