@@ -160,7 +160,7 @@ func decodePacket(ss xnet.Session, p *clipkt.Packet) error {
 	}
 	if p.Compress {
 		var err error
-		p.Data, err = boundedDecompress(p.Data, maxRoomRequestBytes)
+		p.Data, err = boundedDecompress(p.Data)
 		if err != nil {
 			return err
 		}
@@ -168,7 +168,7 @@ func decodePacket(ss xnet.Session, p *clipkt.Packet) error {
 	return nil
 }
 
-func boundedDecompress(data []byte, limit int64) ([]byte, error) {
+func boundedDecompress(data []byte) ([]byte, error) {
 	if len(data) == 0 {
 		return []byte{}, nil
 	}
@@ -176,14 +176,14 @@ func boundedDecompress(data []byte, limit int64) ([]byte, error) {
 	if err != nil {
 		return nil, errors.Wrap(err, "create zlib reader failed")
 	}
-	out, err := io.ReadAll(io.LimitReader(reader, limit+1))
+	out, err := io.ReadAll(io.LimitReader(reader, maxRoomRequestBytes+1))
 	if err != nil {
 		_ = reader.Close()
 		return nil, errors.Wrap(err, "read from decompressor failed")
 	}
-	if int64(len(out)) > limit {
+	if int64(len(out)) > maxRoomRequestBytes {
 		_ = reader.Close()
-		return nil, errors.Errorf("decompressed payload exceeds limit %d bytes", limit)
+		return nil, errors.Errorf("decompressed payload exceeds limit %d bytes", maxRoomRequestBytes)
 	}
 	if err := reader.Close(); err != nil {
 		return nil, errors.Wrap(err, "close decompressor failed")

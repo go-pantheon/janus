@@ -33,20 +33,20 @@ func TestBoundedDecompressAndHandleRejectsBomb(t *testing.T) {
 
 	// Exact boundary (maxRoomRequestBytes = 4 MiB) succeeds.
 	atLimit := buildZlibBomb(t, maxRoomRequestBytes)
-	got, err := boundedDecompress(atLimit, maxRoomRequestBytes)
+	got, err := boundedDecompress(atLimit)
 	require.NoError(t, err)
 	require.Len(t, got, maxRoomRequestBytes)
 
 	// One byte over limit fails cleanly without returning oversized data.
 	overOne := buildZlibBomb(t, maxRoomRequestBytes+1)
-	got, err = boundedDecompress(overOne, maxRoomRequestBytes)
+	got, err = boundedDecompress(overOne)
 	require.Error(t, err)
 	require.Nil(t, got)
 	require.Contains(t, err.Error(), "exceeds limit")
 
 	// 32 MiB bomb rejected cleanly.
 	bomb32M := buildZlibBomb(t, 32<<20)
-	got, err = boundedDecompress(bomb32M, maxRoomRequestBytes)
+	got, err = boundedDecompress(bomb32M)
 	require.Error(t, err)
 	require.Nil(t, got)
 
