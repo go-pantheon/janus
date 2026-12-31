@@ -3,8 +3,6 @@ package router
 import (
 	"context"
 	"errors"
-	"fmt"
-	"os"
 	"strconv"
 	"strings"
 	"time"
@@ -13,12 +11,13 @@ import (
 	"github.com/go-pantheon/fabrica-kit/router/routetable"
 	"github.com/go-pantheon/fabrica-kit/router/routetable/redis"
 	"github.com/go-pantheon/janus/app/gate/internal/data"
+	"github.com/go-pantheon/janus/app/gate/internal/pkg/sidcfg"
 )
 
 const (
-	serverIDEnv     = "PANTHEON_SID"
-	multiSIDEnv     = "PANTHEON_MULTI_SID"
-	defaultServerID = int64(1)
+	serverIDEnv     = sidcfg.ServerIDEnv
+	multiSIDEnv     = sidcfg.MultiSIDEnv
+	defaultServerID = sidcfg.DefaultServerID
 )
 
 type RouteTable struct {
@@ -128,39 +127,13 @@ func RenewRouteTable(ctx context.Context, rt *RouteTable, color string, uid int6
 }
 
 func resolveRouteScopeFromEnv() (multi bool, sid int64, err error) {
-	multiRaw, multiPresent := os.LookupEnv(multiSIDEnv)
-	multi, err = parseMultiSID(multiRaw, multiPresent)
+	multi, err = sidcfg.MultiSIDEnabled()
 	if err != nil {
 		return false, 0, err
 	}
-	sidRaw, sidPresent := os.LookupEnv(serverIDEnv)
-	if !sidPresent {
-		return multi, defaultServerID, nil
-	}
-	sid, err = parseCanonicalSID(sidRaw)
+	sidCfg, err := sidcfg.ResolveServerIDFromEnv()
 	if err != nil {
 		return false, 0, err
 	}
-	return multi, sid, nil
-}
-
-func parseMultiSID(raw string, present bool) (bool, error) {
-	if !present {
-		return false, nil
-	}
-	if raw == "1" {
-		return true, nil
-	}
-	return false, fmt.Errorf("invalid %s: must be unset or 1", multiSIDEnv)
-}
-
-func parseCanonicalSID(raw string) (int64, error) {
-	if raw == "" || raw[0] < '1' || raw[0] > '9' {
-		return 0, fmt.Errorf("invalid %s: must be canonical positive int64", serverIDEnv)
-	}
-	sid, err := strconv.ParseInt(raw, 10, 64)
-	if err != nil || sid <= 0 || strconv.FormatInt(sid, 10) != raw {
-		return 0, fmt.Errorf("invalid %s: must be canonical positive int64", serverIDEnv)
-	}
-	return sid, nil
+	return multi, sidCfg.ID, nil
 }

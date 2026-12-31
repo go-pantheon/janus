@@ -1,12 +1,10 @@
 package service
 
 import (
-	"fmt"
 	"math"
-	"os"
-	"strconv"
 
 	"github.com/go-pantheon/fabrica-util/errors"
+	"github.com/go-pantheon/janus/app/gate/internal/pkg/sidcfg"
 	intrav1 "github.com/go-pantheon/janus/gen/api/server/gate/intra/v1"
 )
 
@@ -15,50 +13,32 @@ const (
 	// Unset defaults to 1 (allowing legacy zero-SID tickets only when CS=0/1);
 	// any explicitly set value (including "1") must be a canonical positive int64
 	// and enforces strict positive-SID ticket matching.
-	ServerIDEnv = "PANTHEON_SID"
+	ServerIDEnv = sidcfg.ServerIDEnv
 
 	// DefaultServerID is the implicit server ID used when PANTHEON_SID is unset.
-	DefaultServerID int64 = 1
+	DefaultServerID = sidcfg.DefaultServerID
 )
 
 // ServerIDConfig captures the startup-resolved server ID and whether it was
 // explicitly configured (strict mode) or defaulted from an unset PANTHEON_SID.
-type ServerIDConfig struct {
-	ID       int64
-	Explicit bool
-}
+type ServerIDConfig = sidcfg.ServerIDConfig
 
 // ParseServerID parses a canonical positive base-10 int64 server ID
 // without sign, whitespace, leading zeros, or overflow.
 func ParseServerID(raw string) (int64, error) {
-	if raw == "" || raw[0] < '1' || raw[0] > '9' {
-		return 0, errors.New("invalid server id")
-	}
-	sid, err := strconv.ParseInt(raw, 10, 64)
-	if err != nil || sid <= 0 || strconv.FormatInt(sid, 10) != raw {
-		return 0, errors.New("invalid server id")
-	}
-	return sid, nil
+	return sidcfg.ParseServerID(raw)
 }
 
 // ResolveServerID resolves a server ID from an environment value and presence flag.
 // Unset defaults to 1 with Explicit=false; explicit values (including "1") must be
 // canonical positive int64 with Explicit=true.
 func ResolveServerID(raw string, present bool) (ServerIDConfig, error) {
-	if !present {
-		return ServerIDConfig{ID: DefaultServerID, Explicit: false}, nil
-	}
-	sid, err := ParseServerID(raw)
-	if err != nil {
-		return ServerIDConfig{}, fmt.Errorf("invalid %s: must be canonical positive int64", ServerIDEnv)
-	}
-	return ServerIDConfig{ID: sid, Explicit: true}, nil
+	return sidcfg.ResolveServerID(raw, present)
 }
 
 // ResolveServerIDFromEnv resolves PANTHEON_SID from the process environment.
 func ResolveServerIDFromEnv() (ServerIDConfig, error) {
-	raw, present := os.LookupEnv(ServerIDEnv)
-	return ResolveServerID(raw, present)
+	return sidcfg.ResolveServerIDFromEnv()
 }
 
 // ValidAuthZone checks that a configured gateway zone fits in AuthToken.Location (0..math.MaxInt32),

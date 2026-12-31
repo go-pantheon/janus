@@ -38,7 +38,7 @@ func Dial(r registry.Discovery, g *admission.Gate, opts ...ggrpc.DialOption) (*C
 	if raw, ok := os.LookupEnv("PANTHEON_SHARDS"); ok {
 		n, err := strconv.ParseUint(raw, 10, 31)
 		if err != nil || n == 0 {
-			return nil, fmt.Errorf("invalid PANTHEON_SHARDS=%q", raw)
+			return nil, fmt.Errorf("invalid PANTHEON_SHARDS")
 		}
 		total = n
 	}

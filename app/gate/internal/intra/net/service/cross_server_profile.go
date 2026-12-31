@@ -15,6 +15,7 @@ import (
 	"github.com/go-pantheon/fabrica-kit/xcontext"
 	"github.com/go-pantheon/fabrica-net/xnet"
 	"github.com/go-pantheon/janus/app/gate/internal/client/routing"
+	"github.com/go-pantheon/janus/app/gate/internal/pkg/sidcfg"
 	"github.com/go-pantheon/janus/app/gate/internal/pkg/slimetric"
 	climsg "github.com/go-pantheon/janus/gen/api/client/message"
 	climod "github.com/go-pantheon/janus/gen/api/client/module"
@@ -32,7 +33,7 @@ import (
 const (
 	// MultiSIDEnv explicitly enables multi-logical-server mode when set to "1".
 	// Unset keeps single-server mode; any other value (including "" or "0") is rejected.
-	MultiSIDEnv = "PANTHEON_MULTI_SID"
+	MultiSIDEnv = sidcfg.MultiSIDEnv
 
 	// ProfileTargetsEnv configures the comma-separated allowlist of canonical positive
 	// target server IDs permitted for cross-server self-profile reads from this gateway.
@@ -57,19 +58,12 @@ type CrossServerProfileConfig struct {
 // ParseMultiSID parses PANTHEON_MULTI_SID strictly: unset -> false, "1" -> true,
 // all other values (including "", "0", whitespace) -> error without echoing raw input.
 func ParseMultiSID(raw string, present bool) (bool, error) {
-	if !present {
-		return false, nil
-	}
-	if raw == "1" {
-		return true, nil
-	}
-	return false, fmt.Errorf("invalid %s: must be unset or 1", MultiSIDEnv)
+	return sidcfg.ParseMultiSID(raw, present)
 }
 
 // MultiSIDEnabled resolves PANTHEON_MULTI_SID from the process environment.
 func MultiSIDEnabled() (bool, error) {
-	raw, present := os.LookupEnv(MultiSIDEnv)
-	return ParseMultiSID(raw, present)
+	return sidcfg.MultiSIDEnabled()
 }
 
 // ResolveProfileTargets parses PANTHEON_PROFILE_TARGETS strictly:

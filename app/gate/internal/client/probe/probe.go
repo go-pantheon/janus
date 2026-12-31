@@ -18,6 +18,7 @@ import (
 	"github.com/go-pantheon/fabrica-kit/profile"
 	"github.com/go-pantheon/fabrica-kit/xcontext"
 	"github.com/go-pantheon/janus/app/gate/internal/admission"
+	"github.com/go-pantheon/janus/app/gate/internal/pkg/sidcfg"
 	playerpb "github.com/go-pantheon/janus/gen/api/server/player/intra/v1"
 	roompb "github.com/go-pantheon/janus/gen/api/server/room/intra/v1"
 	clientv3 "go.etcd.io/etcd/client/v3"
@@ -34,8 +35,8 @@ const (
 	room          = "roma.room.service"
 	gate          = "janus.gate.interface"
 	sidKey        = "pantheon.sid"
-	sidEnv        = "PANTHEON_SID"
-	defaultSIDVal = int64(1)
+	sidEnv        = sidcfg.ServerIDEnv
+	defaultSIDVal = sidcfg.DefaultServerID
 )
 
 type observer struct {
@@ -90,11 +91,8 @@ func (k scopeKey) publishScoped(check admission.Check, boots map[string]time.Tim
 }
 
 func parseCanonicalSID(raw string) (int64, bool) {
-	if raw == "" || raw[0] < '1' || raw[0] > '9' {
-		return 0, false
-	}
-	sid, err := strconv.ParseInt(raw, 10, 64)
-	if err != nil || sid <= 0 || strconv.FormatInt(sid, 10) != raw {
+	sid, err := sidcfg.ParseServerID(raw)
+	if err != nil {
 		return 0, false
 	}
 	return sid, true
@@ -109,11 +107,11 @@ func instanceSID(md map[string]string) (int64, bool) {
 }
 
 func resolveObserverSID() (int64, bool) {
-	raw, ok := os.LookupEnv(sidEnv)
-	if !ok {
-		return defaultSIDVal, true
+	cfg, err := sidcfg.ResolveServerIDFromEnv()
+	if err != nil {
+		return 0, false
 	}
-	return parseCanonicalSID(raw)
+	return cfg.ID, true
 }
 
 // Start uses the deployment's stable NODE identity. Processes without NODE on

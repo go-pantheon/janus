@@ -104,6 +104,52 @@ func newGatewayServiceWithDomain(
 	return s
 }
 
+// ServiceOptions configures the unified gateway Service constructor.
+type ServiceOptions struct {
+	Logger             *slog.Logger
+	Label              *conf.Label
+	GateRT             *router.RouteTable
+	PlayerClient       playerv1.TunnelServiceClient
+	CrossProfileClient playerv1.CrossServerProfileServiceClient
+	RoomClient         roomv1.TunnelServiceClient
+	Admission          *admission.Gate
+	SID                int64
+	ExplicitSID        bool
+	Color              string
+	Zone               uint32
+	StrictZone         bool
+	GuildEnabled       bool
+	CrossProfile       *CrossServerProfileConfig
+}
+
+// NewService constructs a gateway Service from explicit validated options.
+func NewService(opts ServiceOptions) (*Service, error) {
+	domain, err := newAuthDomain(opts.SID, opts.ExplicitSID, opts.Color, opts.Zone, opts.StrictZone)
+	if err != nil {
+		return nil, err
+	}
+	svc := newGatewayServiceWithDomain(
+		opts.Logger,
+		opts.Label,
+		opts.GateRT,
+		opts.PlayerClient,
+		opts.RoomClient,
+		opts.Admission,
+		domain,
+		opts.GuildEnabled,
+	)
+	if opts.CrossProfile != nil {
+		cfg := *opts.CrossProfile
+		if cfg.Client == nil {
+			cfg.Client = opts.CrossProfileClient
+		}
+		if err := svc.ConfigureCrossServerProfile(cfg); err != nil {
+			return nil, err
+		}
+	}
+	return svc, nil
+}
+
 // NewGatewayServiceForDomain constructs a gateway Service bound to an explicit,
 // strict authorization domain (sid, color, zone). Even when sid == 1, legacy
 // zero-SID tickets are rejected because the domain is explicitly configured.
@@ -118,15 +164,24 @@ func NewGatewayServiceForDomain(
 	color string,
 	zone uint32,
 ) (*Service, error) {
-	domain, err := newAuthDomain(sid, true, color, zone, true)
-	if err != nil {
-		return nil, err
-	}
 	guildEnabled, err := GuildEnabled()
 	if err != nil {
 		return nil, err
 	}
-	return newGatewayServiceWithDomain(logger, label, gateRT, playerClient, roomClient, g, domain, guildEnabled), nil
+	return NewService(ServiceOptions{
+		Logger:       logger,
+		Label:        label,
+		GateRT:       gateRT,
+		PlayerClient: playerClient,
+		RoomClient:   roomClient,
+		Admission:    g,
+		SID:          sid,
+		ExplicitSID:  true,
+		Color:        color,
+		Zone:         zone,
+		StrictZone:   true,
+		GuildEnabled: guildEnabled,
+	})
 }
 
 // NewGatewayServiceForDomainWithCrossProfile constructs a strict-domain Service
@@ -144,14 +199,25 @@ func NewGatewayServiceForDomainWithCrossProfile(
 	zone uint32,
 	cfg CrossServerProfileConfig,
 ) (*Service, error) {
-	svc, err := NewGatewayServiceForDomain(logger, label, gateRT, playerClient, roomClient, g, sid, color, zone)
+	guildEnabled, err := GuildEnabled()
 	if err != nil {
 		return nil, err
 	}
-	if err := svc.ConfigureCrossServerProfile(cfg); err != nil {
-		return nil, err
-	}
-	return svc, nil
+	return NewService(ServiceOptions{
+		Logger:       logger,
+		Label:        label,
+		GateRT:       gateRT,
+		PlayerClient: playerClient,
+		RoomClient:   roomClient,
+		Admission:    g,
+		SID:          sid,
+		ExplicitSID:  true,
+		Color:        color,
+		Zone:         zone,
+		StrictZone:   true,
+		GuildEnabled: guildEnabled,
+		CrossProfile: &cfg,
+	})
 }
 
 // NewWiredGatewayService constructs the production gateway Service via Wire,
@@ -173,10 +239,6 @@ func NewWiredGatewayService(
 	if label == nil {
 		return nil, errors.New("gateway label is required")
 	}
-	domain, err := newAuthDomain(sidCfg.ID, sidCfg.Explicit, label.Color, label.Zone, false)
-	if err != nil {
-		return nil, err
-	}
 	multiSID, err := MultiSIDEnabled()
 	if err != nil {
 		return nil, err
@@ -189,22 +251,30 @@ func NewWiredGatewayService(
 	if err != nil {
 		return nil, err
 	}
-	svc := newGatewayServiceWithDomain(logger, label, gateRT, playerClient, roomClient, g, domain, guildEnabled)
-	if err := svc.ConfigureCrossServerProfile(CrossServerProfileConfig{
-		MultiSID: multiSID,
-		Targets:  targets,
-		Client:   crossProfileClient,
-	}); err != nil {
-		return nil, err
-	}
-	return svc, nil
+	return NewService(ServiceOptions{
+		Logger:             logger,
+		Label:              label,
+		GateRT:             gateRT,
+		PlayerClient:       playerClient,
+		CrossProfileClient: crossProfileClient,
+		RoomClient:         roomClient,
+		Admission:          g,
+		SID:                sidCfg.ID,
+		ExplicitSID:        sidCfg.Explicit,
+		Color:              label.Color,
+		Zone:               label.Zone,
+		StrictZone:         false,
+		GuildEnabled:       guildEnabled,
+		CrossProfile: &CrossServerProfileConfig{
+			MultiSID: multiSID,
+			Targets:  targets,
+			Client:   crossProfileClient,
+		},
+	})
 }
 
-// NewGatewayServiceFromEnv constructs the formal gateway Service from conf.Label
-// and startup environment variables (PANTHEON_SID, PANTHEON_MULTI_SID,
-// PANTHEON_PROFILE_TARGETS, and PANTHEON_GUILD).
-// Unset PANTHEON_SID defaults to SID=1 (non-explicit, permitting legacy zero-SID
-// tickets only when CS=0/1); explicit PANTHEON_SID (including "1") enforces strict mode.
+// NewGatewayServiceFromEnv is a legacy wrapper delegating to NewWiredGatewayService
+// without a cross-server profile client. Prefer NewWiredGatewayService or NewService.
 func NewGatewayServiceFromEnv(
 	logger *slog.Logger,
 	label *conf.Label,
@@ -216,9 +286,8 @@ func NewGatewayServiceFromEnv(
 	return NewWiredGatewayService(logger, label, gateRT, playerClient, nil, roomClient, g)
 }
 
-// The process graph supplies one admission boundary for all three transports.
-// NewGatewayService preserves the legacy 6-argument constructor wrapper; if
-// PANTHEON_SID or label domain fields are invalid, Auth fails closed.
+// NewGatewayService is a legacy test wrapper; if PANTHEON_SID or label domain
+// fields are invalid, Auth fails closed. Prefer NewService.
 func NewGatewayService(logger *slog.Logger, label *conf.Label, gateRT *router.RouteTable,
 	playerClient playerv1.TunnelServiceClient,
 	roomClient roomv1.TunnelServiceClient, g *admission.Gate) *Service {
@@ -227,6 +296,7 @@ func NewGatewayService(logger *slog.Logger, label *conf.Label, gateRT *router.Ro
 	return s
 }
 
+// NewTCPService is a legacy test wrapper; prefer NewService.
 func NewTCPService(logger *slog.Logger, label *conf.Label,
 	gateRT *router.RouteTable,
 	playerClient playerv1.TunnelServiceClient,

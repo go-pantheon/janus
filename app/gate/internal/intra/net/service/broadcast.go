@@ -3,7 +3,6 @@ package service
 import (
 	"context"
 	"errors"
-	"strconv"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -12,6 +11,7 @@ import (
 
 	"github.com/go-pantheon/fabrica-net/xnet"
 	"github.com/go-pantheon/janus/app/gate/internal/admission"
+	"github.com/go-pantheon/janus/app/gate/internal/pkg/sidcfg"
 	climod "github.com/go-pantheon/janus/gen/api/client/module"
 	clipkt "github.com/go-pantheon/janus/gen/api/client/packet"
 	cliseq "github.com/go-pantheon/janus/gen/api/client/sequence"
@@ -137,11 +137,8 @@ func ValidBroadcastColor(color string) bool {
 
 // ParseBroadcastSID parses a canonical positive base-10 int64 server ID.
 func ParseBroadcastSID(raw string) (int64, bool) {
-	if raw == "" {
-		return 0, false
-	}
-	sid, err := strconv.ParseInt(raw, 10, 64)
-	if err != nil || sid <= 0 || strconv.FormatInt(sid, 10) != raw {
+	sid, err := sidcfg.ParseServerID(raw)
+	if err != nil {
 		return 0, false
 	}
 	return sid, true
