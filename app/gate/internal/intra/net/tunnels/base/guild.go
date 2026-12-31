@@ -5,8 +5,10 @@ import (
 	"errors"
 	"fmt"
 
+	climsg "github.com/go-pantheon/janus/gen/api/client/message"
 	climod "github.com/go-pantheon/janus/gen/api/client/module"
 	cliseq "github.com/go-pantheon/janus/gen/api/client/sequence"
+	"google.golang.org/protobuf/proto"
 )
 
 const (
@@ -18,6 +20,23 @@ const (
 	GuildSeqApprove = int32(cliseq.GuildSeq_GuildApprove)
 	GuildSeqDetail  = int32(cliseq.GuildSeq_GuildDetail)
 
+	GuildV2SeqCreate         = int32(cliseq.GuildSeq_GuildV2Create)
+	GuildV2SeqApply          = int32(cliseq.GuildSeq_GuildV2Apply)
+	GuildV2SeqApprove        = int32(cliseq.GuildSeq_GuildV2Approve)
+	GuildV2SeqDetail         = int32(cliseq.GuildSeq_GuildV2Detail)
+	GuildV2SeqReject         = int32(cliseq.GuildSeq_GuildV2Reject)
+	GuildV2SeqLeave          = int32(cliseq.GuildSeq_GuildV2Leave)
+	GuildV2SeqKick           = int32(cliseq.GuildSeq_GuildV2Kick)
+	GuildV2SeqSetRole        = int32(cliseq.GuildSeq_GuildV2SetRole)
+	GuildV2SeqTransferLeader = int32(cliseq.GuildSeq_GuildV2TransferLeader)
+	GuildV2SeqSearch         = int32(cliseq.GuildSeq_GuildV2Search)
+	GuildV2SeqPostMessage    = int32(cliseq.GuildSeq_GuildV2PostMessage)
+	GuildV2SeqListMessages   = int32(cliseq.GuildSeq_GuildV2ListMessages)
+	GuildV2SeqDissolve       = int32(cliseq.GuildSeq_GuildV2Dissolve)
+
+	// MaxGuildV2PayloadBytes bounds passthrough Mod 8 v2 Protobuf frames.
+	MaxGuildV2PayloadBytes = 4 << 20
+
 	GuildWireVersion byte = 1
 
 	GuildCodeOK          byte = 0
@@ -27,6 +46,7 @@ const (
 	GuildCodeNotFound    byte = 4
 	GuildCodeUnavailable byte = 5
 	GuildCodeInvalid     byte = 6
+	GuildCodeClosed      byte = 7
 
 	GuildRoleGuest     byte = 0
 	GuildRoleLeader    byte = 1
@@ -61,13 +81,37 @@ type GuildReply struct {
 	Applicants []GuildActor
 }
 
-// ValidGuildSeq reports whether seq is one of the four frozen guild operations.
+// IsGuildV2Seq reports whether seq belongs to the Protobuf v2 guild contract (201..213).
+func IsGuildV2Seq(seq int32) bool {
+	switch seq {
+	case GuildV2SeqCreate, GuildV2SeqApply, GuildV2SeqApprove, GuildV2SeqDetail,
+		GuildV2SeqReject, GuildV2SeqLeave, GuildV2SeqKick,
+		GuildV2SeqSetRole, GuildV2SeqTransferLeader,
+		GuildV2SeqSearch, GuildV2SeqPostMessage, GuildV2SeqListMessages,
+		GuildV2SeqDissolve:
+		return true
+	default:
+		return false
+	}
+}
+
+// IsGuildCreateSeq reports whether seq creates a guild (v1 101 or v2 201).
+func IsGuildCreateSeq(seq int32) bool {
+	return seq == GuildSeqCreate || seq == GuildV2SeqCreate
+}
+
+// IsGuildSearchSeq reports whether seq is the guild directory search operation (210).
+func IsGuildSearchSeq(seq int32) bool {
+	return seq == GuildV2SeqSearch
+}
+
+// ValidGuildSeq reports whether seq is a valid v1 or v2 guild operation.
 func ValidGuildSeq(seq int32) bool {
 	switch seq {
 	case GuildSeqCreate, GuildSeqApply, GuildSeqApprove, GuildSeqDetail:
 		return true
 	default:
-		return false
+		return IsGuildV2Seq(seq)
 	}
 }
 
@@ -93,8 +137,16 @@ func EncodeGuildRequest(seq int32, targetUID int64) ([]byte, error) {
 	}
 }
 
-// ValidateGuildRequestData strictly validates inbound guild request Data bytes.
+// ValidateGuildRequestData validates inbound guild request Data bytes.
+// v1 operations (101..104) keep strict binary checks; v2 operations (201..213)
+// enforce frame size bounds only so Janus stays decoupled from v2 payloads.
 func ValidateGuildRequestData(seq int32, data []byte) error {
+	if IsGuildV2Seq(seq) {
+		if len(data) > MaxGuildV2PayloadBytes {
+			return fmt.Errorf("guild v2 request payload too large: %d", len(data))
+		}
+		return nil
+	}
 	switch seq {
 	case GuildSeqCreate, GuildSeqApply, GuildSeqDetail:
 		if len(data) != 1 || data[0] != GuildWireVersion {
@@ -115,9 +167,14 @@ func ValidateGuildRequestData(seq int32, data []byte) error {
 	}
 }
 
-// EncodeGuildErrorReply encodes a strict 2-byte non-OK guild reply frame.
+// EncodeGuildErrorReply encodes a strict 2-byte non-OK v1 guild reply frame.
 func EncodeGuildErrorReply(code byte) []byte {
 	return []byte{GuildWireVersion, code}
+}
+
+// EncodeGuildV2ErrorReply encodes a Protobuf SCGuildReply error for v2 guild operations.
+func EncodeGuildV2ErrorReply(code byte) ([]byte, error) {
+	return proto.Marshal(&climsg.SCGuildReply{Code: climsg.GuildCode(code)})
 }
 
 // DecodeGuildReply parses and strictly validates a compact binary guild reply frame.
@@ -203,10 +260,22 @@ func DecodeGuildReply(data []byte) (GuildReply, error) {
 	}, nil
 }
 
-// ValidateGuildReplyData strictly validates outbound guild reply Data bytes.
+// ValidateGuildReplyData strictly validates outbound v1 guild reply Data bytes.
 func ValidateGuildReplyData(data []byte) error {
 	_, err := DecodeGuildReply(data)
 	return err
+}
+
+// ValidateGuildReplyDataForSeq validates outbound guild reply Data bytes by seq:
+// v1 keeps strict compact binary checks; v2 checks passthrough size bounds only.
+func ValidateGuildReplyDataForSeq(seq int32, data []byte) error {
+	if IsGuildV2Seq(seq) {
+		if len(data) == 0 || len(data) > MaxGuildV2PayloadBytes {
+			return fmt.Errorf("invalid guild v2 reply payload size: %d", len(data))
+		}
+		return nil
+	}
+	return ValidateGuildReplyData(data)
 }
 
 func decodeGuildActors(raw []byte, count int) ([]GuildActor, error) {

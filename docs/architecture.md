@@ -32,7 +32,7 @@
 - `internal/pkg/sidcfg` 为 `PANTHEON_SID` 与 `PANTHEON_MULTI_SID` 的唯一解析实现。
 - `Service` 提供统一 `ServiceOptions` / `NewService` 主构造函数，遗留包装仅保留兼容。
 - 隐式默认 `SID=1` 兼容旧零票（`CS=0/1`）；显式 `PANTHEON_SID`（含 `"1"`）均严拒旧零票。
-- 公会域 `mod=8` 默认关闭，经 `PANTHEON_GUILD=1` 显式启用，复用独立 `GuildTunnelType`。
+- 公会域 `mod=8` 默认关闭，经 `PANTHEON_GUILD=1` 显式启用，复用独立 `GuildTunnelType`；v2（`seq=201..213`，`data_version=0`）仅验帧头与大小并透传，`PANTHEON_GUILD_V2=0` 可独立回退至 v1。
 - 多服目录域与按服 witness 探测见 [ADR-0074](adr/0074-multi-sid-directory-and-witness.md)。
 
 ## 5. 核心环境变量

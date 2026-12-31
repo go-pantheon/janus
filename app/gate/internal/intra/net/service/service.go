@@ -37,9 +37,10 @@ type Service struct {
 	crossProfileTimeout time.Duration
 	grpcEndpoint        func() string
 
-	roomClient   roomv1.TunnelServiceClient
-	guildEnabled bool
-	metrics      *slimetric.Recorder
+	roomClient      roomv1.TunnelServiceClient
+	guildEnabled    bool
+	guildV2Disabled bool
+	metrics         *slimetric.Recorder
 
 	broadcastMu       sync.RWMutex
 	broadcastWorkers  map[xnet.Worker]*broadcastTarget
@@ -119,6 +120,7 @@ type ServiceOptions struct {
 	Zone               uint32
 	StrictZone         bool
 	GuildEnabled       bool
+	GuildV2Disabled    bool
 	CrossProfile       *CrossServerProfileConfig
 }
 
@@ -138,6 +140,7 @@ func NewService(opts ServiceOptions) (*Service, error) {
 		domain,
 		opts.GuildEnabled,
 	)
+	svc.guildV2Disabled = opts.GuildV2Disabled
 	if opts.CrossProfile != nil {
 		cfg := *opts.CrossProfile
 		if cfg.Client == nil {
@@ -251,6 +254,10 @@ func NewWiredGatewayService(
 	if err != nil {
 		return nil, err
 	}
+	guildV2Enabled, err := GuildV2Enabled()
+	if err != nil {
+		return nil, err
+	}
 	return NewService(ServiceOptions{
 		Logger:             logger,
 		Label:              label,
@@ -265,6 +272,7 @@ func NewWiredGatewayService(
 		Zone:               label.Zone,
 		StrictZone:         false,
 		GuildEnabled:       guildEnabled,
+		GuildV2Disabled:    !guildV2Enabled,
 		CrossProfile: &CrossServerProfileConfig{
 			MultiSID: multiSID,
 			Targets:  targets,

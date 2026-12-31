@@ -511,7 +511,7 @@ func (l *Link) accept(out Frame) bool {
 				return false
 			}
 		}
-		if err := ValidateGuildReplyData(out.GetData()); err != nil {
+		if err := ValidateGuildReplyDataForSeq(c.seq, out.GetData()); err != nil {
 			return false
 		}
 		l.receivedBusiness = true

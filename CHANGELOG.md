@@ -3,6 +3,11 @@
 本文件归档历史迭代变更记录、演示入口子命令与回退基线。
 现行系统结构与契约见 [docs/architecture.md](docs/architecture.md)，关键跨服务决策见 [docs/adr/](docs/adr/)。
 
+## R80.5（2026-12-31）
+
+- 公会 v2 协议透传：推进 `api/client` 至 `9fe4081` 并同步 `gen/api/client`（新增 Mod 8 `seq=201..213` 与 `guild_service.proto`，保持 `data_version=0`）；Janus 对 v2 仅验帧头与 `4 MiB` 长度上限，不深度解析业务载荷；`rejectGuild` 对 v2 输出 Protobuf `SCGuildReply`。
+- 滚动开关：新增 `PANTHEON_GUILD_V2`（未设/`1` 启用、`0` 仅放行 v1、其他值拒绝），v1（`101..104`）校验与行为零回归。
+
 ## R76.5（2026-12-31）
 
 - 安全加固：`decodePacket` 替换为 `boundedDecompress(4 MiB)`；gRPC 窗口/流收紧至 `1 MiB / 1024` 并前移 `PushService.CheckCaller` 到中间件链（保留 `x-pantheon-rejected=1` trailer）。

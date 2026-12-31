@@ -136,7 +136,7 @@ func (s *Service) Handle(ctx context.Context, ss xnet.Session, th xnet.TunnelMan
 
 	op := packetOp(tp, p)
 	if tunnels.TunnelType(tp) == tunnels.GuildTunnelType {
-		if err = validateGuildPacket(ss, p); err != nil {
+		if err = s.validateGuildPacket(ss, p); err != nil {
 			recordReject(rec, cont, op, start)
 			return err
 		}
@@ -428,6 +428,12 @@ func packetOID(tp int32, uid int64, p *clipkt.Packet) (int64, error) {
 				return 0, err
 			}
 		}
+	}
+	if tunnels.TunnelType(tp) == tunnels.GuildTunnelType && base.IsGuildSearchSeq(p.Seq) {
+		if route != 0 {
+			return 0, errors.Errorf("guild search requires route 0, got %d", route)
+		}
+		route = 1
 	}
 	return routeOID(tp, uid, route)
 }
