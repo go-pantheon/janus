@@ -1,8 +1,8 @@
 package server
 
 import (
+	"context"
 	"log/slog"
-	"math"
 
 	"github.com/go-kratos/kratos/v3/middleware"
 	"github.com/go-kratos/kratos/v3/transport/grpc"
@@ -13,14 +13,34 @@ import (
 	grpcgo "google.golang.org/grpc"
 )
 
+type pushCallerChecker interface {
+	CheckCaller(ctx context.Context) error
+}
+
 func grpcMiddlewareList(logger *slog.Logger, rec *slimetric.Recorder) []middleware.Middleware {
 	return pushMiddlewareList(rec, newPushRequestLogger(logger), newPushRecoveryLogger(logger))
 }
 
+func pushCallerMiddleware(ps pushv1.PushServiceServer) middleware.Middleware {
+	checker, ok := ps.(pushCallerChecker)
+	if !ok {
+		return func(next middleware.Handler) middleware.Handler { return next }
+	}
+	return func(next middleware.Handler) middleware.Handler {
+		return func(ctx context.Context, req any) (any, error) {
+			if err := checker.CheckCaller(ctx); err != nil {
+				return nil, err
+			}
+			return next(ctx, req)
+		}
+	}
+}
+
 func NewGRPCServer(c *conf.Server, logger *slog.Logger, ps pushv1.PushServiceServer, g *admission.Gate) *grpc.Server {
+	mws := append(grpcMiddlewareList(logger, slimetric.Default()), pushCallerMiddleware(ps))
 	var opts = []grpc.ServerOption{
 		grpc.UnaryInterceptor(unary(g)),
-		grpc.Middleware(grpcMiddlewareList(logger, slimetric.Default())...),
+		grpc.Middleware(mws...),
 	}
 
 	if c.Grpc.Network != "" {
@@ -36,9 +56,9 @@ func NewGRPCServer(c *conf.Server, logger *slog.Logger, ps pushv1.PushServiceSer
 	}
 
 	opts = append(opts, grpc.Options(
-		grpcgo.InitialConnWindowSize(1<<30),
-		grpcgo.InitialWindowSize(1<<30),
-		grpcgo.MaxConcurrentStreams(math.MaxInt32),
+		grpcgo.InitialConnWindowSize(1<<20),
+		grpcgo.InitialWindowSize(1<<20),
+		grpcgo.MaxConcurrentStreams(1024),
 	))
 
 	svr := grpc.NewServer(opts...)

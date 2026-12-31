@@ -153,17 +153,28 @@ func checkPushUpstreamContext(ctx context.Context, now time.Time) error {
 	return nil
 }
 
-func (s *PushService) Push(ctx context.Context, req *servicev1.PushRequest) (*servicev1.PushResponse, error) {
+// CheckCaller verifies transport, allowlist enablement, and direct IPv4 caller
+// authorization before entering the Push handler.
+func (s *PushService) CheckCaller(ctx context.Context) error {
 	// HTTP Push is permanently disabled (501 Not Implemented).
 	if tr, ok := transport.FromServerContext(ctx); ok && tr.Kind() != transport.KindGRPC {
-		return s.UnimplementedPushServiceServer.Push(ctx, req)
+		_, err := s.UnimplementedPushServiceServer.Push(ctx, nil)
+		return err
 	}
 	if len(s.callers) == 0 {
-		return s.UnimplementedPushServiceServer.Push(ctx, req)
+		_, err := s.UnimplementedPushServiceServer.Push(ctx, nil)
+		return err
 	}
 	if !s.callerAllowed(ctx) {
 		_ = grpc.SetTrailer(ctx, metadata.Pairs(TrailerRejected, "1"))
-		return nil, status.Error(codes.PermissionDenied, "broadcast caller rejected")
+		return status.Error(codes.PermissionDenied, "broadcast caller rejected")
+	}
+	return nil
+}
+
+func (s *PushService) Push(ctx context.Context, req *servicev1.PushRequest) (*servicev1.PushResponse, error) {
+	if err := s.CheckCaller(ctx); err != nil {
+		return nil, err
 	}
 
 	color, sid, ok := parseBroadcastScope(ctx)
