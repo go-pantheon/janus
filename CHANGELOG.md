@@ -3,6 +3,10 @@
 本文件归档历史迭代变更记录、演示入口子命令与回退基线。
 现行系统结构与契约见 [docs/architecture.md](docs/architecture.md)，关键跨服务决策见 [docs/adr/](docs/adr/)。
 
+## R88（2026-12-31）
+
+- 网关热路径并发验证与基准测试：新增 `app/gate/internal/intra/net/service/hotpath_bench_test.go`（`TestPrincipalLocksConcurrentHotPath` 校验互斥与零槽位泄漏，`BenchmarkPrincipalLocksDisjoint` / `BenchmarkPrincipalLocksContended` / `BenchmarkServiceHandleHeartbeat`）。
+
 ## R80.5（2026-12-31）
 
 - 公会 v2 协议透传：推进 `api/client` 至 `9fe4081` 并同步 `gen/api/client`（新增 Mod 8 `seq=201..213` 与 `guild_service.proto`，保持 `data_version=0`）；Janus 对 v2 仅验帧头与 `4 MiB` 长度上限，不深度解析业务载荷；`rejectGuild` 对 v2 输出 Protobuf `SCGuildReply`。
