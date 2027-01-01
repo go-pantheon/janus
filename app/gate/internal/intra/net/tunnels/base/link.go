@@ -491,6 +491,9 @@ func (l *Link) accept(out Frame) bool {
 		if l.current.list || !isPush(out, l.tunnelType) || out.GetIndex() <= 0 || out.GetIndex()-1 != l.pushIndex {
 			return false
 		}
+		if l.tunnelType == tunnels.GuildTunnelType && !acceptGuildPush(out) {
+			return false
+		}
 		l.pushIndex = out.GetIndex()
 		return true
 	}
@@ -622,9 +625,21 @@ func (l *Link) waitQueued(b *binding) error {
 	}
 }
 
+func acceptGuildPush(out Frame) bool {
+	if out.GetDataVersion() != 0 {
+		return false
+	}
+	if smux, ok := out.(xnet.SmuxParam); ok {
+		if smux.GetFragId() != 0 || smux.GetFragCount() != 0 || smux.GetFragIndex() != 0 {
+			return false
+		}
+	}
+	return ValidateGuildReplyDataForSeq(out.GetSeq(), out.GetData()) == nil
+}
+
 func isPush(out Frame, kind tunnels.TunnelType) bool {
 	if kind == tunnels.GuildTunnelType {
-		return false
+		return out.GetMod() == GuildMod && out.GetSeq() == GuildV2SeqPostMessage && out.GetDataVersion() == 0
 	}
 	seq := out.GetSeq()
 	if kind == tunnels.RoomTunnelType {
