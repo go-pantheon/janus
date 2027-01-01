@@ -1,14 +1,12 @@
 package service
 
 import (
-	"bytes"
-	"compress/zlib"
 	"context"
-	"io"
 	"sync"
 	"time"
 
 	"github.com/go-pantheon/fabrica-net/xnet"
+	"github.com/go-pantheon/fabrica-util/compress"
 	"github.com/go-pantheon/fabrica-util/errors"
 	"github.com/go-pantheon/janus/app/gate/internal/admission"
 	"github.com/go-pantheon/janus/app/gate/internal/intra/net/tunnels"
@@ -169,26 +167,7 @@ func decodePacket(ss xnet.Session, p *clipkt.Packet) error {
 }
 
 func boundedDecompress(data []byte) ([]byte, error) {
-	if len(data) == 0 {
-		return []byte{}, nil
-	}
-	reader, err := zlib.NewReader(bytes.NewReader(data))
-	if err != nil {
-		return nil, errors.Wrap(err, "create zlib reader failed")
-	}
-	out, err := io.ReadAll(io.LimitReader(reader, maxRoomRequestBytes+1))
-	if err != nil {
-		_ = reader.Close()
-		return nil, errors.Wrap(err, "read from decompressor failed")
-	}
-	if int64(len(out)) > maxRoomRequestBytes {
-		_ = reader.Close()
-		return nil, errors.Errorf("decompressed payload exceeds limit %d bytes", maxRoomRequestBytes)
-	}
-	if err := reader.Close(); err != nil {
-		return nil, errors.Wrap(err, "close decompressor failed")
-	}
-	return out, nil
+	return compress.DecompressLimit(data, maxRoomRequestBytes)
 }
 
 func (s *Service) dispatchPacket(
