@@ -43,6 +43,7 @@
 | `PANTHEON_MULTI_SID` | 未设单服目录；仅接受 `"1"` 启用按服目录域 |
 | `PANTHEON_PROFILE_TARGETS` | 仅多服模式下允许的跨服自查目标 `SID` 白名单 |
 | `PANTHEON_GUILD` | 未设/`0` 关闭；`"1"` 启用 `mod=8` 公会路由 |
+| `PANTHEON_GUILD_V2` | 未设/`1` 启用公会 v2 透传；`"0"` 仅放行 v1 |
 | `PANTHEON_GATE_CLUSTER_ID` | 未设仅单地址 etcd；设置后 1–16 去重规范地址 |
 | `PANTHEON_GATE_BROADCAST_CALLERS` | 逗号分隔去重规范 IPv4 白名单 |
 | `PANTHEON_SHARDS` | 房间冷路由分片总数 |

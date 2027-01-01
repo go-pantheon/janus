@@ -3,6 +3,11 @@
 本文件归档历史迭代变更记录、演示入口子命令与回退基线。
 现行系统结构与契约见 [docs/architecture.md](docs/architecture.md)，关键跨服务决策见 [docs/adr/](docs/adr/)。
 
+## R89.2–R89.3（2027-01-01）
+
+- 公会 v2 带写权下行接收：`app/gate/internal/intra/net/tunnels/base/link.go` 新增 `acceptGuildPush` 仅放行匹配 `b.matches(out)` 写权围栏与单调 `pushIndex` 的 `GuildV2SeqPostMessage` 非分片下行帧（`DataVersion==0`，载荷 `1..4 MiB`），不误扣 `outstanding`。
+- 解压复用收敛：同步 `deps/fabrica-util` 至 `ec74a16`，`app/gate/internal/intra/net/service/handler.go` 的 `boundedDecompress` 直接委托 `compress.DecompressLimit`。
+
 ## R88（2026-12-31）
 
 - 网关热路径并发验证与基准测试：新增 `app/gate/internal/intra/net/service/hotpath_bench_test.go`（`TestPrincipalLocksConcurrentHotPath` 校验互斥与零槽位泄漏，`BenchmarkPrincipalLocksDisjoint` / `BenchmarkPrincipalLocksContended` / `BenchmarkServiceHandleHeartbeat`）。
